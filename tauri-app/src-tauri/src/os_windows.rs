@@ -1,11 +1,16 @@
+use std::marker::PhantomData;
+
 /// RAII guard that keeps the system from sleeping while it is held.
 ///
 /// `SetThreadExecutionState` applies to the calling thread only, so
 /// `acquire`, `release`, and drop must happen on the same thread
 /// (the BUG-02 lesson from `PowerSavingHelper` on the .NET side).
-/// Dropping the guard releases the execution state.
+/// The `_not_send` marker (`PhantomData<*mut ()>`) makes the guard
+/// `!Send`/`!Sync`, enforcing same-thread acquire/release/drop at
+/// compile time. Dropping the guard releases the execution state.
 pub struct ExecutionStateGuard {
     held: bool,
+    _not_send: PhantomData<*mut ()>,
 }
 
 #[cfg(windows)]
@@ -20,7 +25,10 @@ impl ExecutionStateGuard {
         let _ = unsafe {
             SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED)
         };
-        Self { held: true }
+        Self {
+            held: true,
+            _not_send: PhantomData,
+        }
     }
 
     pub fn release(&mut self) {
@@ -39,7 +47,10 @@ impl ExecutionStateGuard {
 #[cfg(not(windows))]
 impl ExecutionStateGuard {
     pub fn acquire() -> Self {
-        Self { held: true }
+        Self {
+            held: true,
+            _not_send: PhantomData,
+        }
     }
 
     pub fn release(&mut self) {
@@ -66,5 +77,15 @@ mod tests {
         guard.release();
         guard.release();
         drop(guard);
+    }
+
+    #[test]
+    fn held_transitions_on_acquire_and_release_and_stays_false() {
+        let mut guard = ExecutionStateGuard::acquire();
+        assert!(guard.held);
+        guard.release();
+        assert!(!guard.held);
+        guard.release();
+        assert!(!guard.held);
     }
 }
