@@ -1,3 +1,13 @@
+//! Minimal spike models for read-compat verification only.
+//!
+//! WARNING — do not write back with these types: they model only a subset of
+//! the real JSON fields (e.g. `TemplateEntry` omits title/tags/schedule and
+//! other fields), so serializing an entry silently drops every unmodeled
+//! field. Token-bearing fields (e.g. `YoutubeAccountEntry` refresh tokens)
+//! must never be passed to the frontend, emitted as events, or written to
+//! logs. These types are provisional spike types until the Phase 1 full
+//! model replaces them.
+
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountListFile {
