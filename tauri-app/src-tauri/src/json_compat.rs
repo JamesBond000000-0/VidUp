@@ -1,0 +1,101 @@
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountListFile {
+    pub youtube_accounts: Vec<YoutubeAccountEntry>,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YoutubeAccountEntry {
+    pub guid: String,
+    pub name: String,
+    pub refresh_token: Option<String>,
+    pub refresh_token_custom_api_credentials: Option<String>,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TemplateListFile {
+    pub templates: Vec<TemplateEntry>,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TemplateEntry {
+    pub guid: String,
+    pub created: chrono::DateTime<chrono::FixedOffset>,
+    pub name: String,
+    pub visibility: String,
+    pub playlist: Option<String>,
+    pub youtube_account: Option<String>,
+}
+
+pub fn load_account_list(
+    path: &std::path::Path,
+) -> Result<AccountListFile, Box<dyn std::error::Error>> {
+    let text = std::fs::read_to_string(path)?;
+    Ok(serde_json::from_str(&text)?)
+}
+
+pub fn load_template_list(
+    path: &std::path::Path,
+) -> Result<TemplateListFile, Box<dyn std::error::Error>> {
+    let text = std::fs::read_to_string(path)?;
+    Ok(serde_json::from_str(&text)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn fixture_dir(name: &str) -> PathBuf {
+        Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../VidUp.Test/TestConfigs"
+        ))
+        .join(name)
+    }
+
+    #[test]
+    fn loads_account_fixture_with_exact_guid() {
+        let path = fixture_dir("BasicTests_AddUploadWithoutTemplateMatch").join("accountlist.json");
+        let file = load_account_list(&path).unwrap();
+        assert_eq!(file.youtube_accounts.len(), 1);
+        assert_eq!(file.youtube_accounts[0].guid, "8aa4ba25-5c5e-4206-86f1-9de211b34bd0");
+        assert_eq!(file.youtube_accounts[0].name, "DefaultAccount");
+        assert_eq!(file.youtube_accounts[0].refresh_token, None);
+    }
+
+    #[test]
+    fn loads_template_fixture_refs_and_offset() {
+        let path = fixture_dir("BasicTests_AddUploadWithoutTemplateMatch").join("templatelist.json");
+        let file = load_template_list(&path).unwrap();
+        assert_eq!(file.templates.len(), 1);
+        let template = &file.templates[0];
+        assert_eq!(template.guid, "61ed37cf-2e7c-4f98-8348-9b469a76fc66");
+        assert_eq!(template.name, "First Template");
+        assert_eq!(template.visibility, "Private");
+        assert_eq!(template.playlist.as_deref(), Some("FirstPlaylistId"));
+        assert_eq!(template.youtube_account.as_deref(), Some("8aa4ba25-5c5e-4206-86f1-9de211b34bd0"));
+        assert_eq!(template.created.offset().local_minus_utc(), 2 * 3600);
+    }
+
+    #[test]
+    fn template_roundtrip_keeps_id_string_refs() {
+        let path = fixture_dir("BasicTests_AddUploadWithoutTemplateMatch").join("templatelist.json");
+        let original: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let file = load_template_list(&path).unwrap();
+        let written: serde_json::Value = serde_json::to_value(&file).unwrap();
+        // フィクスチャの必須キー（guid/playlists参照）が欠落していないこと
+        assert_eq!(written["templates"][0]["playlist"], original["templates"][0]["playlist"]);
+        assert_eq!(written["templates"][0]["youtubeAccount"], original["templates"][0]["youtubeAccount"]);
+    }
+
+    #[test]
+    fn truncated_uploads_fixture_is_error_not_panic() {
+        let path = fixture_dir("BrokenJson_TruncatedUploads").join("uploads.json");
+        let result: Result<serde_json::Value, _> = serde_json::from_str(&std::fs::read_to_string(&path).unwrap());
+        assert!(result.is_err());
+    }
+}
