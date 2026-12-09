@@ -33,6 +33,12 @@ namespace Drexel.VidUp.UI.ViewModels
         private string lastThumbnailFallbackFilePathAdded = null;
         private string lastImageFilePathAdded = null;
 
+        //ImageBitmap cache (P-3): see UploadViewModel - avoids re-decoding the
+        //full resolution image on every binding evaluation.
+        private string cachedImagePath;
+        private long cachedImageLastWriteUtcTicks;
+        private BitmapImage cachedImageBitmap;
+
         //needs to be a separate field if the user cancels the account change it needs to 
         //be set once to the new selected value and then reverted back to reflect
         //the change in the GUI.
@@ -115,7 +121,7 @@ namespace Drexel.VidUp.UI.ViewModels
                     this.template.Playlist = value.Playlist;
                 }
 
-                JsonSerializationContent.JsonSerializer.SerializeTemplateList();
+                JsonSerializationContent.JsonSerializer.ScheduleSerializeTemplateList();
                 this.raisePropertyChanged("SelectedPlaylist");
             }
         }
@@ -169,8 +175,8 @@ namespace Drexel.VidUp.UI.ViewModels
             {
                 YoutubeAccount oldAccount = this.template.YoutubeAccount;
                 this.template.YoutubeAccount = youtubeAccount;
-                JsonSerializationContent.JsonSerializer.SerializeTemplateList();
-                JsonSerializationContent.JsonSerializer.SerializeAllUploads();
+                JsonSerializationContent.JsonSerializer.ScheduleSerializeTemplateList();
+                JsonSerializationContent.JsonSerializer.ScheduleSerializeAllUploads();
                 EventAggregator.Instance.Publish(new TemplateDisplayPropertyChangedMessage("youtubeaccount"));
                 EventAggregator.Instance.Publish(new TemplateYoutubeAccountChangedMessage(this.template, oldAccount, youtubeAccount));
             }
@@ -198,7 +204,7 @@ namespace Drexel.VidUp.UI.ViewModels
             set
             {
                 this.template.Name = value;
-                JsonSerializationContent.JsonSerializer.SerializeTemplateList();
+                JsonSerializationContent.JsonSerializer.ScheduleSerializeTemplateList();
                 this.raisePropertyChanged("Name");
                 EventAggregator.Instance.Publish(new TemplateDisplayPropertyChangedMessage("name"));
             }
@@ -210,7 +216,7 @@ namespace Drexel.VidUp.UI.ViewModels
             set
             {
                 this.template.Title = value;
-                JsonSerializationContent.JsonSerializer.SerializeTemplateList();
+                JsonSerializationContent.JsonSerializer.ScheduleSerializeTemplateList();
                 this.raisePropertyChanged("Title");
 
             }
@@ -221,7 +227,7 @@ namespace Drexel.VidUp.UI.ViewModels
             set
             {
                 this.template.Description = value;
-                JsonSerializationContent.JsonSerializer.SerializeTemplateList();
+                JsonSerializationContent.JsonSerializer.ScheduleSerializeTemplateList();
                 this.raisePropertyChanged("Description");
 
             }
@@ -233,7 +239,7 @@ namespace Drexel.VidUp.UI.ViewModels
             set
             {
                 this.template.Tags = new List<string>(value.Split(','));
-                JsonSerializationContent.JsonSerializer.SerializeTemplateList();
+                JsonSerializationContent.JsonSerializer.ScheduleSerializeTemplateList();
                 this.raisePropertyChanged("TagsAsString");
             }
         }
@@ -251,7 +257,7 @@ namespace Drexel.VidUp.UI.ViewModels
                 }
 
                 this.template.YtVisibility = value;
-                JsonSerializationContent.JsonSerializer.SerializeTemplateList();
+                JsonSerializationContent.JsonSerializer.ScheduleSerializeTemplateList();
                 this.raisePropertyChanged("UsePublishAtSchedule");
                 this.raisePropertyChanged("SelectedVisibility");
             }
@@ -269,18 +275,37 @@ namespace Drexel.VidUp.UI.ViewModels
         {
             get
             {
-                if(this.template != null && File.Exists(this.template.ImageFilePathForRendering))
+                string imagePath = this.template != null ? this.template.ImageFilePathForRendering : null;
+                if (string.IsNullOrWhiteSpace(imagePath) || !File.Exists(imagePath))
                 {
-                    BitmapImage bitmap = new BitmapImage();
-                    bitmap.BeginInit();
-                    bitmap.UriSource = new Uri(this.template.ImageFilePathForRendering, UriKind.Absolute);
-                    bitmap.CacheOption = BitmapCacheOption.OnLoad;
-                    bitmap.EndInit();
-
-                    return bitmap;
+                    this.cachedImagePath = null;
+                    this.cachedImageBitmap = null;
+                    return null;
                 }
 
-                return null;
+                long lastWriteUtcTicks = File.GetLastWriteTimeUtc(imagePath).Ticks;
+                if (this.cachedImageBitmap != null
+                    && string.Equals(this.cachedImagePath, imagePath, StringComparison.OrdinalIgnoreCase)
+                    && this.cachedImageLastWriteUtcTicks == lastWriteUtcTicks)
+                {
+                    return this.cachedImageBitmap;
+                }
+
+                BitmapImage bitmap = new BitmapImage();
+                bitmap.BeginInit();
+                bitmap.UriSource = new Uri(imagePath, UriKind.Absolute);
+                bitmap.CacheOption = BitmapCacheOption.OnLoad;
+                //the image is displayed in a ~620px wide banner; decode at
+                //banner width (2x for high DPI) instead of native resolution
+                bitmap.DecodePixelWidth = 1240;
+                bitmap.EndInit();
+                bitmap.Freeze();
+
+                this.cachedImagePath = imagePath;
+                this.cachedImageLastWriteUtcTicks = lastWriteUtcTicks;
+                this.cachedImageBitmap = bitmap;
+
+                return bitmap;
             }
         }
 
@@ -294,7 +319,7 @@ namespace Drexel.VidUp.UI.ViewModels
                 this.raisePropertyChanged("LastImageFilePathAdded");
 
                 this.template.ImageFilePathForEditing = value;
-                JsonSerializationContent.JsonSerializer.SerializeTemplateList();
+                JsonSerializationContent.JsonSerializer.ScheduleSerializeTemplateList();
 
                 this.raisePropertyChanged("ImageBitmap");
                 this.raisePropertyChanged("ImageFilePathForEditing");
@@ -312,7 +337,7 @@ namespace Drexel.VidUp.UI.ViewModels
             set
             {
                 this.template.RootFolderPath = value;
-                JsonSerializationContent.JsonSerializer.SerializeTemplateList();
+                JsonSerializationContent.JsonSerializer.ScheduleSerializeTemplateList();
                 this.raisePropertyChanged("RootFolderPath");
             }
         }
@@ -323,7 +348,7 @@ namespace Drexel.VidUp.UI.ViewModels
             set
             {
                 this.template.PartOfFileName = value;
-                JsonSerializationContent.JsonSerializer.SerializeTemplateList();
+                JsonSerializationContent.JsonSerializer.ScheduleSerializeTemplateList();
                 this.raisePropertyChanged("PartOfFileName");
             }
         }
@@ -334,7 +359,7 @@ namespace Drexel.VidUp.UI.ViewModels
             set
             {
                 this.template.ThumbnailFolderPath = value;
-                JsonSerializationContent.JsonSerializer.SerializeTemplateList();
+                JsonSerializationContent.JsonSerializer.ScheduleSerializeTemplateList();
                 this.raisePropertyChanged("ThumbnailFolderPath");
             }
         }
@@ -348,7 +373,7 @@ namespace Drexel.VidUp.UI.ViewModels
                 this.lastThumbnailFallbackFilePathAdded = value;
                 this.raisePropertyChanged("LastThumbnailFallbackFilePathAdded");
                 this.template.ThumbnailFallbackFilePath = value;
-                JsonSerializationContent.JsonSerializer.SerializeTemplateList();
+                JsonSerializationContent.JsonSerializer.ScheduleSerializeTemplateList();
                 this.raisePropertyChanged("ThumbnailFallbackFilePath");
             }
         }
@@ -364,7 +389,7 @@ namespace Drexel.VidUp.UI.ViewModels
             set
             {
                 this.template.IsDefault = value;
-                JsonSerializationContent.JsonSerializer.SerializeTemplateList();
+                JsonSerializationContent.JsonSerializer.ScheduleSerializeTemplateList();
                 this.raisePropertyChanged("IsDefault");
                 EventAggregator.Instance.Publish(new TemplateDisplayPropertyChangedMessage("default"));
             }
@@ -384,7 +409,7 @@ namespace Drexel.VidUp.UI.ViewModels
                 }
 
                 this.template.UsePublishAtSchedule = value;
-                JsonSerializationContent.JsonSerializer.SerializeTemplateList();
+                JsonSerializationContent.JsonSerializer.ScheduleSerializeTemplateList();
                 this.raisePropertyChanged("SelectedVisibility");
                 this.raisePropertyChanged("UsePublishAtSchedule");
             }
@@ -396,7 +421,7 @@ namespace Drexel.VidUp.UI.ViewModels
             set
             {
                 this.template.SetPlaylistAfterPublication = value;
-                JsonSerializationContent.JsonSerializer.SerializeTemplateList();
+                JsonSerializationContent.JsonSerializer.ScheduleSerializeTemplateList();
                 this.raisePropertyChanged("SetPlaylistAfterPublication");
             }
         }
@@ -415,7 +440,7 @@ namespace Drexel.VidUp.UI.ViewModels
             set
             {
                 this.template.TemplateMode = value;
-                JsonSerializationContent.JsonSerializer.SerializeTemplateList();
+                JsonSerializationContent.JsonSerializer.ScheduleSerializeTemplateList();
                 this.raisePropertyChanged("SelectedTemplateMode");
             }
         }
@@ -453,7 +478,7 @@ namespace Drexel.VidUp.UI.ViewModels
             set
             {
                 this.template.PlaceholderFolderPath = value;
-                JsonSerializationContent.JsonSerializer.SerializeTemplateList();
+                JsonSerializationContent.JsonSerializer.ScheduleSerializeTemplateList();
                 this.raisePropertyChanged("PlaceholderFolderPath");
             }
         }
@@ -464,7 +489,7 @@ namespace Drexel.VidUp.UI.ViewModels
             set
             {
                 this.template.VideoLanguage = value;
-                JsonSerializationContent.JsonSerializer.SerializeTemplateList();
+                JsonSerializationContent.JsonSerializer.ScheduleSerializeTemplateList();
                 this.raisePropertyChanged("SelectedVideoLanguage");
             }
         }
@@ -475,7 +500,7 @@ namespace Drexel.VidUp.UI.ViewModels
             set
             {
                 this.template.DescriptionLanguage = value;
-                JsonSerializationContent.JsonSerializer.SerializeTemplateList();
+                JsonSerializationContent.JsonSerializer.ScheduleSerializeTemplateList();
                 this.raisePropertyChanged("SelectedDescriptionLanguage");
             }
         }
@@ -491,7 +516,7 @@ namespace Drexel.VidUp.UI.ViewModels
             set
             {
                 this.template.Category = value;
-                JsonSerializationContent.JsonSerializer.SerializeTemplateList();
+                JsonSerializationContent.JsonSerializer.ScheduleSerializeTemplateList();
                 this.raisePropertyChanged("SelectedCategory");
             }
         }
@@ -502,7 +527,7 @@ namespace Drexel.VidUp.UI.ViewModels
             set
             {
                 this.template.EnableAutomation = value;
-                JsonSerializationContent.JsonSerializer.SerializeTemplateList();
+                JsonSerializationContent.JsonSerializer.ScheduleSerializeTemplateList();
                 this.raisePropertyChanged("EnableAutomation");
             }
         }
@@ -513,7 +538,7 @@ namespace Drexel.VidUp.UI.ViewModels
             set
             {
                 this.template.AutomationSettings.AddNewFilesAutomatically = value;
-                JsonSerializationContent.JsonSerializer.SerializeTemplateList();
+                JsonSerializationContent.JsonSerializer.ScheduleSerializeTemplateList();
                 this.raisePropertyChanged("AddNewFilesAutomatically");
             }
         }
@@ -524,7 +549,7 @@ namespace Drexel.VidUp.UI.ViewModels
             set
             {
                 this.template.AutomationSettings.FileFilter = value;
-                JsonSerializationContent.JsonSerializer.SerializeTemplateList();
+                JsonSerializationContent.JsonSerializer.ScheduleSerializeTemplateList();
                 this.raisePropertyChanged("FileFilter");
             }
         }
@@ -535,7 +560,7 @@ namespace Drexel.VidUp.UI.ViewModels
             set
             {
                 this.template.AutomationSettings.DeviatingFolderPath = value;
-                JsonSerializationContent.JsonSerializer.SerializeTemplateList();
+                JsonSerializationContent.JsonSerializer.ScheduleSerializeTemplateList();
                 this.raisePropertyChanged("DeviatingFolderPath");
             }
         }
@@ -557,7 +582,7 @@ namespace Drexel.VidUp.UI.ViewModels
             set
             {
                 this.template.AutomationSettings.AddWithStatus = value;
-                JsonSerializationContent.JsonSerializer.SerializeTemplateList();
+                JsonSerializationContent.JsonSerializer.ScheduleSerializeTemplateList();
                 this.raisePropertyChanged("AddWithStatusSelectedUploadStatus");
             }
         }
@@ -568,7 +593,7 @@ namespace Drexel.VidUp.UI.ViewModels
             set
             {
                 this.template.AutomationSettings.StartUploadingAfterAdd = value;
-                JsonSerializationContent.JsonSerializer.SerializeTemplateList();
+                JsonSerializationContent.JsonSerializer.ScheduleSerializeTemplateList();
                 this.raisePropertyChanged("StartUploadingAfterAdd");
             }
         }
@@ -579,7 +604,7 @@ namespace Drexel.VidUp.UI.ViewModels
             set
             {
                 this.template.AutomationSettings.ExecuteAfterEachPath = value;
-                JsonSerializationContent.JsonSerializer.SerializeTemplateList();
+                JsonSerializationContent.JsonSerializer.ScheduleSerializeTemplateList();
                 this.raisePropertyChanged("ExecuteAfterEachPath");
             }
         }
@@ -590,7 +615,7 @@ namespace Drexel.VidUp.UI.ViewModels
             set
             {
                 this.template.AutomationSettings.ExecuteAfterTemplatePath = value;
-                JsonSerializationContent.JsonSerializer.SerializeTemplateList();
+                JsonSerializationContent.JsonSerializer.ScheduleSerializeTemplateList();
                 this.raisePropertyChanged("ExecuteAfterTemplatePath");
             }
         }
@@ -601,7 +626,7 @@ namespace Drexel.VidUp.UI.ViewModels
             set
             {
                 this.template.AutomationSettings.ExecuteAfterAllPath = value;
-                JsonSerializationContent.JsonSerializer.SerializeTemplateList();
+                JsonSerializationContent.JsonSerializer.ScheduleSerializeTemplateList();
                 this.raisePropertyChanged("ExecuteAfterAllPath");
             }
         }
@@ -985,7 +1010,7 @@ namespace Drexel.VidUp.UI.ViewModels
             {
                 PublishAtScheduleViewModel data = (PublishAtScheduleViewModel)view.DataContext;
                 this.template.PublishAtSchedule = data.Schedule;
-                JsonSerializationContent.JsonSerializer.SerializeTemplateList();
+                JsonSerializationContent.JsonSerializer.ScheduleSerializeTemplateList();
             }
         }
 

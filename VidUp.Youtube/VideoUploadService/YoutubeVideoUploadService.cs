@@ -111,10 +111,24 @@ namespace Drexel.VidUp.Youtube.VideoUploadService
                 return UploadResult.FailedWithoutDataSent;
             }
 
+            //baseline for the stopped/failed-with-data classification; declared
+            //before the try so the cancellation handling in the outer catch can
+            //use it even when cancellation happens during initialization (C-1)
+            long initialUploadBytesSent = upload.BytesSent;
+
             try
             {
                 Tracer.Write($"YoutubeVideoUploadService.Upload: Initialize upload.");
                 ResumeCheckResult resumeCheck = await YoutubeVideoUploadService.initializeUploadAsync(upload, resumableSessionUriSet, cancellationToken, statsGate).ConfigureAwait(false);
+                if (resumeCheck == ResumeCheckResult.Stopped)
+                {
+                    //cancellation during initialization must stop the whole
+                    //session as Stopped, never mark the upload (and, via the
+                    //caller loop, the rest of the queue) as Failed (C-1)
+                    Tracer.Write($"YoutubeVideoUploadService.Upload: End, stopped during initialization.");
+                    return YoutubeVideoUploadService.getResult(upload.BytesSent, initialUploadBytesSent, true);
+                }
+
                 if (resumeCheck == ResumeCheckResult.Failed)
                 {
                     return UploadResult.FailedWithoutDataSent;
@@ -129,7 +143,7 @@ namespace Drexel.VidUp.Youtube.VideoUploadService
                     return UploadResult.Finished;
                 }
 
-                long initialUploadBytesSent = upload.BytesSent;
+                initialUploadBytesSent = upload.BytesSent;
                 long lastResumePositionBeforeError = upload.BytesSent;
 
                 JsonSerializationContent.JsonSerializer.SerializeAllUploads();
@@ -169,6 +183,12 @@ namespace Drexel.VidUp.Youtube.VideoUploadService
 
                             Tracer.Write($"YoutubeVideoUploadService.Upload: Getting range due to upload retry.");
                             ResumeCheckResult retryCheck = await YoutubeVideoUploadService.getResumePositionAsync(upload, cancellationToken, statsGate).ConfigureAwait(false);
+                            if (retryCheck == ResumeCheckResult.Stopped)
+                            {
+                                YoutubeVideoUploadService.clearStream();
+                                return YoutubeVideoUploadService.getResult(upload.BytesSent, initialUploadBytesSent, true);
+                            }
+
                             if (retryCheck == ResumeCheckResult.Failed)
                             {
                                 YoutubeVideoUploadService.clearStream();
@@ -211,7 +231,7 @@ namespace Drexel.VidUp.Youtube.VideoUploadService
                         {
                             try
                             {
-                                using (HttpRequestMessage requestMessage = await HttpHelper.GetAuthenticatedRequestMessageAsync(upload.YoutubeAccount, HttpMethod.Put, upload.ResumableSessionUri).ConfigureAwait(false))
+                                using (HttpRequestMessage requestMessage = await HttpHelper.GetAuthenticatedRequestMessageAsync(upload.YoutubeAccount, HttpMethod.Put, upload.ResumableSessionUri, cancellationToken).ConfigureAwait(false))
                                 {
                                     
                                     requestMessage.Content = streamContent;
@@ -246,6 +266,12 @@ namespace Drexel.VidUp.Youtube.VideoUploadService
 
                                                 YoutubeVideoUploadService.clearStream();
                                                 return UploadResult.Finished;
+                                            }
+
+                                            if (stateCheck == ResumeCheckResult.Stopped)
+                                            {
+                                                YoutubeVideoUploadService.clearStream();
+                                                return YoutubeVideoUploadService.getResult(upload.BytesSent, initialUploadBytesSent, true);
                                             }
 
                                             if (stateCheck == ResumeCheckResult.Failed)
@@ -283,7 +309,8 @@ namespace Drexel.VidUp.Youtube.VideoUploadService
                             }
                             catch (TaskCanceledException e)
                             {
-                                if (e.InnerException is TimeoutException)
+                                //an explicit stop wins over the timeout classification (C-1)
+                                if (!cancellationToken.IsCancellationRequested && e.InnerException is TimeoutException)
                                 {
                                     Tracer.Write($"YoutubeVideoUploadService.Upload: resume position {lastResumePositionBeforeError} try {uploadTry} upload timeout, current position {upload.BytesSent}.");
                                     upload.AddStatusInformation(StatusInformationCreator.Create("ERR0021", $"Timeout on upload resume position {lastResumePositionBeforeError} try {uploadTry}, current position {upload.BytesSent}."));
@@ -328,6 +355,23 @@ namespace Drexel.VidUp.Youtube.VideoUploadService
                                 error = true;
                                 uploadTry++;
                             }
+                            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                            {
+                                //cancellation raised outside the send itself (e.g. in a
+                                //nested resume check) is a stop, not a send failure (C-1)
+                                Tracer.Write($"YoutubeVideoUploadService.Upload: End, Upload stopped by user (OperationCanceledException).");
+
+                                ThrottledBufferedStream currentStream = YoutubeVideoUploadService.stream;
+                                if (currentStream != null)
+                                {
+                                    upload.BytesSent = currentStream.Position;
+                                }
+
+                                await YoutubeVideoUploadService.setUploadStatusAsync(upload, UplStatus.Stopped, statsGate).ConfigureAwait(false);
+
+                                YoutubeVideoUploadService.clearStream();
+                                return YoutubeVideoUploadService.getResult(upload.BytesSent, initialUploadBytesSent, true);
+                            }
                             catch (Exception e)
                             {
                                 Tracer.Write($"YoutubeVideoUploadService.Upload: HttpClient.SendAsync Exception resume position {lastResumePositionBeforeError.ToString("N0")} try {uploadTry}: {e.ToString()}.");
@@ -344,6 +388,24 @@ namespace Drexel.VidUp.Youtube.VideoUploadService
                 {
                     YoutubeVideoUploadService.clearStream();
                 }
+            }
+            catch (OperationCanceledException e) when (cancellationToken.IsCancellationRequested)
+            {
+                //cancellation anywhere outside the inner PUT handling (retry
+                //delays, nested resume checks, token fetch) is a stop; marking
+                //the upload Failed here would poison the rest of the queue (C-1)
+                Tracer.Write($"YoutubeVideoUploadService.Upload: End, stopped by user: {e.ToString()}.");
+
+                ThrottledBufferedStream currentStream = YoutubeVideoUploadService.stream;
+                if (currentStream != null)
+                {
+                    upload.BytesSent = currentStream.Position;
+                }
+
+                await YoutubeVideoUploadService.setUploadStatusAsync(upload, UplStatus.Stopped, statsGate).ConfigureAwait(false);
+
+                YoutubeVideoUploadService.clearStream();
+                return YoutubeVideoUploadService.getResult(upload.BytesSent, initialUploadBytesSent, true);
             }
             catch (Exception e)
             {
@@ -379,6 +441,15 @@ namespace Drexel.VidUp.Youtube.VideoUploadService
             }
         }
 
+        //Marks the upload Stopped (never Failed) after a user cancellation and
+        //reports ResumeCheckResult.Stopped to the caller, so a stop during the
+        //resume check or session initialization cannot fail the whole queue (C-1)
+        private static async Task<ResumeCheckResult> stoppedAsync(Upload upload, SemaphoreSlim statsGate)
+        {
+            await YoutubeVideoUploadService.setUploadStatusAsync(upload, UplStatus.Stopped, statsGate).ConfigureAwait(false);
+            return ResumeCheckResult.Stopped;
+        }
+
         private static UploadResult getResult(long uploadBytesSent, long initialUploadByteSent, bool stopped)
         {
             if (uploadBytesSent - initialUploadByteSent > 1024 * 1024)
@@ -406,7 +477,13 @@ namespace Drexel.VidUp.Youtube.VideoUploadService
             if (string.IsNullOrWhiteSpace(upload.ResumableSessionUri))
             {
                 Tracer.Write($"YoutubeVideoUploadService.initializeUploadAsync: Requesting new upload/new resumable session uri.");
-                if (!await YoutubeVideoUploadService.requestNewUploadAsync(upload, cancellationToken, statsGate).ConfigureAwait(false))
+                ResumeCheckResult newUploadResult = await YoutubeVideoUploadService.requestNewUploadAsync(upload, cancellationToken, statsGate).ConfigureAwait(false);
+                if (newUploadResult == ResumeCheckResult.Stopped)
+                {
+                    return ResumeCheckResult.Stopped;
+                }
+
+                if (newUploadResult == ResumeCheckResult.Failed)
                 {
                     return ResumeCheckResult.Failed;
                 }
@@ -418,6 +495,11 @@ namespace Drexel.VidUp.Youtube.VideoUploadService
                 Tracer.Write($"YoutubeVideoUploadService.initializeUploadAsync: Continue upload, getting range.");
 
                 ResumeCheckResult resumeCheck = await YoutubeVideoUploadService.getResumePositionAsync(upload, cancellationToken, statsGate).ConfigureAwait(false);
+                if (resumeCheck == ResumeCheckResult.Stopped)
+                {
+                    return ResumeCheckResult.Stopped;
+                }
+
                 if (resumeCheck == ResumeCheckResult.Failed)
                 {
                     return ResumeCheckResult.Failed;
@@ -456,7 +538,19 @@ namespace Drexel.VidUp.Youtube.VideoUploadService
                     error = false;
 
                     //give a little time on IOException, e.g. to await router redial in on 24h disconnect
-                    await Task.Delay(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false);
+                    try
+                    {
+                        await Task.Delay(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        return await YoutubeVideoUploadService.stoppedAsync(upload, statsGate).ConfigureAwait(false);
+                    }
+                }
+
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    return await YoutubeVideoUploadService.stoppedAsync(upload, statsGate).ConfigureAwait(false);
                 }
 
                 try
@@ -465,7 +559,7 @@ namespace Drexel.VidUp.Youtube.VideoUploadService
                     long fileLength = new FileInfo(upload.FilePath).Length;
                     using (StreamContent streamContent = HttpHelper.GetStreamContentContentRangeOnly(fileLength))
                     using (HttpRequestMessage requestMessage = await HttpHelper.GetAuthenticatedRequestMessageAsync(
-                        upload.YoutubeAccount, HttpMethod.Put, upload.ResumableSessionUri).ConfigureAwait(false))
+                        upload.YoutubeAccount, HttpMethod.Put, upload.ResumableSessionUri, cancellationToken).ConfigureAwait(false))
                     {
                         requestMessage.Content = streamContent;
                         using (HttpResponseMessage responseMessage = await HttpHelper.StandardClient.SendAsync(requestMessage, cancellationToken).ConfigureAwait(false))
@@ -541,6 +635,10 @@ namespace Drexel.VidUp.Youtube.VideoUploadService
                     error = true;
                     requestTry++;
                 }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    return await YoutubeVideoUploadService.stoppedAsync(upload, statsGate).ConfigureAwait(false);
+                }
                 catch (Exception e)
                 {
                     Tracer.Write($"YoutubeVideoUploadService.getResumePositionAsync: Exception: {e.ToString()}.");
@@ -555,7 +653,9 @@ namespace Drexel.VidUp.Youtube.VideoUploadService
             return ResumeCheckResult.Resume;
         }
 
-        private static async Task<bool> requestNewUploadAsync(Upload upload, CancellationToken cancellationToken, SemaphoreSlim statsGate)
+        //Returns Resume instead of a bool so a user cancellation during session
+        //initialization is reported as Stopped, not Failed (C-1)
+        private static async Task<ResumeCheckResult> requestNewUploadAsync(Upload upload, CancellationToken cancellationToken, SemaphoreSlim statsGate)
         {
             Tracer.Write($"YoutubeVideoUploadService.requestNewUpload: Start.");
             YoutubeVideoPostRequest video = new YoutubeVideoPostRequest();
@@ -611,13 +711,25 @@ namespace Drexel.VidUp.Youtube.VideoUploadService
                         Tracer.Write($"YoutubeVideoUploadService.requestNewUpload: End, failed 3 times.");
                         upload.AddStatusInformation(StatusInformationCreator.Create("ERR0029", "Requesting new upload failed 3 times."));
                         await YoutubeVideoUploadService.setUploadStatusAsync(upload, UplStatus.Failed, statsGate).ConfigureAwait(false);
-                        return false;
+                        return ResumeCheckResult.Failed;
                     }
 
                     error = false;
 
                     //give a little time on IOException, e.g. to await router redial in on 24h disconnect
-                    await Task.Delay(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false);
+                    try
+                    {
+                        await Task.Delay(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        return await YoutubeVideoUploadService.stoppedAsync(upload, statsGate).ConfigureAwait(false);
+                    }
+                }
+
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    return await YoutubeVideoUploadService.stoppedAsync(upload, statsGate).ConfigureAwait(false);
                 }
 
                 try
@@ -625,7 +737,7 @@ namespace Drexel.VidUp.Youtube.VideoUploadService
                     Tracer.Write($"YoutubeVideoUploadService.requestNewUpload: Requesting new upload.");
                     using (ByteArrayContent byteArrayContent = HttpHelper.GetStreamContent(contentJson, "application/json"))
                     using (HttpRequestMessage requestMessage = await HttpHelper.GetAuthenticatedRequestMessageAsync(
-                        upload.YoutubeAccount, HttpMethod.Post, $"{YoutubeVideoUploadService.videoUploadEndpoint}?part=snippet,status&uploadType=resumable").ConfigureAwait(false))
+                        upload.YoutubeAccount, HttpMethod.Post, $"{YoutubeVideoUploadService.videoUploadEndpoint}?part=snippet,status&uploadType=resumable", cancellationToken).ConfigureAwait(false))
                     {
                         byteArrayContent.Headers.Add("Slug", httpHeaderCompatibleString);
                         byteArrayContent.Headers.Add("X-Upload-Content-Length", fileInfo.Length.ToString());
@@ -663,11 +775,15 @@ namespace Drexel.VidUp.Youtube.VideoUploadService
                     {
                         await YoutubeVideoUploadService.setUploadStatusAsync(upload, UplStatus.Failed, statsGate).ConfigureAwait(false);
                         Tracer.Write($"YoutubeVideoUploadService.requestNewUpload: End, quota exceeded.");
-                        return false;
+                        return ResumeCheckResult.Failed;
                     }
 
                     error = true;
                     requestTry++;
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    return await YoutubeVideoUploadService.stoppedAsync(upload, statsGate).ConfigureAwait(false);
                 }
                 catch (Exception e)
                 {
@@ -680,7 +796,7 @@ namespace Drexel.VidUp.Youtube.VideoUploadService
 
             } while (error);
 
-            return true;
+            return ResumeCheckResult.Resume;
         }
     }
 }

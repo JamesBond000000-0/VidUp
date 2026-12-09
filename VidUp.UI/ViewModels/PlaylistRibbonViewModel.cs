@@ -749,8 +749,18 @@ namespace Drexel.VidUp.UI.ViewModels
                     return result;
                 }
 
+                //only this account's playlists may be judged against this
+                //account's response: a video of another account is absent from
+                //the response by definition and must not be marked as deleted
+                //on YouTube (H-1, multi-account corruption)
+                noUploadsLeftPlaylists.Clear();
                 foreach (KeyValuePair<Playlist, List<Upload>> playlistVideosWithoutPlaylist in uploadsWithoutPlaylistByPlaylist)
                 {
+                    if (!object.ReferenceEquals(playlistVideosWithoutPlaylist.Key.YoutubeAccount, accountVideoIds.Key))
+                    {
+                        continue;
+                    }
+
                     foreach (Upload upload in playlistVideosWithoutPlaylist.Value)
                     {
                         //if video id is not included in response it was deleted on YT.
@@ -769,7 +779,7 @@ namespace Drexel.VidUp.UI.ViewModels
                         }
                         else
                         {
-                            result.PublicByVideo.Add(upload.VideoId, isPublicResult.IsPublicByVideoId[upload.VideoId]);
+                            result.PublicByVideo[upload.VideoId] = isPublicResult.IsPublicByVideoId[upload.VideoId];
                         }
                     }
 

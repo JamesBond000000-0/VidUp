@@ -9,7 +9,10 @@ namespace Drexel.VidUp.Youtube.VideoUploadService
     {
         Failed,
         Resume,
-        Completed
+        Completed,
+        //the user cancelled while checking/initializing; distinct from Failed
+        //so the caller marks the upload Stopped instead of Failed (C-1)
+        Stopped
     }
 
     //Classifies the answer to a resumable upload status query (BUG-05).

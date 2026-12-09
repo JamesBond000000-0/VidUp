@@ -5,6 +5,7 @@ using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.ComponentModel;
 using System.IO;
+using System.Runtime.Serialization;
 using Newtonsoft.Json;
 
 namespace Drexel.VidUp.Business
@@ -28,6 +29,20 @@ namespace Drexel.VidUp.Business
             {
                 this.youtubeAccounts = youtubeAccounts;
             }
+        }
+
+        [OnDeserialized()]
+        private void OnDeserializedMethod(StreamingContext context)
+        {
+            //explicit nulls in the json overwrite the constructor initialization
+            //(BUG-23 pattern); restore the empty default and drop null entries
+            //so later lookups cannot run into a NullReferenceException (H-2)
+            if (this.youtubeAccounts == null)
+            {
+                this.youtubeAccounts = new List<YoutubeAccount>();
+            }
+
+            this.youtubeAccounts.RemoveAll(youtubeAccount => youtubeAccount == null);
         }
 
         public YoutubeAccount this[int index]

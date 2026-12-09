@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.ComponentModel;
+using System.Runtime.Serialization;
 using Drexel.VidUp.Utils;
 using Newtonsoft.Json;
 
@@ -34,6 +35,20 @@ namespace Drexel.VidUp.Business
             {
                 this.playlists = playlists;
             }
+        }
+
+        [OnDeserialized()]
+        private void OnDeserializedMethod(StreamingContext context)
+        {
+            //explicit nulls in the json overwrite the constructor initialization
+            //(BUG-23 pattern); restore the empty default and drop null entries
+            //so later lookups cannot run into a NullReferenceException (H-2)
+            if (this.playlists == null)
+            {
+                this.playlists = new List<Playlist>();
+            }
+
+            this.playlists.RemoveAll(playlist => playlist == null);
         }
 
         public Playlist this[int index]

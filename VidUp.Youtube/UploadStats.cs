@@ -200,6 +200,13 @@ namespace Drexel.VidUp.Youtube
 
         public void NewUpload(Upload upload)
         {
+            //the timer thread enumerates this state in Update() under the same
+            //gate; without it, appending to 'uploaded' here raced that
+            //enumeration (H-4)
+            this.statsGate.Wait();
+
+            try
+            {
             if (this.currentUpload != null)
             {
                 //only the bytes actually sent count towards the progress; adding
@@ -212,6 +219,11 @@ namespace Drexel.VidUp.Youtube
 
             this.currentUpload = upload;
             this.currentUploadBytesSentInitial = upload.BytesSent;
+            }
+            finally
+            {
+                this.statsGate.Release();
+            }
         }
     }
 }

@@ -277,10 +277,31 @@ namespace Drexel.VidUp.Json.Content
             }
 
             JsonSerializer serializer = new JsonSerializer();
-            using (StreamReader sr = new StreamReader(this.getReadFilePath(this.youtubeAccountListFilePath)))
-            using (JsonReader reader = new JsonTextReader(sr))
+            try
             {
-                DeserializationRepositoryContent.YoutubeAccountList = serializer.Deserialize<YoutubeAccountList>(reader);
+                using (StreamReader sr = new StreamReader(this.getReadFilePath(this.youtubeAccountListFilePath)))
+                using (JsonReader reader = new JsonTextReader(sr))
+                {
+                    DeserializationRepositoryContent.YoutubeAccountList = serializer.Deserialize<YoutubeAccountList>(reader);
+                }
+            }
+            catch (Exception ex)
+            {
+                //a broken accountlist.json (and no readable backup, see
+                //getReadFilePath) must not abort startup (H-2, same policy as
+                //uploads.json in BUG-01): continue with a default account.
+                Tracer.Write($"JsonDeserializationContent.deserializeYoutubeAccountList: accountlist storage file could not be deserialized ({ex.GetType().Name}: {ex.Message}), continuing with default account.");
+                DeserializationRepositoryContent.YoutubeAccountList = new YoutubeAccountList(null);
+                DeserializationRepositoryContent.YoutubeAccountList.AddYoutubeAccount(new YoutubeAccount("Default Account"));
+                return true;
+            }
+
+            if (DeserializationRepositoryContent.YoutubeAccountList == null)
+            {
+                Tracer.Write($"JsonDeserializationContent.deserializeYoutubeAccountList: accountlist storage file contained null, continuing with default account.");
+                DeserializationRepositoryContent.YoutubeAccountList = new YoutubeAccountList(null);
+                DeserializationRepositoryContent.YoutubeAccountList.AddYoutubeAccount(new YoutubeAccount("Default Account"));
+                return true;
             }
 
             Tracer.Write($"JsonDeserializationContent.deserializeYoutubeAccountList: End.");
@@ -299,11 +320,42 @@ namespace Drexel.VidUp.Json.Content
 
             JsonSerializer serializer = new JsonSerializer();
             serializer.Converters.Add(new YoutubeAccountGuidStringConverter());
-
-            using (StreamReader sr = new StreamReader(this.getReadFilePath(this.playlistListFilePath)))
-            using (JsonReader reader = new JsonTextReader(sr))
+            //a broken value in one record must not fail the whole file (H-2,
+            //same salvage policy as uploads/templates); structural errors are
+            //left to the try/catch below
+            serializer.Error += (sender, args) =>
             {
-                DeserializationRepositoryContent.PlaylistList = serializer.Deserialize<PlaylistList>(reader);
+                if (args.ErrorContext.Error is JsonReaderException
+                    || args.ErrorContext.Error.Message.StartsWith("Unexpected end"))
+                {
+                    return;
+                }
+
+                Tracer.Write($"JsonDeserializationContent.deserializePlaylistList: Error in playlist storage file, skipping broken value: {args.ErrorContext.Error.Message}");
+                args.ErrorContext.Handled = true;
+            };
+
+            try
+            {
+                using (StreamReader sr = new StreamReader(this.getReadFilePath(this.playlistListFilePath)))
+                using (JsonReader reader = new JsonTextReader(sr))
+                {
+                    DeserializationRepositoryContent.PlaylistList = serializer.Deserialize<PlaylistList>(reader);
+                }
+            }
+            catch (Exception ex)
+            {
+                //a broken playlistlist.json (and no readable backup) must not
+                //abort startup (H-2): continue with an empty list and leave the
+                //broken file untouched on disk, like uploads.json (BUG-01).
+                Tracer.Write($"JsonDeserializationContent.deserializePlaylistList: playlist storage file could not be deserialized ({ex.GetType().Name}: {ex.Message}), continuing with empty playlist list.");
+                DeserializationRepositoryContent.PlaylistList = new PlaylistList(null);
+                return false;
+            }
+
+            if (DeserializationRepositoryContent.PlaylistList == null)
+            {
+                DeserializationRepositoryContent.PlaylistList = new PlaylistList(null);
             }
 
             Tracer.Write($"JsonDeserializationContent.deserializePlaylistList: End.");
@@ -315,6 +367,9 @@ namespace Drexel.VidUp.Json.Content
             Tracer.Write($"JsonDeserializationContent.deserializeAllUploads: Start.");
             if (!File.Exists(this.allUploadsFilePath))
             {
+                //do not leave a previous load's list behind in this process:
+                //a later stage would resurrect uploads that are not on disk (H-2)
+                JsonDeserializationContent.AllUploads = new List<Upload>();
                 Tracer.Write($"JsonDeserializationContent.deserializeAllUploads: End, no all uploads storage file found.");
                 return;
             }
@@ -359,6 +414,11 @@ namespace Drexel.VidUp.Json.Content
                 //must not abort the whole startup (BUG-01). Continue with an empty
                 //list and leave the broken file untouched on disk.
                 Tracer.Write($"JsonDeserializationContent.deserializeAllUploads: uploads storage file could not be deserialized ({ex.GetType().Name}: {ex.Message}), continuing with empty uploads list.");
+                JsonDeserializationContent.AllUploads = new List<Upload>();
+            }
+
+            if (JsonDeserializationContent.AllUploads == null)
+            {
                 JsonDeserializationContent.AllUploads = new List<Upload>();
             }
 
@@ -411,27 +471,42 @@ namespace Drexel.VidUp.Json.Content
             //Deserializing the property value directly also still avoids creating a
             //TemplateList, whose constructor would add event listeners etc.
             JToken templatesToken = null;
-            using (StreamReader sr = new StreamReader(this.getReadFilePath(this.templateListFilePath)))
-            using (JsonReader reader = new JsonTextReader(sr))
+            try
             {
-                JToken rootToken = JToken.Load(reader);
-                if (rootToken.Type == JTokenType.Object)
+                using (StreamReader sr = new StreamReader(this.getReadFilePath(this.templateListFilePath)))
+                using (JsonReader reader = new JsonTextReader(sr))
                 {
-                    templatesToken = rootToken["templates"];
+                    JToken rootToken = JToken.Load(reader);
+                    if (rootToken.Type == JTokenType.Object)
+                    {
+                        templatesToken = rootToken["templates"];
+                    }
+                    else if (rootToken.Type == JTokenType.Array)
+                    {
+                        templatesToken = rootToken;
+                    }
                 }
-                else if (rootToken.Type == JTokenType.Array)
-                {
-                    templatesToken = rootToken;
-                }
-            }
 
-            if (templatesToken == null || templatesToken.Type == JTokenType.Null)
-            {
-                this.templates = new List<Template>();
+                if (templatesToken == null || templatesToken.Type == JTokenType.Null)
+                {
+                    this.templates = new List<Template>();
+                }
+                else
+                {
+                    this.templates = templatesToken.ToObject<List<Template>>(serializer) ?? new List<Template>();
+                }
             }
-            else
+            catch (Exception ex)
             {
-                this.templates = templatesToken.ToObject<List<Template>>(serializer) ?? new List<Template>();
+                //JToken.Load above sits outside the serializer.Error handler, so
+                //a structurally broken templatelist.json (and no readable
+                //backup) threw straight out and aborted startup (H-2). Continue
+                //with an empty list and leave the broken file untouched, like
+                //uploads.json (BUG-01).
+                Tracer.Write($"JsonDeserializationContent.deserializeTemplateList: template storage file could not be deserialized ({ex.GetType().Name}: {ex.Message}), continuing with empty template list.");
+                this.templates = new List<Template>();
+                Tracer.Write($"JsonDeserializationContent.deserializeTemplateList: End.");
+                return reserialize;
             }
 
             int removedCount = this.templates.RemoveAll(template => template == null || template.Guid == Guid.Empty);
@@ -539,13 +614,26 @@ namespace Drexel.VidUp.Json.Content
             JsonSerializer serializer = new JsonSerializer();
 
             UploadListGuids guids;
-            using (StreamReader sr = new StreamReader(this.getReadFilePath(this.uploadListFilePath)))
-            using (JsonReader reader = new JsonTextReader(sr))
+            try
             {
-                guids = serializer.Deserialize<UploadListGuids>(reader);
+                using (StreamReader sr = new StreamReader(this.getReadFilePath(this.uploadListFilePath)))
+                using (JsonReader reader = new JsonTextReader(sr))
+                {
+                    guids = serializer.Deserialize<UploadListGuids>(reader);
+                }
+            }
+            catch (Exception ex)
+            {
+                //a broken uploadlist.json (and no readable backup) must not
+                //abort startup or null-dereference below (H-2): continue with
+                //an empty upload list, like the other storage files.
+                Tracer.Write($"JsonDeserializationContent.deserializeUploadListGuids: upload list storage file could not be deserialized ({ex.GetType().Name}: {ex.Message}), continuing with empty upload list.");
+                this.uploadListGuids = new List<Guid>();
+                Tracer.Write($"JsonDeserializationContent.deserializeUploadListGuids: End.");
+                return;
             }
 
-            this.uploadListGuids = guids.Guids;
+            this.uploadListGuids = guids?.Guids ?? new List<Guid>();
 
             Tracer.Write($"JsonDeserializationContent.deserializeUploadListGuids: End.");
         }

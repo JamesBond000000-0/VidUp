@@ -88,13 +88,24 @@ namespace Drexel.VidUp.Youtube
             Tracer.Write($"Uploader.Uploader: End.");
         }
 
+        //Event subscribers must never abort the upload session: a throwing
+        //handler is traced and isolated here instead of escaping into the
+        //upload loop or the timer callback (H-4, same policy as the
+        //EventAggregator fix for BUG-14).
         private void onUploadStatsUpdated()
         {
             UploadStatsUpdatedHandler handler = this.UploadStatsUpdated;
 
             if (handler != null)
             {
-                handler(this);
+                try
+                {
+                    handler(this);
+                }
+                catch (Exception e)
+                {
+                    Tracer.Write($"Uploader.onUploadStatsUpdated: subscriber threw, ignoring: {e}");
+                }
             }
         }
 
@@ -104,7 +115,14 @@ namespace Drexel.VidUp.Youtube
 
             if (handler != null)
             {
-                handler(this, upload);
+                try
+                {
+                    handler(this, upload);
+                }
+                catch (Exception e)
+                {
+                    Tracer.Write($"Uploader.onUploadStarting: subscriber threw, ignoring: {e}");
+                }
             }
         }
 
@@ -114,7 +132,14 @@ namespace Drexel.VidUp.Youtube
 
             if (handler != null)
             {
-                handler(this, upload);
+                try
+                {
+                    handler(this, upload);
+                }
+                catch (Exception e)
+                {
+                    Tracer.Write($"Uploader.onUploadFinished: subscriber threw, ignoring: {e}");
+                }
             }
         }
 
@@ -124,7 +149,14 @@ namespace Drexel.VidUp.Youtube
 
             if (handler != null)
             {
-                handler(this, upload);
+                try
+                {
+                    handler(this, upload);
+                }
+                catch (Exception e)
+                {
+                    Tracer.Write($"Uploader.onResumableSessionUriSet: subscriber threw, ignoring: {e}");
+                }
             }
         }
 
@@ -139,7 +171,14 @@ namespace Drexel.VidUp.Youtube
 
             if (handler != null)
             {
-                handler(this, upload);
+                try
+                {
+                    handler(this, upload);
+                }
+                catch (Exception e)
+                {
+                    Tracer.Write($"Uploader.onUploadBytesSent: subscriber threw, ignoring: {e}");
+                }
             }
         }
 
@@ -183,6 +222,8 @@ namespace Drexel.VidUp.Youtube
                     this.currentUpload = upload;
                     uploadsOfSession.Add(upload);
 
+                  try
+                  {
                     upload.UploadStatus = UplStatus.Uploading;
                     this.uploadStats.NewUpload(upload);
 
@@ -214,6 +255,16 @@ namespace Drexel.VidUp.Youtube
                             this.uploadStopped = true;
                             break;
                         }
+
+                        //a stop during the thumbnail/playlist phase or right after
+                        //the PUT must end the session here; continuing would try
+                        //every remaining upload with the cancelled token and mark
+                        //them Failed (C-1)
+                        if (this.tokenSource.Token.IsCancellationRequested)
+                        {
+                            this.uploadStopped = true;
+                            break;
+                        }
                     }
                     else
                     {
@@ -236,6 +287,32 @@ namespace Drexel.VidUp.Youtube
                     {
                         upload = null;
                     }
+                  }
+                  catch (Exception e)
+                  {
+                    //an unexpected exception must not leave the upload stuck in
+                    //Uploading (no later session would ever retry it) or abort
+                    //the process (H-4): mark it Failed (unless it already reached
+                    //a terminal state), persist best-effort, notify, end session.
+                    Tracer.Write($"Uploader.Upload: Unexpected exception for upload {upload.FilePath}: {e}");
+
+                    if (upload.UploadStatus == UplStatus.Uploading)
+                    {
+                        upload.UploadStatus = UplStatus.Failed;
+                    }
+
+                    try
+                    {
+                        JsonSerializationContent.JsonSerializer.SerializeAllUploads();
+                    }
+                    catch (Exception serializeException)
+                    {
+                        Tracer.Write($"Uploader.Upload: Could not persist state after exception: {serializeException}");
+                    }
+
+                    this.onUploadFinished(upload);
+                    upload = null;
+                  }
                 }
             }
 
@@ -268,21 +345,30 @@ namespace Drexel.VidUp.Youtube
 
         private void timerElapsed(object info)
         {
-            //the timer starts before the first upload is assigned and can still fire
-            //after the upload session ended, so work on snapshots and tolerate null (BUG-06)
-            Upload upload = this.currentUpload;
-            if (upload == null || this.uploadStats == null)
+            //Timer callbacks run on thread pool threads: an unhandled exception
+            //here terminates the process, and Timer.Dispose() does not wait for
+            //a running callback (H-4). Isolate everything and trace instead.
+            try
             {
-                return;
-            }
+                //the timer starts before the first upload is assigned and can still fire
+                //after the upload session ended, so work on snapshots and tolerate null (BUG-06)
+                Upload upload = this.currentUpload;
+                if (upload == null || this.uploadStats == null)
+                {
+                    return;
+                }
 
-            //updates BytesSent, which are used for upload stats update
-            //sequence is important for consistent GUI updates
-            this.onUploadBytesSent(upload);
-            this.updateUploadProgress();
-            this.onUploadStatsUpdated();
-            Debug.WriteLine("Hello, world.");
-            this.serializeOnUpload(upload);
+                //updates BytesSent, which are used for upload stats update
+                //sequence is important for consistent GUI updates
+                this.onUploadBytesSent(upload);
+                this.updateUploadProgress();
+                this.onUploadStatsUpdated();
+                this.serializeOnUpload(upload);
+            }
+            catch (Exception e)
+            {
+                Tracer.Write($"Uploader.timerElapsed: ignored exception from stats/progress update: {e}");
+            }
         }
 
         private void updateUploadProgress()

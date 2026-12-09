@@ -65,8 +65,13 @@ namespace Drexel.VidUp.Youtube.Http
 
         public static async Task<HttpRequestMessage> GetAuthenticatedRequestMessageAsync(YoutubeAccount youtubeAccount, HttpMethod method, string uri)
         {
+            return await HttpHelper.GetAuthenticatedRequestMessageAsync(youtubeAccount, method, uri, CancellationToken.None).ConfigureAwait(false);
+        }
+
+        public static async Task<HttpRequestMessage> GetAuthenticatedRequestMessageAsync(YoutubeAccount youtubeAccount, HttpMethod method, string uri, CancellationToken cancellationToken)
+        {
             Tracer.Write($"HttpHelper.GetAuthenticatedRequestMessageAsync: Start with uri.");
-            AccessToken accessToken = await HttpHelper.ensureAccessTokenAsync(youtubeAccount).ConfigureAwait(false);
+            AccessToken accessToken = await HttpHelper.ensureAccessTokenAsync(youtubeAccount, cancellationToken).ConfigureAwait(false);
             HttpRequestMessage message = new HttpRequestMessage(method, uri);
             message.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken.Token);
             Tracer.Write($"HttpHelper.GetAuthenticatedRequestMessageAsync: End with uri.");
@@ -75,8 +80,13 @@ namespace Drexel.VidUp.Youtube.Http
 
         public static async Task<HttpRequestMessage> GetAuthenticatedRequestMessageAsync(YoutubeAccount youtubeAccount, HttpMethod method)
         {
+            return await HttpHelper.GetAuthenticatedRequestMessageAsync(youtubeAccount, method, CancellationToken.None).ConfigureAwait(false);
+        }
+
+        public static async Task<HttpRequestMessage> GetAuthenticatedRequestMessageAsync(YoutubeAccount youtubeAccount, HttpMethod method, CancellationToken cancellationToken)
+        {
             Tracer.Write($"HttpHelper.GetAuthenticatedRequestMessageAsync: Start.");
-            AccessToken accessToken = await HttpHelper.ensureAccessTokenAsync(youtubeAccount).ConfigureAwait(false);
+            AccessToken accessToken = await HttpHelper.ensureAccessTokenAsync(youtubeAccount, cancellationToken).ConfigureAwait(false);
             HttpRequestMessage message = new HttpRequestMessage();
             message.Method = method;
             message.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken.Token);
@@ -88,17 +98,21 @@ namespace Drexel.VidUp.Youtube.Http
         //one when the cached token is missing or about to expire. The check, the
         //fetch and the store run serialized, so parallel callers neither fetch
         //twice nor observe a half-updated cache (BUG-16).
-        private static async Task<AccessToken> ensureAccessTokenAsync(YoutubeAccount youtubeAccount)
+        //The cancellation token is honoured while waiting for the gate and while
+        //fetching a new token, so stopping an upload during token acquisition
+        //does not lag until the HTTP client timeout (C-1). Callers without a
+        //token keep working via the overload below.
+        internal static async Task<AccessToken> ensureAccessTokenAsync(YoutubeAccount youtubeAccount, CancellationToken cancellationToken)
         {
             Tracer.Write($"HttpHelper.ensureAccessTokenAsync: Start, checking for access token.");
-            await HttpHelper.accessTokenSemaphore.WaitAsync().ConfigureAwait(false);
+            await HttpHelper.accessTokenSemaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
                 AccessToken accessToken;
                 if (!HttpHelper.youtubeAccessTokenExpiryByAccount.TryGetValue(youtubeAccount, out accessToken) || accessToken.Expiry - DateTime.Now < oneMinute)
                 {
                     Tracer.Write($"HttpHelper.ensureAccessTokenAsync: No access token found, requesting access token.");
-                    accessToken = await YoutubeAuthentication.GetNewAccessTokenAsync(youtubeAccount).ConfigureAwait(false);
+                    accessToken = await YoutubeAuthentication.GetNewAccessTokenAsync(youtubeAccount, cancellationToken).ConfigureAwait(false);
                     HttpHelper.youtubeAccessTokenExpiryByAccount[youtubeAccount] = accessToken;
                 }
 

@@ -22,14 +22,7 @@ namespace Drexel.VidUp.Json.Content
                     serializer.Serialize(writer, value);
                 }
 
-                if (File.Exists(filePath))
-                {
-                    File.Replace(tempFilePath, filePath, filePath + ".bak");
-                }
-                else
-                {
-                    File.Move(tempFilePath, filePath);
-                }
+                AtomicFileWriter.replaceTempFile(tempFilePath, filePath);
             }
             catch
             {
@@ -46,6 +39,48 @@ namespace Drexel.VidUp.Json.Content
                 }
 
                 throw;
+            }
+        }
+
+        //Writes already-serialized content atomically. Serialization itself
+        //happens in the caller (with retries while the live object graph is
+        //being edited, H-3); callers keep their per-file lock around serialize
+        //plus this write to preserve save ordering (BUG-13).
+        public static void WriteTextAtomic(string filePath, string content)
+        {
+            string tempFilePath = filePath + ".tmp";
+            try
+            {
+                File.WriteAllText(tempFilePath, content);
+                AtomicFileWriter.replaceTempFile(tempFilePath, filePath);
+            }
+            catch
+            {
+                try
+                {
+                    if (File.Exists(tempFilePath))
+                    {
+                        File.Delete(tempFilePath);
+                    }
+                }
+                catch
+                {
+                    //best effort cleanup only, the original exception is the relevant one
+                }
+
+                throw;
+            }
+        }
+
+        private static void replaceTempFile(string tempFilePath, string filePath)
+        {
+            if (File.Exists(filePath))
+            {
+                File.Replace(tempFilePath, filePath, filePath + ".bak");
+            }
+            else
+            {
+                File.Move(tempFilePath, filePath);
             }
         }
     }
