@@ -1,13 +1,25 @@
 ﻿using System;
-using System.Collections.Concurrent;
-using System.Collections.Generic;
+using System.Buffers;
 using System.IO;
-using System.Linq;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 
 namespace Drexel.VidUp.Youtube.VideoUploadService
 {
+    //Producer/consumer streaming wrapper around the video file (reworked, P-1/P-2):
+    //the fill task rents pooled 1 MiB buffers and hands them to the consumer
+    //through a bounded channel (capacity 4), so at most ~6 MiB is ever in flight
+    //and no per-chunk allocation or extra copy happens (previously a fresh
+    //100 MiB scratch array plus a 50 MiB copy per chunk were allocated for every
+    //chunk, ~2 GiB of LOH churn per GiB uploaded). Throttle history lives in a
+    //fixed 544-slot ring buffer scanned in place, replacing the per-Read LINQ
+    //snapshots over a dictionary (BUG-29's lock-safe but allocation-heavy shape).
+    //ReadAsync waits asynchronously and paces with Task.Delay instead of
+    //Thread.Sleep, so a throttled upload neither parks a thread pool thread
+    //nor ignores cancellation; the synchronous Read keeps the same semantics
+    //for sync callers. The BUG-03 contract is unchanged: a failing base stream
+    //surfaces as IOException on the consuming side instead of hanging it.
     public class ThrottledBufferedStream : Stream
     {
         private const int tickDivider = 312500;
@@ -17,13 +29,26 @@ namespace Drexel.VidUp.Youtube.VideoUploadService
         private const int keepHistoryForInSeconds = 17;
         private const int historyForStatsInSeconds = 15;
 
-        private int readCapacity = 100 * 1024 * 1024;
-        private BlockingCollection<byte[]> memoryBuffer = new BlockingCollection<byte[]>(1);
-        private int memoryBufferSize = 50 * 1024 * 1024;
+        private const int chunkSize = 1024 * 1024;
+        private const int channelCapacity = 4;
+
+        private struct BufferChunk
+        {
+            public byte[] Buffer;
+            public int Length;
+        }
+
+        private readonly Channel<BufferChunk> bufferChannel =
+            Channel.CreateBounded<BufferChunk>(new BoundedChannelOptions(channelCapacity)
+            {
+                SingleWriter = true,
+                SingleReader = true,
+                AllowSynchronousContinuations = false
+            });
 
         private int readBuffer;
 
-        private byte[] currentData;
+        private BufferChunk? currentData;
         private int currentDataPosition;
 
         private Stream baseStream;
@@ -32,10 +57,18 @@ namespace Drexel.VidUp.Youtube.VideoUploadService
         //set by the fill task when reading the base stream failed, so the consuming
         //side can fail the upload instead of waiting forever (BUG-03)
         private volatile Exception fillException;
-        private bool disposed;
+        private volatile bool disposed;
 
         private long maximumBytesPerSecondRead;
-        private Dictionary<long, int> bytesPerTimeSlot = new Dictionary<long, int>();
+
+        //ring buffer of per-time-slot byte counts: 32 slots/second for
+        //keepHistoryForInSeconds seconds. Guarded by ringLock; scans filter by
+        //slot key, so entries expire by key comparison and are overwritten when
+        //their slot index comes around again - no cleanup pass and no allocation.
+        private const int ringSize = keepHistoryForInSeconds * (10000000 / tickDivider);
+        private readonly long[] slotKeys = new long[ringSize];
+        private readonly long[] slotValues = new long[ringSize];
+        private readonly object ringLock = new object();
 
         private long currentTimeSlot
         {
@@ -54,32 +87,48 @@ namespace Drexel.VidUp.Youtube.VideoUploadService
         {
             get
             {
-                long historyTicks = this.currentTimeSlot - ThrottledBufferedStream.historyForStatsInSeconds * ThrottledBufferedStream.timeSlotMultiplierForSeconds;
-                KeyValuePair<long, int>[] historyBytes;
-                long minTimeSlot;
-                //the count check and the Min() must run under the same lock as
-                //the snapshot: previously the count was read outside the lock
-                //and a concurrent cleanup could empty the dictionary in
-                //between, making Min() throw (BUG-29)
-                lock (this.bytesPerTimeSlot)
+                long slotNow = this.currentTimeSlot;
+                long historyTicks = slotNow - ThrottledBufferedStream.historyForStatsInSeconds * ThrottledBufferedStream.timeSlotMultiplierForSeconds;
+
+                long sum = 0;
+                long minTimeSlot = long.MaxValue;
+                lock (this.ringLock)
                 {
-                    if (this.bytesPerTimeSlot.Count <= 0)
+                    for (int i = 0; i < ThrottledBufferedStream.ringSize; i++)
+                    {
+                        long key = this.slotKeys[i];
+                        if (key == long.MinValue)
+                        {
+                            continue;
+                        }
+
+                        if (key < minTimeSlot)
+                        {
+                            minTimeSlot = key;
+                        }
+
+                        if (key > historyTicks)
+                        {
+                            sum += this.slotValues[i];
+                        }
+                    }
+                }
+
+                if (minTimeSlot == long.MaxValue)
+                {
+                    return 0;
+                }
+
+                if (minTimeSlot > historyTicks)
+                {
+                    TimeSpan duration = DateTime.Now - new DateTime(minTimeSlot * ThrottledBufferedStream.tickDivider);
+                    if (duration.TotalMilliseconds <= 0)
                     {
                         return 0;
                     }
 
-                    historyBytes = this.bytesPerTimeSlot.Where(kvp => kvp.Key > historyTicks).ToArray();
-                    minTimeSlot = this.bytesPerTimeSlot.Min(kvp => kvp.Key);
-                }
-
-                //long: the int sum overflowed at sustained speeds above
-                //about 143 MB/s within the 15 second history window (BUG-29)
-                long sum = historyBytes.Sum(historyByte => (long)historyByte.Value);
-
-
-                if (minTimeSlot > this.currentTimeSlot - ThrottledBufferedStream.historyForStatsInSeconds * ThrottledBufferedStream.timeSlotMultiplierForSeconds)
-                {
-                    TimeSpan duration = DateTime.Now - new DateTime(minTimeSlot * ThrottledBufferedStream.tickDivider);
+                    //long arithmetic: the int sum overflowed at sustained speeds
+                    //above about 143 MB/s within the 15 second history (BUG-29)
                     return (int)((sum / duration.TotalMilliseconds) * 1000);
                 }
                 else
@@ -93,18 +142,18 @@ namespace Drexel.VidUp.Youtube.VideoUploadService
         {
             get
             {
-                return this.maximumBytesPerSecondRead;
+                return Interlocked.Read(ref this.maximumBytesPerSecondRead);
             }
             set
             {
-                if (this.maximumBytesPerSecondRead != value)
+                if (Interlocked.Read(ref this.maximumBytesPerSecondRead) != value)
                 {
                     if (value < 0)
                     {
                         throw new ArgumentOutOfRangeException("maximumBytesPerSecond", value, "The maximum number of bytes per second can't be negative.");
                     }
 
-                    this.maximumBytesPerSecondRead = value;
+                    Interlocked.Exchange(ref this.maximumBytesPerSecondRead, value);
                 }
             }
         }
@@ -153,7 +202,8 @@ namespace Drexel.VidUp.Youtube.VideoUploadService
         {
             get
             {
-                return this.position;
+                //cross-thread reads (timer/display) must not see a torn value
+                return Interlocked.Read(ref this.position);
             }
             set
             {
@@ -162,7 +212,7 @@ namespace Drexel.VidUp.Youtube.VideoUploadService
         }
 
         public ThrottledBufferedStream(string filePath, long position, long maximumBytesPerSecond)
-            : this(filePath == null ? null : new FileStream(filePath, FileMode.Open, FileAccess.Read), position, maximumBytesPerSecond, filePath == null)
+            : this(filePath == null ? null : new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read, 128 * 1024, FileOptions.SequentialScan), position, maximumBytesPerSecond, filePath == null)
         {
         }
 
@@ -191,6 +241,11 @@ namespace Drexel.VidUp.Youtube.VideoUploadService
             if (maximumBytesPerSecond < 0)
             {
                 throw new ArgumentOutOfRangeException("maximumBytesPerSecond", maximumBytesPerSecond, "The maximum number of bytes per second can't be negative.");
+            }
+
+            for (int i = 0; i < ThrottledBufferedStream.ringSize; i++)
+            {
+                this.slotKeys[i] = long.MinValue;
             }
 
             this.baseStream = baseStream;
@@ -237,45 +292,60 @@ namespace Drexel.VidUp.Youtube.VideoUploadService
                 throw new ArgumentOutOfRangeException("offset", "Offset cannot be negative.");
             }
 
-            if (readBuffer <= 0)
+            //synchronous adapter over the async core: a sync caller expects to
+            //block (including while throttled), and GetResult unwraps the
+            //original exception instead of an AggregateException.
+            return this.readAsyncCore(new Memory<byte>(buffer, offset, count), CancellationToken.None).AsTask().GetAwaiter().GetResult();
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (buffer.Length == 0)
+            {
+                return 0;
+            }
+
+            return await this.readAsyncCore(buffer, cancellationToken).ConfigureAwait(false);
+        }
+
+        private async ValueTask<int> readAsyncCore(Memory<byte> buffer, CancellationToken cancellationToken)
+        {
+            if (this.disposed)
+            {
+                throw new ObjectDisposedException(nameof(ThrottledBufferedStream));
+            }
+
+            if (this.readBuffer <= 0)
             {
                 this.readBuffer = buffer.Length;
             }
 
             long currentTimeSlotInternal = this.currentTimeSlot;
 
-            this.throttle(currentTimeSlotInternal);
-            this.cleanHistory(currentTimeSlotInternal);
+            await this.throttleAsync(currentTimeSlotInternal, cancellationToken).ConfigureAwait(false);
 
-            int bytesRead = this.readInternal(buffer, offset, count);
-            this.position += bytesRead;
-
-            lock (this.bytesPerTimeSlot)
+            int bytesRead = await this.readInternalAsync(buffer, cancellationToken).ConfigureAwait(false);
+            if (bytesRead > 0)
             {
-                if (this.bytesPerTimeSlot.ContainsKey(currentTimeSlotInternal))
-                {
-                    this.bytesPerTimeSlot[currentTimeSlotInternal] += bytesRead;
-                }
-                else
-                {
-                    this.bytesPerTimeSlot.Add(currentTimeSlotInternal, bytesRead);
-                }
+                Interlocked.Add(ref this.position, bytesRead);
+                this.recordBytes(currentTimeSlotInternal, bytesRead);
             }
 
             return bytesRead;
         }
 
-        private void cleanHistory(long currentTimeSlotInternal)
+        private void recordBytes(long timeSlot, int bytesRead)
         {
-            //the enumeration must run under the lock as well, enumerating the
-            //dictionary while another thread adds to it throws (BUG-29)
-            lock (this.bytesPerTimeSlot)
+            lock (this.ringLock)
             {
-                KeyValuePair<long, int>[] outdatedEntries = this.bytesPerTimeSlot.Where(kvp => kvp.Key < currentTimeSlotInternal - ThrottledBufferedStream.keepHistoryForInSeconds * ThrottledBufferedStream.timeSlotMultiplierForSeconds).ToArray();
-                foreach (var outdatedEntry in outdatedEntries)
+                int index = (int)(timeSlot % ThrottledBufferedStream.ringSize);
+                if (this.slotKeys[index] != timeSlot)
                 {
-                    this.bytesPerTimeSlot.Remove(outdatedEntry.Key);
+                    this.slotKeys[index] = timeSlot;
+                    this.slotValues[index] = 0;
                 }
+
+                this.slotValues[index] += bytesRead;
             }
         }
 
@@ -285,100 +355,115 @@ namespace Drexel.VidUp.Youtube.VideoUploadService
             {
                 while (true)
                 {
-                    byte[] buffer = new byte[this.readCapacity];
-                    int bytesRead = this.baseStream.Read(buffer, 0, this.readCapacity);
-                    if (bytesRead == 0)
+                    byte[] buffer = ArrayPool<byte>.Shared.Rent(ThrottledBufferedStream.chunkSize);
+                    int bytesRead;
+                    try
                     {
+                        bytesRead = this.baseStream.Read(buffer, 0, buffer.Length);
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        //the stream was disposed while filling, nothing to report to the consumer
+                        ArrayPool<byte>.Shared.Return(buffer);
+                        return;
+                    }
+                    catch (Exception e)
+                    {
+                        //remember the failure so the consuming side throws it instead of waiting forever (BUG-03)
+                        this.fillException = e;
+                        ArrayPool<byte>.Shared.Return(buffer);
                         return;
                     }
 
-                    if (bytesRead < this.readCapacity)
+                    if (bytesRead == 0)
                     {
-                        byte[] temp = new byte[bytesRead];
-                        Array.Copy(buffer, 0, temp, 0, bytesRead);
-                        buffer = temp;
+                        ArrayPool<byte>.Shared.Return(buffer);
+                        return;
                     }
 
-
-                    int bufferPosition = 0;
-                    while (bufferPosition < buffer.Length)
+                    try
                     {
-                        int bytesToRead = this.memoryBufferSize;
-                        if (bufferPosition + this.memoryBufferSize > buffer.Length)
-                        {
-                            bytesToRead = buffer.Length - bufferPosition;
-                        }
-
-                        byte[] temp = new byte[bytesToRead];
-                        Array.Copy(buffer, bufferPosition, temp, 0, bytesToRead);
-                        bufferPosition += bytesToRead;
-                        this.memoryBuffer.Add(temp);
+                        //blocks while the bounded channel is full; completion by
+                        //Dispose makes this throw ChannelClosedException instead
+                        this.bufferChannel.Writer.WriteAsync(new BufferChunk { Buffer = buffer, Length = bytesRead }).AsTask().GetAwaiter().GetResult();
+                    }
+                    catch (ChannelClosedException)
+                    {
+                        ArrayPool<byte>.Shared.Return(buffer);
+                        return;
                     }
                 }
-            }
-            catch (ObjectDisposedException)
-            {
-                //the stream was disposed while filling, nothing to report to the consumer
-            }
-            catch (InvalidOperationException) when (this.memoryBuffer.IsAddingCompleted)
-            {
-                //Dispose completed the buffer while Add was blocked, nothing to report to the consumer
-            }
-            catch (Exception e)
-            {
-                //remember the failure so the consuming side throws it instead of waiting forever (BUG-03)
-                this.fillException = e;
             }
             finally
             {
-                try
-                {
-                    this.memoryBuffer.CompleteAdding();
-                }
-                catch (ObjectDisposedException)
-                {
-                }
+                this.bufferChannel.Writer.TryComplete();
             }
         }
 
-        private int readInternal(byte[] buffer, int offset, int count)
+        private async ValueTask<int> readInternalAsync(Memory<byte> buffer, CancellationToken cancellationToken)
         {
-            if (this.currentData == null || this.currentDataPosition >= this.currentData.Length)
+            while (true)
             {
-                try
+                if (this.currentData == null || this.currentDataPosition >= this.currentData.Value.Length)
                 {
-                    //blocks until data is received or throws InvalidOperationException if collection is completed.
-                    this.currentData = this.memoryBuffer.Take();
-                    this.currentDataPosition = 0;
-                }
-                catch (InvalidOperationException)
-                {
-                    //the buffer is completed and empty: either the base stream is fully read
-                    //or filling failed, in which case the failure is surfaced instead of
-                    //silently pretending the stream ended (BUG-03)
-                    if (this.fillException != null)
+                    this.releaseCurrentChunk();
+
+                    bool available;
+                    try
                     {
-                        throw new IOException("Reading the underlying stream failed, see inner exception.", this.fillException);
+                        available = await this.bufferChannel.Reader.WaitToReadAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (ChannelClosedException)
+                    {
+                        available = false;
                     }
 
-                    return 0;
+                    if (!available)
+                    {
+                        //writer completed and channel is empty: either the base
+                        //stream is fully read or filling failed, in which case
+                        //the failure is surfaced instead of silently pretending
+                        //the stream ended (BUG-03)
+                        if (this.fillException != null)
+                        {
+                            throw new IOException("Reading the underlying stream failed, see inner exception.", this.fillException);
+                        }
+
+                        return 0;
+                    }
+
+                    if (!this.bufferChannel.Reader.TryRead(out BufferChunk chunk))
+                    {
+                        //single reader: a failed TryRead right after a successful
+                        //wait can only be a racing completion; loop to re-evaluate
+                        continue;
+                    }
+
+                    this.currentData = chunk;
+                    this.currentDataPosition = 0;
                 }
-            }
 
-            int bytesToRead = buffer.Length - offset;
-            if (bytesToRead > count)
+                int bytesToCopy = Math.Min(buffer.Length, this.currentData.Value.Length - this.currentDataPosition);
+                this.currentData.Value.Buffer.AsSpan(this.currentDataPosition, bytesToCopy).CopyTo(buffer.Span);
+                this.currentDataPosition += bytesToCopy;
+
+                if (this.currentDataPosition >= this.currentData.Value.Length)
+                {
+                    this.releaseCurrentChunk();
+                }
+
+                return bytesToCopy;
+            }
+        }
+
+        private void releaseCurrentChunk()
+        {
+            if (this.currentData != null)
             {
-                bytesToRead = count;
+                ArrayPool<byte>.Shared.Return(this.currentData.Value.Buffer);
+                this.currentData = null;
+                this.currentDataPosition = 0;
             }
-
-            if (this.currentDataPosition + bytesToRead > this.currentData.Length)
-            {
-                bytesToRead = this.currentData.Length - this.currentDataPosition;
-            }
-
-            Array.Copy(this.currentData, this.currentDataPosition, buffer, offset, bytesToRead);
-            this.currentDataPosition += bytesToRead;
-            return bytesToRead;
         }
 
         public override long Seek(long offset, SeekOrigin origin)
@@ -413,65 +498,77 @@ namespace Drexel.VidUp.Youtube.VideoUploadService
             {
                 this.disposed = true;
 
-                //unblock a consumer waiting in Take and a fill task waiting in Add (BUG-03)
-                try
-                {
-                    this.memoryBuffer.CompleteAdding();
-                }
-                catch (ObjectDisposedException)
-                {
-                }
-
-                this.memoryBuffer.Dispose();
+                //unblock a consumer waiting in WaitToReadAsync and a fill task
+                //waiting for channel space (BUG-03). Completing the writer (not
+                //disposing a collection) means the consumer wakes up cleanly
+                //with "no more data" instead of an ObjectDisposedException race.
+                this.bufferChannel.Writer.TryComplete();
             }
 
             this.baseStream.Dispose();
             base.Dispose(disposing);
         }
 
-        private void throttle(long currentTimeSlotInternal)
+        //Returns how long to pause before reading more so the 3-second history
+        //stays at or below the configured maximum, capped at 2 seconds to keep
+        //throttling continuously adjustable and the GUI responsive. Scanning
+        //the 96 ring slots of the last 3 seconds replaces the previous
+        //Where().ToArray() snapshot on every read.
+        private int throttleDelayMilliseconds(long currentTimeSlotInternal)
         {
-            if (this.maximumBytesPerSecondRead > 0)
+            long maximumBytesPerSecond = Interlocked.Read(ref this.maximumBytesPerSecondRead);
+            if (maximumBytesPerSecond <= 0)
             {
-                long minHistoryTimeSlot = currentTimeSlotInternal - ThrottledBufferedStream.historyForUploadInSeconds * ThrottledBufferedStream.timeSlotMultiplierForSeconds;
+                return 0;
+            }
 
-                //snapshot under the lock, enumerating the dictionary while
-                //another thread modifies it throws (BUG-29)
-                KeyValuePair<long, int>[] historyBytes;
-                lock (this.bytesPerTimeSlot)
+            long minHistoryTimeSlot = currentTimeSlotInternal - ThrottledBufferedStream.historyForUploadInSeconds * ThrottledBufferedStream.timeSlotMultiplierForSeconds;
+
+            long byteCountRead = 0;
+            int historyEntries = 0;
+            lock (this.ringLock)
+            {
+                for (int i = 0; i < ThrottledBufferedStream.ringSize; i++)
                 {
-                    historyBytes = this.bytesPerTimeSlot.Where(kvp => kvp.Key > minHistoryTimeSlot).ToArray();
-                }
-
-                if (historyBytes.Length > 1)
-                {
-                    long byteCountRead = historyBytes.Sum(kvp => (long)kvp.Value);
-
-                    // Calculate the current bytes in the defined history time span for upload speed.
-                    long targetBytesInHistory = this.maximumBytesPerSecondRead * ThrottledBufferedStream.historyForUploadInSeconds;
-
-                    // If the bytes are more then the maximum bytes, try to throttle.
-                    if (byteCountRead > targetBytesInHistory)
+                    if (this.slotKeys[i] > minHistoryTimeSlot)
                     {
-                        // Calculate the time to sleep.
-                        long bytesTooMuch = byteCountRead - targetBytesInHistory;
-                        float sleep = (float)bytesTooMuch / this.maximumBytesPerSecondRead;
-                        int toSleep = (int)(sleep * 1000);
-
-                        if (toSleep > 1)
-                        {
-                            //ensure max sleep time 2 seconds, to continuously throttle down
-                            //on small numbers and ensure further gui display.
-                            //otherwise sleep times of several minutes would occur.
-                            if (toSleep > 2000)
-                            {
-                                toSleep = 2000;
-                            }
-
-                            Thread.Sleep(toSleep);
-                        }
+                        byteCountRead += this.slotValues[i];
+                        historyEntries++;
                     }
                 }
+            }
+
+            if (historyEntries <= 1)
+            {
+                return 0;
+            }
+
+            long targetBytesInHistory = maximumBytesPerSecond * ThrottledBufferedStream.historyForUploadInSeconds;
+            if (byteCountRead <= targetBytesInHistory)
+            {
+                return 0;
+            }
+
+            long bytesTooMuch = byteCountRead - targetBytesInHistory;
+            float sleep = (float)bytesTooMuch / maximumBytesPerSecond;
+            int toSleep = (int)(sleep * 1000);
+
+            if (toSleep <= 1)
+            {
+                return 0;
+            }
+
+            return Math.Min(toSleep, 2000);
+        }
+
+        private async ValueTask throttleAsync(long currentTimeSlotInternal, CancellationToken cancellationToken)
+        {
+            int delay = this.throttleDelayMilliseconds(currentTimeSlotInternal);
+            if (delay > 0)
+            {
+                //async pacing: no thread is parked while throttled and a stop
+                //request cancels the wait immediately (P-2)
+                await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
             }
         }
     }

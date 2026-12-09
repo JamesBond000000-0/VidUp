@@ -629,7 +629,22 @@ namespace Drexel.VidUp.UI.ViewModels
 
                 //AddFiles changes UI collections and must run on the UI thread,
                 //before it was called directly on this thread pool thread (BUG-08)
-                System.Windows.Application.Current?.Dispatcher.Invoke(() => this.AddFiles(new[] { path }, true));
+                try
+                {
+                    System.Windows.Application.Current?.Dispatcher.Invoke(() => this.AddFiles(new[] { path }, true));
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+                catch (Exception e)
+                {
+                    //one failing file must not kill the consumer loop for the
+                    //rest of the session (H-5, BUG-08 residual): trace and move
+                    //on to the next file instead of faulting the only task.
+                    //Dispatcher exceptions during shutdown land here too.
+                    Tracer.Write($"MainWindowViewModel.observeFileCreationCollection: Adding file {path} failed, skipping it: {e}");
+                }
             }
         }
 
@@ -1092,6 +1107,9 @@ namespace Drexel.VidUp.UI.ViewModels
 
         public void Close()
         {
+            //write out any pending debounced edit saves before tearing down (P-4)
+            JsonSerializationContent.JsonSerializer?.FlushPendingSerializations();
+
             //stop the file automation: watchers first, then complete the collection,
             //cancel the consumer and wait for it to end. Before, Close() stopped
             //nothing of this and the consumer loop ran forever (BUG-08)

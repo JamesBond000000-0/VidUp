@@ -23,6 +23,10 @@ namespace Drexel.VidUp.Youtube.ThumbnailService
             {
                 Tracer.Write($"YoutubeThumbnailService.AddThumbnail: Video with thumbnail to add available.");
 
+                //opening the file sits inside the try: it can still fail when the
+                //image is deleted between the File.Exists check above and here (H-4)
+                try
+                {
                 using (FileStream fs = new FileStream(upload.ThumbnailFilePath, FileMode.Open))
                 using (StreamContent streamContent = HttpHelper.GetStreamContentUpload(fs, MimeTypesMap.GetMimeType(upload.ThumbnailFilePath)))
                 {
@@ -30,7 +34,7 @@ namespace Drexel.VidUp.Youtube.ThumbnailService
                     {
                         using (HttpRequestMessage requestMessage = await HttpHelper.GetAuthenticatedRequestMessageAsync(
                                 upload.YoutubeAccount, HttpMethod.Post,
-                                $"{YoutubeThumbnailService.thumbnailEndpoint}?videoId={upload.VideoId}")
+                                $"{YoutubeThumbnailService.thumbnailEndpoint}?videoId={upload.VideoId}", cancellationToken)
                             .ConfigureAwait(false))
                         {
 
@@ -64,6 +68,13 @@ namespace Drexel.VidUp.Youtube.ThumbnailService
                         upload.AddStatusInformation(StatusInformationCreatorYoutube.Create("ERR0008", "Could not add thumbnail to video.", e));
                         return false;
                     }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        //a user stop is not a thumbnail failure; the caller checks
+                        //the token and stops the session instead of continuing (C-1)
+                        Tracer.Write($"YoutubeThumbnailService.AddThumbnail: End, cancelled by user.");
+                        return false;
+                    }
                     catch (Exception e)
                     {
                         Tracer.Write($"YoutubeThumbnailService.AddThumbnail: End, HttpClient.SendAsync Exception: {e.ToString()}.");
@@ -73,6 +84,18 @@ namespace Drexel.VidUp.Youtube.ThumbnailService
 
                     Tracer.Write($"YoutubeThumbnailService.AddThumbnail: End.");
                     return true;
+                }
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    Tracer.Write($"YoutubeThumbnailService.AddThumbnail: End, cancelled by user.");
+                    return false;
+                }
+                catch (Exception e)
+                {
+                    Tracer.Write($"YoutubeThumbnailService.AddThumbnail: End, could not open/read thumbnail: {e.ToString()}.");
+                    upload.AddStatusInformation(StatusInformationCreator.Create("ERR0009", "Could not add thumbnail to video.", e));
+                    return false;
                 }
             }
 

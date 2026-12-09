@@ -37,7 +37,9 @@ namespace Drexel.VidUp.Youtube.AuthenticationService
         }
 
         //get access token from API
-        public static async Task<AccessToken> GetNewAccessTokenAsync(YoutubeAccount youtubeAccount)
+        //Callers that can be cancelled (upload stop, C-1) pass their token so the
+        //request aborts promptly instead of only at the HTTP client timeout.
+        public static async Task<AccessToken> GetNewAccessTokenAsync(YoutubeAccount youtubeAccount, CancellationToken cancellationToken = default)
         {
             Tracer.Write($"YoutubeAuthentication.GetNewAccessTokenAsync: Start.");
 
@@ -75,9 +77,9 @@ namespace Drexel.VidUp.Youtube.AuthenticationService
                     new KeyValuePair<string, string>("grant_type", "refresh_token")
                 }))
                 {
-                    using (HttpResponseMessage resposneMessage = await YoutubeAuthentication.client.PostAsync(YoutubeAuthentication.tokenEndpoint, formContent).ConfigureAwait(false))
+                    using (HttpResponseMessage resposneMessage = await YoutubeAuthentication.client.PostAsync(YoutubeAuthentication.tokenEndpoint, formContent, cancellationToken).ConfigureAwait(false))
                     {
-                        string content = await resposneMessage.Content.ReadAsStringAsync().ConfigureAwait(false);
+                        string content = await resposneMessage.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
                         if (!resposneMessage.IsSuccessStatusCode)
                         {
                             throw new HttpStatusException(resposneMessage.ReasonPhrase, (int)resposneMessage.StatusCode, content);
@@ -89,6 +91,12 @@ namespace Drexel.VidUp.Youtube.AuthenticationService
                         return accessToken;
                     }
                 }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                //user-initiated cancellation must not be wrapped as an auth error (C-1)
+                Tracer.Write($"YoutubeAuthentication.GetNewAccessTokenAsync: End, cancelled.");
+                throw;
             }
             catch (HttpStatusException e)
             {

@@ -42,7 +42,7 @@ namespace Drexel.VidUp.Youtube.PlaylistItemService
                     try
                     {
                         using (HttpRequestMessage requestMessage = await HttpHelper.GetAuthenticatedRequestMessageAsync(upload.YoutubeAccount, HttpMethod.Post,
-                            $"{YoutubePlaylistItemService.playlistItemsEndpoint}?part=snippet").ConfigureAwait(false))
+                            $"{YoutubePlaylistItemService.playlistItemsEndpoint}?part=snippet", cancellationToken).ConfigureAwait(false))
                         {
                             requestMessage.Content = byteContent;
                             Tracer.Write($"YoutubePlaylistItemService.AddToPlaylist: Add to Playlist.");
@@ -84,6 +84,14 @@ namespace Drexel.VidUp.Youtube.PlaylistItemService
                         }
 
                         upload.AddStatusInformation(StatusInformationCreatorYoutube.Create("ERR0012", "Could not add video to playlist.", e));
+                        result.Success = false;
+                        return result;
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        //a user stop is not a playlist failure; the caller checks
+                        //the token and stops the session instead of continuing (C-1)
+                        Tracer.Write($"YoutubePlaylistItemService.AddToPlaylist: End, cancelled by user.");
                         result.Success = false;
                         return result;
                     }
