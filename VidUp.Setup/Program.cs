@@ -42,6 +42,39 @@ namespace Drexel.VidUp.Setup
 
                 innoIn = Path.GetFullPath($"{AppDomain.CurrentDomain.BaseDirectory}..\\..\\..\\..\\VidUp.UI\\bin\\{config}\\x64\\net10.0-windows7.0\\");
 
+                if (!obfuscate)
+                {
+                    //publish self-contained so the installer bundles the .NET
+                    //runtime (same as the release workflow); innoIn then points
+                    //at the publish output and setup.iss gets /DSELFCONTAINED=1,
+                    //which skips its runtime-presence check. Requires the dotnet
+                    //SDK on PATH (Visual Studio developer prompt provides it).
+                    string uiProjectPath = Path.GetFullPath(Path.Combine(innoIn, "..\\..\\..\\..\\VidUp.UI.csproj"));
+                    string publishDir = Path.GetFullPath(Path.Combine(innoIn, "..\\..\\..\\publish-selfcontained\\" + config + "\\x64\\"));
+
+                    if (Directory.Exists(publishDir))
+                    {
+                        Directory.Delete(publishDir, true);
+                    }
+
+                    ProcessStartInfo publishStartInfo = new ProcessStartInfo("dotnet", $"publish \"{uiProjectPath}\" -c {config} -r win-x64 --self-contained true -o \"{publishDir}\"");
+                    publishStartInfo.UseShellExecute = false;
+
+                    int publishExitCode;
+                    using (Process p = Process.Start(publishStartInfo))
+                    {
+                        p.WaitForExit();
+                        publishExitCode = p.ExitCode;
+                    }
+
+                    if (publishExitCode != 0)
+                    {
+                        throw new ApplicationException("dotnet publish failed.");
+                    }
+
+                    innoIn = publishDir;
+                }
+
                 if (obfuscate)
                 {
                     if (!File.Exists(dotfuscatorExe))
@@ -80,7 +113,8 @@ namespace Drexel.VidUp.Setup
 
                 string innoExe = Path.GetFullPath($"{AppDomain.CurrentDomain.BaseDirectory}..\\..\\..\\InnoBin\\ISCC.exe");
                 string innoConfig = Path.GetFullPath($"{AppDomain.CurrentDomain.BaseDirectory}..\\..\\..\\setup.iss");
-                string innoFullParamter = $"{innoConfig} /DCONFIG=\"{config}\" /DVERSION=\"{version}\" /DSOURCEPATH=\"{innoIn}\"";
+                string selfContainedDefine = obfuscate ? "" : " /DSELFCONTAINED=1";
+                string innoFullParamter = $"{innoConfig} /DCONFIG=\"{config}\" /DVERSION=\"{version}\" /DSOURCEPATH=\"{innoIn}\"{selfContainedDefine}";
                 ProcessStartInfo innoStartInfo = new ProcessStartInfo(innoExe, innoFullParamter);
                 innoStartInfo.UseShellExecute = false;
 

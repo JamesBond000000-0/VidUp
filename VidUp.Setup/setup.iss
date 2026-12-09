@@ -32,6 +32,11 @@ begin
   Result := UninstallString;
 end;
 
+//When the installer was built from a self-contained publish (/DSELFCONTAINED=1,
+//see the release workflow), the .NET runtime is bundled with the app and must
+//not be required on the target machine. Framework-dependent builds keep the
+//runtime check below.
+#ifndef SELFCONTAINED
 function IsNet10Installed(): Boolean;
 var
   FindRec: TFindRec;
@@ -54,6 +59,7 @@ begin
     end;
   end;
 end;
+#endif
 
 
 function IsUpgrade(): Boolean;
@@ -182,6 +188,7 @@ begin
 end;
 
 // event registrations //////////////////////////
+#ifndef SELFCONTAINED
 function InitializeSetup(): Boolean;
 begin
     Result := true;
@@ -191,6 +198,7 @@ begin
         Result := false;
     end;
 end;
+#endif
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var

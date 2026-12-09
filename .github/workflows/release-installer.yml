@@ -5,9 +5,12 @@ name: Release Installer
 #
 # Why not VidUp.Setup.exe? That helper ends with Console.ReadKey() and is
 # meant for interactive local use. This workflow replicates its steps:
-# build VidUp.UI (Release) -> read version from VidUp.dll -> run the bundled
-# Inno Setup compiler (VidUp.Setup/InnoBin/ISCC.exe) with the same defines
-# the helper passes (/DCONFIG, /DVERSION, /DSOURCEPATH).
+# publish VidUp.UI (Release, self-contained so the .NET 10 runtime is bundled
+# and users need no separate runtime installation) -> read version from
+# VidUp.dll -> run the bundled Inno Setup compiler
+# (VidUp.Setup/InnoBin/ISCC.exe) with the same defines the helper passes
+# (/DCONFIG, /DVERSION, /DSOURCEPATH) plus /DSELFCONTAINED=1, which makes
+# setup.iss skip its .NET-runtime presence check.
 
 on:
   workflow_dispatch:
@@ -35,18 +38,18 @@ jobs:
         with:
           dotnet-version: "10.0.x"
 
-      - name: Build VidUp.UI (Release)
-        run: dotnet build VidUp.UI/VidUp.UI.csproj -c Release --nologo
+      - name: Publish VidUp.UI (Release, self-contained)
+        run: dotnet publish VidUp.UI/VidUp.UI.csproj -c Release -r win-x64 --self-contained true -o publish-output --nologo
 
       - name: Build installer (bundled Inno Setup)
         shell: pwsh
         run: |
-          $srcDir = (Resolve-Path "VidUp.UI/bin/Release/x64/net10.0-windows7.0").Path + "\"
+          $srcDir = (Resolve-Path "publish-output").Path + "\"
           $ver = [System.Reflection.AssemblyName]::GetAssemblyName((Join-Path $srcDir "VidUp.dll")).Version.ToString()
           $ver = $ver.Remove($ver.Length - 2)
           Write-Host "VidUp version: $ver"
           "VIDUP_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append
-          & "VidUp.Setup/InnoBin/ISCC.exe" "VidUp.Setup/setup.iss" "/DCONFIG=Release" "/DVERSION=$ver" "/DSOURCEPATH=$srcDir"
+          & "VidUp.Setup/InnoBin/ISCC.exe" "VidUp.Setup/setup.iss" "/DCONFIG=Release" "/DVERSION=$ver" "/DSOURCEPATH=$srcDir" "/DSELFCONTAINED=1"
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
           Get-ChildItem "VidUp.Setup/bin/Release/x64/" | Format-Table Name, Length
 
@@ -71,7 +74,7 @@ jobs:
           $file = Get-ChildItem "VidUp.Setup/bin/Release/x64/*.exe" | Select-Object -First 1
           $ghArgs = @("release", "create", $tag, $file.FullName,
                       "--title", "VidUp $tag",
-                      "--notes", "VidUp installer built by GitHub Actions (.NET 10). Requires the .NET 10 Desktop Runtime.",
+                      "--notes", "VidUp installer built by GitHub Actions (.NET 10, self-contained: the .NET 10 Desktop Runtime is bundled, no separate runtime installation required).",
                       "--target", $env:GITHUB_SHA)
           if ($tag.Contains("-")) { $ghArgs += "--prerelease" }
           gh @ghArgs
