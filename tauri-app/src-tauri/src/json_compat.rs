@@ -44,6 +44,59 @@ pub fn load_template_list(
     Ok(serde_json::from_str(&text)?)
 }
 
+pub const KNOWN_DATA_FILES: [&str; 7] = [
+    "settings.json",
+    "accountlist.json",
+    "playlistlist.json",
+    "templatelist.json",
+    "uploads.json",
+    "uploadlist.json",
+    "uploadprogress.json",
+];
+
+pub fn ensure_first_write_backup(
+    dir: &std::path::Path,
+    stamp: &str,
+) -> std::io::Result<Option<std::path::PathBuf>> {
+    let marker = dir.join(".vidup-tauri-backup-done");
+    if marker.exists() {
+        return Ok(None);
+    }
+
+    let parent = dir.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "data dir has no parent folder",
+        )
+    })?;
+    let dir_name = dir.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "data dir has no file name",
+        )
+    })?;
+
+    let existing: Vec<&str> = KNOWN_DATA_FILES
+        .iter()
+        .copied()
+        .filter(|name| dir.join(name).exists())
+        .collect();
+
+    if existing.is_empty() {
+        std::fs::write(&marker, "")?;
+        return Ok(None);
+    }
+
+    let backup_dir = parent.join(format!("{}.backup-{stamp}", dir_name.to_string_lossy()));
+    std::fs::create_dir_all(&backup_dir)?;
+    for name in &existing {
+        std::fs::copy(dir.join(name), backup_dir.join(name))?;
+    }
+
+    std::fs::write(&marker, "")?;
+    Ok(Some(backup_dir))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,5 +150,32 @@ mod tests {
         let path = fixture_dir("BrokenJson_TruncatedUploads").join("uploads.json");
         let result: Result<serde_json::Value, _> = serde_json::from_str(&std::fs::read_to_string(&path).unwrap());
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn first_call_copies_existing_known_files_and_marks_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("VidUp");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::write(data.join("accountlist.json"), "{}").unwrap();
+        std::fs::write(data.join("unknown.txt"), "keep-out").unwrap();
+
+        let backup = ensure_first_write_backup(&data, "20261210-120000").unwrap().unwrap();
+        assert!(backup.ends_with("VidUp.backup-20261210-120000"));
+        assert_eq!(std::fs::read_to_string(backup.join("accountlist.json")).unwrap(), "{}");
+        assert!(!backup.join("unknown.txt").exists());
+
+        assert!(ensure_first_write_backup(&data, "20261210-120001").unwrap().is_none());
+    }
+
+    #[test]
+    fn no_known_files_creates_no_backup_dir_but_marks_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("VidUp");
+        std::fs::create_dir(&data).unwrap();
+
+        assert!(ensure_first_write_backup(&data, "20261210-120000").unwrap().is_none());
+        assert!(!dir.path().join("VidUp.backup-20261210-120000").exists());
+        assert!(data.join(".vidup-tauri-backup-done").exists());
     }
 }

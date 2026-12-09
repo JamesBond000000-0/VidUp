@@ -35,3 +35,4 @@ strip = true
 
 [dev-dependencies]
 chrono-tz = "0.10.4"
+tempfile = "3"
