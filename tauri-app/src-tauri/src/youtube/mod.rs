@@ -4,6 +4,8 @@ pub mod credentials;
 pub mod dto;
 pub mod error;
 pub mod playlists;
+pub mod queue;
+pub mod stats;
 pub mod throttle;
 pub mod thumbnail;
 pub mod token;
@@ -29,6 +31,10 @@ pub use error::{
     HttpStatusError, YoutubeError, create_generic_status_information,
     create_http_status_information,
 };
+pub use queue::{
+    STATS_TICK_INTERVAL, UPLOAD_PROGRESS_INTERVAL, UploadEvent, UploadEventSink, UploadRunner,
+    UploadRunnerError, UploadSessionParams, UploaderResult,
+};
 pub use playlists::{
     AddToPlaylistOutcome, GetPlaylistItemsOutcome, GetPlaylistsOutcome, PLAYLIST_ITEMS_ENDPOINT,
     PLAYLISTS_ENDPOINT, PlaylistApi, PlaylistItemsInput, add_to_playlist, get_playlist_items,
@@ -46,5 +52,11 @@ pub use upload::{
     UPLOAD_VIDEOS_ENDPOINT, UploadFailure, UploadFailureKind, UploadResult, UploadSessionView,
     YoutubeVideoPostRequest, YoutubeVideoPostResponse, evaluate_resume, get_result,
     initiate_session, query_resume_position, send_chunks,
+};
+pub use stats::{
+    BYTE_MEGA_BYTE_FACTOR, UploadStatView, UploadStats, UploadStatsSnapshot,
+    get_remaining_bytes_of_files_to_upload,
+    get_remaining_bytes_of_files_to_upload_including_resumable,
+    get_total_bytes_of_files_to_upload, get_total_bytes_of_files_to_upload_including_resumable,
 };
 pub use videos::{IsPublicOutcome, VIDEOS_ENDPOINT, is_public};
