@@ -41,6 +41,13 @@ ledger are the recovery map. Read this first, then the ledger, then resume.
   each + whole-branch final review + finishing skill at the end.
 - Subagent model (user-specified): `opencode/muse-ember-1.1-free#max` for
   implementers AND reviewers. Always specify it explicitly.
+- Additional MAX-variant candidates (user-added 2026-12-11, all free;
+  alpha/beta status — trial on implementation tasks first, keep Ember
+  for reviews/final review unless the user directs otherwise):
+  `opencode/seaglass-alpha-free#max`, `opencode/tidepool-alpha-free#max`,
+  `opencode/subq-savant-1.4-free#max`. Previously listed free options
+  `opencode/deepseek-v4.1-flash-free#max` and
+  `opencode/mimo-v2.6-flash-free` (no variants) remain available too.
 - SDD helper scripts (Git Bash, not WSL bash):
   `C:\Program Files\Git\bin\bash.exe` with script paths under
   `C:\Users\match\.cache\opencode\npm\git-superpowers-0958a5557860\1796843637553\node_modules\superpowers\skills\subagent-driven-development\scripts\`
