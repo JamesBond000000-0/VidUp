@@ -2514,8 +2514,9 @@ impl crate::youtube::UploadEventSink for TauriUploadEventSink {
     }
 }
 
-fn safe_emit<S>(app: &tauri::AppHandle, event: &str, payload: S)
+fn safe_emit<R, S>(app: &tauri::AppHandle<R>, event: &str, payload: S)
 where
+    R: tauri::Runtime,
     S: serde::Serialize + Clone,
 {
     let app = app.clone();
@@ -2579,9 +2580,9 @@ pub trait SessionEventSink: Send + Sync {
     fn session_finished(&self, payload: UploaderResultDto);
 }
 
-struct TauriSessionEventSink(pub tauri::AppHandle);
+struct TauriSessionEventSink<R: tauri::Runtime>(pub tauri::AppHandle<R>);
 
-impl SessionEventSink for TauriSessionEventSink {
+impl<R: tauri::Runtime> SessionEventSink for TauriSessionEventSink<R> {
     fn session_started(&self) {
         safe_emit(
             &self.0,
@@ -2808,16 +2809,19 @@ pub fn sign_out(state: tauri::State<'_, AppState>, account_guid: Uuid) -> Result
 }
 
 /// Starts one session. The command-layer claim is taken synchronously
-/// BEFORE `tokio::spawn`. Returns immediately with an acknowledgement;
+/// BEFORE `tauri::async_runtime::spawn`. Returns immediately with an acknowledgement;
 /// `resume_uploads` is authoritative for THIS run. Final result travels
 /// only in `upload:session-finished`. A held claim returns `Err` with
 /// stable `already-running` prefix and emits ZERO session events.
 #[tauri::command]
-pub fn start_uploads(
-    app: tauri::AppHandle,
+pub fn start_uploads<R>(
+    app: tauri::AppHandle<R>,
     state: tauri::State<'_, AppState>,
     resume_uploads: bool,
-) -> Result<StartUploadsAck, String> {
+) -> Result<StartUploadsAck, String>
+where
+    R: tauri::Runtime,
+{
     let runner = std::sync::Arc::clone(&state.runner);
     let store = std::sync::Arc::clone(&state.store);
     let session_claim = std::sync::Arc::clone(&state.session_claim);
@@ -2826,7 +2830,7 @@ pub fn start_uploads(
         let app = app.clone();
         let runner = std::sync::Arc::clone(&runner);
         let store = std::sync::Arc::clone(&store);
-        tokio::spawn(async move {
+        let _session_task = tauri::async_runtime::spawn(async move {
             let params = {
                 let settings = store.settings_snapshot();
                 let credential_snapshot =
@@ -3088,6 +3092,114 @@ mod tests {
                 .contains_key(&account_guid)
         );
         cancel_sign_in_impl(&state, account_guid); // absent no-op
+    }
+
+    #[test]
+    fn task5_start_uploads_real_ipc_command_works_outside_tokio_runtime() {
+        use tauri::{Listener, Manager};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tauri::test::mock_builder()
+            .invoke_handler(tauri::generate_handler![super::start_uploads])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        app.manage(test_state(tmp.path()));
+
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+
+        // Tauri sync commands run inline on an IPC callback thread with no
+        // current Tokio runtime. This test deliberately uses plain #[test],
+        // not #[tokio::test], to reproduce the real command runtime shape.
+        assert!(tokio::runtime::Handle::try_current().is_err());
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        {
+            let events = Arc::clone(&events);
+            app.listen(UPLOAD_SESSION_STARTED_EVENT, move |event| {
+                events.lock().unwrap().push((
+                    UPLOAD_SESSION_STARTED_EVENT.to_string(),
+                    event.payload().to_string(),
+                ));
+            });
+        }
+        {
+            let events = Arc::clone(&events);
+            app.listen(UPLOAD_SESSION_FINISHED_EVENT, move |event| {
+                events.lock().unwrap().push((
+                    UPLOAD_SESSION_FINISHED_EVENT.to_string(),
+                    event.payload().to_string(),
+                ));
+            });
+        }
+
+        let request = tauri::webview::InvokeRequest {
+            cmd: "start_uploads".into(),
+            callback: tauri::ipc::CallbackFn(0),
+            error: tauri::ipc::CallbackFn(1),
+            url: if cfg!(any(windows, target_os = "android")) {
+                "http://tauri.localhost"
+            } else {
+                "tauri://localhost"
+            }
+            .parse()
+            .unwrap(),
+            body: tauri::ipc::InvokeBody::Json(serde_json::json!({
+                "resumeUploads": false,
+            })),
+            headers: Default::default(),
+            invoke_key: tauri::test::INVOKE_KEY.to_string(),
+        };
+
+        let response = tauri::test::get_ipc_response(&webview, request).unwrap();
+        let response_json: serde_json::Value = response.deserialize().unwrap();
+        assert_eq!(response_json, serde_json::json!({ "accepted": true }));
+
+        // Session events are emitted by the spawned session; session-finished
+        // proves `run` returned. No sleeps are needed beyond this bounded
+        // condition wait. This session has no matching uploads (`NothingDone`).
+        for _ in 0..500 {
+            if events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(name, _)| name == UPLOAD_SESSION_FINISHED_EVENT)
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let events = events.lock().unwrap().clone();
+        let started = events
+            .iter()
+            .filter(|(name, _)| name == UPLOAD_SESSION_STARTED_EVENT)
+            .count();
+        let finished = events
+            .iter()
+            .filter(|(name, _)| name == UPLOAD_SESSION_FINISHED_EVENT)
+            .count();
+        assert_eq!(started, 1, "{events:?}");
+        assert_eq!(finished, 1, "{events:?}");
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events[0].0, UPLOAD_SESSION_STARTED_EVENT);
+        assert_eq!(events[1].0, UPLOAD_SESSION_FINISHED_EVENT);
+
+        let started_payload: serde_json::Value = serde_json::from_str(&events[0].1).unwrap();
+        assert_eq!(started_payload, serde_json::json!({}));
+        let finished_payload: serde_json::Value = serde_json::from_str(&events[1].1).unwrap();
+        assert_eq!(
+            finished_payload,
+            serde_json::json!({
+                "result": "NothingDone",
+                "data_sent": false,
+                "upload_stopped": false,
+            })
+        );
+
+        let session_claim = app.state::<AppState>().session_claim.clone();
+        assert!(!session_claim.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[test]

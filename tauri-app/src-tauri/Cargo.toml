@@ -49,6 +49,7 @@ chrono-tz = "0.10.4"
 tempfile = "3"
 wiremock = "0.6"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tauri = { version = "2", features = ["test"] }
 
 [target."cfg(windows)".dependencies]
 windows = { version = "0.62.2", features = ["Win32_System_Power", "Win32_UI_Shell", "Win32_System_Com"] }
