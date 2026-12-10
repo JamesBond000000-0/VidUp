@@ -4,6 +4,7 @@
 //! saves attached via [`ContentStore::new_arc`].
 
 use crate::domain::account::YoutubeAccount;
+use crate::domain::lists::AddFilesResult;
 use crate::domain::playlist::Playlist;
 use crate::domain::template::Template;
 use crate::domain::upload::Upload;
@@ -21,7 +22,9 @@ use crate::persistence::raw::playlist::PlaylistListRaw;
 use crate::persistence::raw::progress::UploadProgressRaw;
 use crate::persistence::raw::template::TemplateListRaw;
 use crate::persistence::raw::upload_list::UploadListRaw;
+use chrono::NaiveDateTime;
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
@@ -62,6 +65,91 @@ impl ContentGraph {
 
     pub fn upload_by_id(&self, guid: &Uuid) -> Option<&Upload> {
         self.uploads_all.iter().find(|upload| upload.guid == *guid)
+    }
+
+    /// The upload list as domain uploads, in upload-list order
+    /// (GUIDs with no pool entry are skipped; the loader guarantees
+    /// none). The domain list operations (`add_files` /
+    /// `delete_uploads`) work on this list view, not on the pool.
+    pub fn upload_list_uploads(&self) -> Vec<Upload> {
+        self.upload_list_order
+            .iter()
+            .filter_map(|guid| self.upload_by_id(guid))
+            .cloned()
+            .collect()
+    }
+
+    /// Rebuilds the pool and the upload-list order from a mutated
+    /// list view: the pool becomes the list uploads plus any pooled
+    /// upload still referenced by a template (a removed Finished
+    /// upload stays reachable that way, matching the C# object
+    /// graph where the template keeps referencing it). Unreferenced
+    /// pooled uploads are dropped, as `snapshot_all_uploads` would
+    /// exclude them anyway.
+    fn resync_upload_pool(&mut self, list_uploads: Vec<Upload>) {
+        self.upload_list_order = list_uploads.iter().map(|upload| upload.guid).collect();
+        let list_guids: HashSet<Uuid> = self.upload_list_order.iter().copied().collect();
+        let referenced: HashSet<Uuid> = self
+            .templates
+            .iter()
+            .flat_map(|template| template.upload_ids.iter().copied())
+            .collect();
+        let mut pool = list_uploads;
+        for upload in std::mem::take(&mut self.uploads_all) {
+            if referenced.contains(&upload.guid) && !list_guids.contains(&upload.guid) {
+                pool.push(upload);
+            }
+        }
+        self.uploads_all = pool;
+    }
+
+    /// Adds uploads for `files` to this graph, delegating to
+    /// [`crate::domain::lists::add_files`] on the upload-list view
+    /// and resyncing the pool/order afterwards. `files` are added
+    /// in the given order (the caller sorts, as in C# — see the
+    /// domain function's docs); `resolve_file_length` injects the
+    /// on-disk lengths (no filesystem access happens here).
+    pub fn add_files(
+        &mut self,
+        files: &[PathBuf],
+        fallback_account_id: Uuid,
+        resolve_file_length: &dyn Fn(&Path) -> Option<u64>,
+        consider_automation_dir: bool,
+        now: NaiveDateTime,
+    ) -> AddFilesResult {
+        let mut list = self.upload_list_uploads();
+        let result = crate::domain::lists::add_files(
+            &mut self.templates,
+            &mut list,
+            files,
+            fallback_account_id,
+            resolve_file_length,
+            consider_automation_dir,
+            now,
+        );
+        self.resync_upload_pool(list);
+        result
+    }
+
+    /// Deletes uploads from this graph's upload list, delegating to
+    /// [`crate::domain::lists::delete_uploads`] on the list view and
+    /// resyncing the pool/order afterwards: removed non-Finished
+    /// uploads detach from their templates and leave the pool,
+    /// while removed Finished uploads stay in the pool via their
+    /// template's reference (and hence in `uploads.json`).
+    pub fn delete_uploads<F>(&mut self, predicate: F, keep_last_per_template: bool) -> Vec<Uuid>
+    where
+        F: FnMut(&Upload) -> bool,
+    {
+        let mut list = self.upload_list_uploads();
+        let removed = crate::domain::lists::delete_uploads(
+            &mut list,
+            &mut self.templates,
+            predicate,
+            keep_last_per_template,
+        );
+        self.resync_upload_pool(list);
+        removed
     }
 }
 
@@ -785,5 +873,77 @@ mod tests {
         assert!(rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap());
         stopper.join().unwrap();
         assert!(store.begin_write().is_none());
+    }
+
+    #[test]
+    fn graph_add_files_appends_to_list_order_pool_and_template() {
+        use std::path::PathBuf;
+
+        let mut graph = ContentGraph::default();
+        let mut tmpl = template(T1, Vec::new());
+        tmpl.root_folder_path = Some(r"C:\Root".to_string());
+        graph.templates = vec![tmpl];
+
+        let result = graph.add_files(
+            &[PathBuf::from(r"C:\Root\clip.mkv")],
+            uid("99999999-8888-7777-6666-555555555555"),
+            &|_| None,
+            false,
+            stamp(),
+        );
+        assert!(result.template_auto_added);
+        assert_eq!(graph.upload_list_order.len(), 1);
+        assert_eq!(graph.uploads_all.len(), 1);
+        assert_eq!(graph.upload_list_order, vec![graph.uploads_all[0].guid]);
+        assert_eq!(graph.templates[0].upload_ids, graph.upload_list_order);
+        assert_eq!(graph.uploads_all[0].template_id, Some(uid(T1)));
+        assert_eq!(graph.upload_list_uploads(), graph.uploads_all);
+    }
+
+    #[test]
+    fn graph_delete_finished_retains_pool_via_template_ready_drops() {
+        // Consistent graph: finished + ready uploads of T1, plus a
+        // template-less ready upload; all three in the upload list.
+        let mut finished = upload(U1);
+        finished.status = UplStatus::Finished;
+        finished.template_id = Some(uid(T1));
+        let mut ready_templated = upload(U2);
+        ready_templated.template_id = Some(uid(T1));
+        let plain = upload(U3);
+        let mut graph = ContentGraph {
+            templates: vec![template(T1, vec![uid(U1), uid(U2)])],
+            uploads_all: vec![finished, ready_templated, plain],
+            upload_list_order: vec![uid(U1), uid(U2), uid(U3)],
+            ..ContentGraph::default()
+        };
+
+        // Removing the Finished upload: it leaves the list/order but
+        // stays in the pool (and template) so uploads.json keeps it.
+        let removed = graph.delete_uploads(|u| u.status == UplStatus::Finished, false);
+        assert_eq!(removed, vec![uid(U1)]);
+        assert_eq!(graph.upload_list_order, vec![uid(U2), uid(U3)]);
+        assert_eq!(
+            graph.templates[0].upload_ids,
+            vec![uid(U1), uid(U2)],
+            "finished upload retained in its template"
+        );
+        let pool_guids: Vec<Uuid> = graph.uploads_all.iter().map(|u| u.guid).collect();
+        assert_eq!(pool_guids, vec![uid(U2), uid(U3), uid(U1)]);
+        assert_eq!(
+            snapshot_all_uploads(&graph)
+                .iter()
+                .map(|u| u.guid)
+                .collect::<Vec<_>>(),
+            vec![uid(U2), uid(U3), uid(U1)]
+        );
+
+        // Removing the Ready upload: it detaches from the template
+        // and leaves the pool entirely.
+        let removed = graph.delete_uploads(|u| u.guid == uid(U2), false);
+        assert_eq!(removed, vec![uid(U2)]);
+        assert_eq!(graph.upload_list_order, vec![uid(U3)]);
+        assert_eq!(graph.templates[0].upload_ids, vec![uid(U1)]);
+        let pool_guids: Vec<Uuid> = graph.uploads_all.iter().map(|u| u.guid).collect();
+        assert_eq!(pool_guids, vec![uid(U3), uid(U1)]);
     }
 }
