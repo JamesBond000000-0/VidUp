@@ -135,6 +135,10 @@ fn debounce_callback(
 /// Owns the storage paths, the in-memory graph and settings, one
 /// lock per persisted file, and the enabled/open-write counters
 /// that mirror `JsonSerializationContent`/`JsonSerializationSettings`.
+///
+/// Dropping the store does **not** flush pending debounced saves
+/// (the debouncer's `Drop` shuts its worker down without flushing);
+/// call [`stop`](Self::stop) to flush before shutdown.
 pub struct ContentStore {
     paths: StoragePaths,
     graph: Mutex<ContentGraph>,
@@ -155,6 +159,13 @@ pub struct ContentStore {
 }
 
 impl ContentStore {
+    /// Creates a store without a debouncer attached. This is
+    /// safe but synchronous: [`schedule_all_uploads`](Self::schedule_all_uploads)
+    /// / [`schedule_template_list`](Self::schedule_template_list) fall
+    /// back to the synchronous serializers (see their docs), so no
+    /// save is ever silently lost. Use [`new_arc`](Self::new_arc) /
+    /// [`attach_debouncer`](Self::attach_debouncer) for the
+    /// coalesced, debounced path.
     pub fn new(paths: StoragePaths) -> Self {
         Self {
             paths,
@@ -178,11 +189,9 @@ impl ContentStore {
 
     /// Creates the store inside an `Arc` with the debouncer attached
     /// (the debouncer callbacks hold only a `Weak` back-reference,
-    /// so the store can still be dropped normally).
-    ///
-    /// [`ContentStore::schedule_all_uploads`] and friends are no-ops
-    /// until a debouncer is attached, either here or via
-    /// [`attach_debouncer`](Self::attach_debouncer).
+    /// so the store can still be dropped normally). This is the
+    /// debounced path; a plain [`new`](Self::new) store falls back
+    /// to synchronous saves from its `schedule_*` methods.
     pub fn new_arc(paths: StoragePaths) -> Arc<Self> {
         let store = Arc::new(Self::new(paths));
         store.attach_debouncer();
@@ -203,8 +212,13 @@ impl ContentStore {
     }
 
     /// Schedules a trailing (250 ms) all-uploads save. No-op when
-    /// serialization is disabled or no debouncer is attached
-    /// (see [`new_arc`](Self::new_arc)).
+    /// serialization is disabled. When no debouncer is attached
+    /// (a plain [`new`](Self::new) store), falls back to the
+    /// synchronous [`serialize_all_uploads`](Self::serialize_all_uploads)
+    /// instead of silently dropping the save; like the debounced
+    /// callback, the fallback discards the result (this method
+    /// returns `()`, matching the C# debounced-save swallow —
+    /// errors surface only to direct synchronous callers).
     pub fn schedule_all_uploads(&self) {
         if !self.is_enabled() {
             return;
@@ -212,11 +226,17 @@ impl ContentStore {
         let debouncer = lock_unpoisoned(&self.debouncer);
         if let Some(debouncer) = debouncer.as_ref() {
             debouncer.schedule_all_uploads();
+            return;
         }
+        drop(debouncer);
+        let _ = self.serialize_all_uploads();
     }
 
     /// Schedules a trailing (250 ms) template-list save. No-op when
-    /// serialization is disabled or no debouncer is attached.
+    /// serialization is disabled. Unattached fallback and error
+    /// handling match [`schedule_all_uploads`](Self::schedule_all_uploads):
+    /// the synchronous [`serialize_template_list`](Self::serialize_template_list)
+    /// runs immediately and its result is discarded.
     pub fn schedule_template_list(&self) {
         if !self.is_enabled() {
             return;
@@ -224,11 +244,17 @@ impl ContentStore {
         let debouncer = lock_unpoisoned(&self.debouncer);
         if let Some(debouncer) = debouncer.as_ref() {
             debouncer.schedule_template_list();
+            return;
         }
+        drop(debouncer);
+        let _ = self.serialize_template_list();
     }
 
     /// Runs any pending debounced saves synchronously. Called from
     /// [`stop`](Self::stop) so a scheduled save is never lost.
+    /// When no debouncer is attached this is a no-op, which is
+    /// safe: in that state `schedule_*` already wrote synchronously,
+    /// so nothing is ever pending.
     pub fn flush_pending(&self) {
         let debouncer = lock_unpoisoned(&self.debouncer);
         if let Some(debouncer) = debouncer.as_ref() {
@@ -692,6 +718,32 @@ mod tests {
             value,
             serde_json::json!({"uploadedFiles": {"a.mkv": "id1"}})
         );
+    }
+
+    #[test]
+    fn unattached_store_schedule_falls_back_to_synchronous_serialize() {
+        // Regression (Task 8 fix round 1): a plain `new()` store has
+        // no debouncer attached; `schedule_*` must write immediately
+        // via the synchronous serializers instead of silently
+        // dropping the save (no sleep, no flush involved).
+        let (_dir, store) = store_with(fixture_graph());
+        assert!(!store.paths().uploads.exists());
+
+        store.schedule_all_uploads();
+        let uploads_text = std::fs::read_to_string(&store.paths().uploads)
+            .expect("schedule_all_uploads writes synchronously when unattached");
+        let uploads: AllUploadsRaw = serde_json::from_str(&uploads_text).unwrap();
+        let guids: Vec<String> = uploads
+            .iter()
+            .map(|upload| upload.guid.to_string())
+            .collect();
+        assert_eq!(guids, vec![U2, U1, U3]);
+
+        store.schedule_template_list();
+        let templates: TemplateListRaw =
+            serde_json::from_str(&std::fs::read_to_string(&store.paths().template_list).unwrap())
+                .unwrap();
+        assert_eq!(templates.templates.unwrap().len(), 1);
     }
 
     #[test]
