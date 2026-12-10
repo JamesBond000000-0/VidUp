@@ -1,5 +1,6 @@
 pub mod domain;
 pub mod os_windows;
+pub mod persistence;
 pub mod upload_spike;
 
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/

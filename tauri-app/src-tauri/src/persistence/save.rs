@@ -1,0 +1,637 @@
+//! ContentStore: the shared in-memory graph plus the synchronous,
+//! locked, atomic save path (mirrors C# `JsonSerializationContent`
+//! and `JsonSerializationSettings` minus the Task 8 debounce timers).
+
+use crate::domain::account::YoutubeAccount;
+use crate::domain::playlist::Playlist;
+use crate::domain::template::Template;
+use crate::domain::upload::Upload;
+use crate::domain::user_settings::UserSettings;
+use crate::persistence::PersistenceError;
+use crate::persistence::atomic::write_text_atomic;
+use crate::persistence::convert::{
+    playlist_to_raw, settings_to_raw, template_to_raw, upload_to_raw, youtube_account_to_raw,
+};
+use crate::persistence::paths::StoragePaths;
+use crate::persistence::raw::account::AccountListRaw;
+use crate::persistence::raw::automation::UploadResultAutomationInfo;
+use crate::persistence::raw::playlist::PlaylistListRaw;
+use crate::persistence::raw::progress::UploadProgressRaw;
+use crate::persistence::raw::template::TemplateListRaw;
+use crate::persistence::raw::upload_list::UploadListRaw;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+/// The shared in-memory content graph filled by the Task 8 loader:
+/// entity pools plus the upload list's GUID order. Settings live
+/// separately on [`ContentStore`] (mirroring the C# split between
+/// content and settings serializers).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContentGraph {
+    pub accounts: Vec<YoutubeAccount>,
+    pub playlists: Vec<Playlist>,
+    pub templates: Vec<Template>,
+    /// Every upload known to the graph; `uploads.json` writes the
+    /// dedup-merged subset (see [`snapshot_all_uploads`]).
+    pub uploads_all: Vec<Upload>,
+    /// GUIDs of the upload list, in list order (`uploadlist.json`).
+    pub upload_list_order: Vec<Uuid>,
+}
+
+impl ContentGraph {
+    pub fn account_by_id(&self, guid: &Uuid) -> Option<&YoutubeAccount> {
+        self.accounts.iter().find(|account| account.guid == *guid)
+    }
+
+    pub fn playlist_by_id(&self, playlist_id: &str) -> Option<&Playlist> {
+        self.playlists
+            .iter()
+            .find(|playlist| playlist.playlist_id == playlist_id)
+    }
+
+    pub fn template_by_id(&self, guid: &Uuid) -> Option<&Template> {
+        self.templates
+            .iter()
+            .find(|template| template.guid == *guid)
+    }
+
+    pub fn upload_by_id(&self, guid: &Uuid) -> Option<&Upload> {
+        self.uploads_all.iter().find(|upload| upload.guid == *guid)
+    }
+}
+
+/// The `uploads.json` snapshot: upload-list order first, then
+/// template-only uploads in template order, deduplicated by GUID
+/// (C# `snapshotAllUploadsWithRetry`). Pool uploads referenced by
+/// neither are excluded, exactly as in C#.
+pub fn snapshot_all_uploads(graph: &ContentGraph) -> Vec<Upload> {
+    let mut seen: HashSet<Uuid> = HashSet::new();
+    let mut merged: Vec<Upload> = Vec::new();
+    let mut push = |guid: &Uuid, merged: &mut Vec<Upload>| {
+        if seen.insert(*guid) {
+            if let Some(upload) = graph.upload_by_id(guid) {
+                merged.push(upload.clone());
+            }
+        }
+    };
+    for guid in &graph.upload_list_order {
+        push(guid, &mut merged);
+    }
+    for template in &graph.templates {
+        for guid in &template.upload_ids {
+            push(guid, &mut merged);
+        }
+    }
+    merged
+}
+
+struct WriteState {
+    open_writes: usize,
+}
+
+/// RAII write counter guard: dropping it ends the write (the Rust
+/// equivalent of C#'s `finally { EndWrite(); }`, BUG-01).
+pub struct WriteGuard<'a> {
+    store: &'a ContentStore,
+}
+
+impl Drop for WriteGuard<'_> {
+    fn drop(&mut self) {
+        self.store.end_write();
+    }
+}
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Owns the storage paths, the in-memory graph and settings, one
+/// lock per persisted file, and the enabled/open-write counters
+/// that mirror `JsonSerializationContent`/`JsonSerializationSettings`.
+pub struct ContentStore {
+    paths: StoragePaths,
+    graph: Mutex<ContentGraph>,
+    settings: Mutex<UserSettings>,
+    all_uploads_lock: Mutex<()>,
+    upload_list_lock: Mutex<()>,
+    template_list_lock: Mutex<()>,
+    playlist_list_lock: Mutex<()>,
+    account_list_lock: Mutex<()>,
+    upload_progress_lock: Mutex<()>,
+    settings_lock: Mutex<()>,
+    upload_result_lock: Mutex<()>,
+    enabled: AtomicBool,
+    write_state: Mutex<WriteState>,
+    write_done: Condvar,
+}
+
+impl ContentStore {
+    pub fn new(paths: StoragePaths) -> Self {
+        Self {
+            paths,
+            graph: Mutex::new(ContentGraph::default()),
+            settings: Mutex::new(UserSettings::default()),
+            all_uploads_lock: Mutex::new(()),
+            upload_list_lock: Mutex::new(()),
+            template_list_lock: Mutex::new(()),
+            playlist_list_lock: Mutex::new(()),
+            account_list_lock: Mutex::new(()),
+            upload_progress_lock: Mutex::new(()),
+            settings_lock: Mutex::new(()),
+            upload_result_lock: Mutex::new(()),
+            enabled: AtomicBool::new(true),
+            write_state: Mutex::new(WriteState { open_writes: 0 }),
+            write_done: Condvar::new(),
+        }
+    }
+
+    pub fn paths(&self) -> &StoragePaths {
+        &self.paths
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::SeqCst)
+    }
+
+    /// Registers an open write so [`stop`](Self::stop) can wait for
+    /// it. Returns `None` when serialization is disabled (callers
+    /// then skip the write silently, as in C#).
+    pub fn begin_write(&self) -> Option<WriteGuard<'_>> {
+        if !self.enabled.load(Ordering::SeqCst) {
+            return None;
+        }
+        let mut state = lock_unpoisoned(&self.write_state);
+        if !self.enabled.load(Ordering::SeqCst) {
+            return None;
+        }
+        state.open_writes += 1;
+        drop(state);
+        Some(WriteGuard { store: self })
+    }
+
+    fn end_write(&self) {
+        let mut state = lock_unpoisoned(&self.write_state);
+        state.open_writes = state.open_writes.saturating_sub(1);
+        self.write_done.notify_all();
+    }
+
+    /// Disables serialization and waits up to 10 seconds for open
+    /// writes to finish (the `CountdownEvent` equivalent). Returns
+    /// `true` when drained. Idempotent.
+    pub fn stop(&self) -> bool {
+        self.enabled.store(false, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut state = lock_unpoisoned(&self.write_state);
+        while state.open_writes > 0 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (guard, _timeout) = self
+                .write_done
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = guard;
+        }
+        true
+    }
+
+    /// Replaces the whole graph (Task 8 loader installs its result).
+    pub fn replace_graph(&self, graph: ContentGraph) {
+        *lock_unpoisoned(&self.graph) = graph;
+    }
+
+    /// Clones the current graph snapshot.
+    pub fn graph_snapshot(&self) -> ContentGraph {
+        lock_unpoisoned(&self.graph).clone()
+    }
+
+    /// Runs `f` with the graph locked.
+    pub fn with_graph_mut<R>(&self, f: impl FnOnce(&mut ContentGraph) -> R) -> R {
+        f(&mut lock_unpoisoned(&self.graph))
+    }
+
+    pub fn set_settings(&self, settings: UserSettings) {
+        *lock_unpoisoned(&self.settings) = settings;
+    }
+
+    pub fn settings_snapshot(&self) -> UserSettings {
+        lock_unpoisoned(&self.settings).clone()
+    }
+
+    /// Serialize to a pretty JSON string, retrying up to 5 times at
+    /// 20 ms intervals **only** on serialize errors (C# H-3; with
+    /// cloned snapshots this is belt-and-braces).
+    fn serialize_with_retry<T: serde::Serialize>(value: &T) -> Result<String, PersistenceError> {
+        let mut last_error: Option<serde_json::Error> = None;
+        for attempt in 0..5 {
+            match serde_json::to_string_pretty(value) {
+                Ok(text) => return Ok(text),
+                Err(error) => {
+                    last_error = Some(error);
+                    if attempt < 4 {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+            }
+        }
+        Err(last_error.expect("retry loop runs at least once").into())
+    }
+
+    /// Writes `uploads.json`: snapshot (dedup merge), serialize and
+    /// write all inside the per-file lock (BUG-13 ordering).
+    pub fn serialize_all_uploads(&self) -> Result<(), PersistenceError> {
+        let Some(_guard) = self.begin_write() else {
+            return Ok(());
+        };
+        let _lock = lock_unpoisoned(&self.all_uploads_lock);
+        let graph = self.graph_snapshot();
+        let raw: Vec<_> = snapshot_all_uploads(&graph)
+            .iter()
+            .map(upload_to_raw)
+            .collect();
+        let content = Self::serialize_with_retry(&raw)?;
+        write_text_atomic(&self.paths.uploads, &content)
+    }
+
+    pub fn serialize_upload_list(&self) -> Result<(), PersistenceError> {
+        let Some(_guard) = self.begin_write() else {
+            return Ok(());
+        };
+        let _lock = lock_unpoisoned(&self.upload_list_lock);
+        let order = lock_unpoisoned(&self.graph).upload_list_order.clone();
+        let raw = UploadListRaw {
+            uploads: Some(order),
+        };
+        let content = Self::serialize_with_retry(&raw)?;
+        write_text_atomic(&self.paths.upload_list, &content)
+    }
+
+    pub fn serialize_template_list(&self) -> Result<(), PersistenceError> {
+        let Some(_guard) = self.begin_write() else {
+            return Ok(());
+        };
+        let _lock = lock_unpoisoned(&self.template_list_lock);
+        let templates = lock_unpoisoned(&self.graph).templates.clone();
+        let raw = TemplateListRaw {
+            templates: Some(templates.iter().map(template_to_raw).collect()),
+        };
+        let content = Self::serialize_with_retry(&raw)?;
+        write_text_atomic(&self.paths.template_list, &content)
+    }
+
+    pub fn serialize_playlist_list(&self) -> Result<(), PersistenceError> {
+        let Some(_guard) = self.begin_write() else {
+            return Ok(());
+        };
+        let _lock = lock_unpoisoned(&self.playlist_list_lock);
+        let playlists = lock_unpoisoned(&self.graph).playlists.clone();
+        let raw = PlaylistListRaw {
+            playlists: Some(playlists.iter().map(playlist_to_raw).collect()),
+        };
+        let content = Self::serialize_with_retry(&raw)?;
+        write_text_atomic(&self.paths.playlist_list, &content)
+    }
+
+    pub fn serialize_youtube_account_list(&self) -> Result<(), PersistenceError> {
+        let Some(_guard) = self.begin_write() else {
+            return Ok(());
+        };
+        let _lock = lock_unpoisoned(&self.account_list_lock);
+        let accounts = lock_unpoisoned(&self.graph).accounts.clone();
+        let raw = AccountListRaw {
+            youtube_accounts: Some(accounts.iter().map(youtube_account_to_raw).collect()),
+        };
+        let content = Self::serialize_with_retry(&raw)?;
+        write_text_atomic(&self.paths.account_list, &content)
+    }
+
+    pub fn serialize_upload_progress(
+        &self,
+        progress: &UploadProgressRaw,
+    ) -> Result<(), PersistenceError> {
+        let Some(_guard) = self.begin_write() else {
+            return Ok(());
+        };
+        let _lock = lock_unpoisoned(&self.upload_progress_lock);
+        let content = Self::serialize_with_retry(progress)?;
+        write_text_atomic(&self.paths.upload_progress, &content)
+    }
+
+    pub fn serialize_settings(&self) -> Result<(), PersistenceError> {
+        let Some(_guard) = self.begin_write() else {
+            return Ok(());
+        };
+        let _lock = lock_unpoisoned(&self.settings_lock);
+        let raw = settings_to_raw(&self.settings_snapshot());
+        let content = Self::serialize_with_retry(&raw)?;
+        write_text_atomic(&self.paths.settings, &content)
+    }
+
+    /// Writes an upload-result automation file under the data dir
+    /// (C# `JsonSerializationUploadResultAutomationInfo`): a
+    /// dedicated lock and one atomic write; like the C# class it
+    /// has no enabled/counter gate.
+    pub fn write_upload_result(
+        &self,
+        file_name: &str,
+        info: &UploadResultAutomationInfo,
+    ) -> Result<(), PersistenceError> {
+        let _lock = lock_unpoisoned(&self.upload_result_lock);
+        let content = Self::serialize_with_retry(info)?;
+        write_text_atomic(&self.paths.dir.join(file_name), &content)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::enums::{UplStatus, Visibility};
+    use crate::persistence::raw::automation::UploadResultAutomationInfo;
+    use crate::persistence::raw::playlist::PlaylistListRaw;
+    use crate::persistence::raw::progress::UploadProgressRaw;
+    use crate::persistence::raw::settings::SettingsRaw;
+    use crate::persistence::raw::template::TemplateListRaw;
+    use crate::persistence::raw::upload::AllUploadsRaw;
+    use crate::persistence::raw::upload_list::UploadListRaw;
+    use chrono::NaiveDate;
+    use std::collections::BTreeMap;
+    use uuid::Uuid;
+
+    fn uid(value: &str) -> Uuid {
+        Uuid::parse_str(value).unwrap()
+    }
+    fn stamp() -> chrono::NaiveDateTime {
+        NaiveDate::from_ymd_opt(2022, 3, 4)
+            .unwrap()
+            .and_hms_opt(5, 6, 7)
+            .unwrap()
+    }
+    const ACCT: &str = "8aa4ba25-5c5e-4206-86f1-9de211b34bd0";
+    const T1: &str = "61ed37cf-2e7c-4f98-8348-9b469a76fc66";
+    const U1: &str = "11111111-2222-3333-4444-555555555555";
+    const U2: &str = "22222222-3333-4444-5555-666666666666";
+    const U3: &str = "33333333-4444-5555-6666-777777777777";
+    const U4: &str = "44444444-5555-6666-7777-888888888888";
+
+    fn upload(guid: &str) -> Upload {
+        Upload {
+            guid: uid(guid),
+            created: stamp(),
+            last_modified: stamp(),
+            upload_start: None,
+            upload_end: None,
+            file_path: format!(r"C:\Videos\{guid}.mkv"),
+            thumbnail_file_path: None,
+            playlist_id: None,
+            template_id: None,
+            status: UplStatus::ReadyForUpload,
+            status_on_deserialization: None,
+            publish_at: None,
+            status_information: Vec::new(),
+            title: "t".to_string(),
+            description: None,
+            tags: Vec::new(),
+            visibility: Visibility::Private,
+            resumable_session_uri: None,
+            bytes_sent: 0,
+            video_id: None,
+            not_exists_on_youtube: false,
+            video_language: None,
+            description_language: None,
+            category_id: None,
+            youtube_account_id: uid(ACCT),
+        }
+    }
+
+    fn template(guid: &str, upload_ids: Vec<Uuid>) -> Template {
+        Template {
+            guid: uid(guid),
+            created: stamp(),
+            last_modified: stamp(),
+            name: "T".to_string(),
+            title: None,
+            description: None,
+            tags: Vec::new(),
+            visibility: Visibility::Private,
+            upload_ids,
+            image_file_path: None,
+            template_mode: crate::domain::enums::TemplateMode::FolderBased,
+            root_folder_path: None,
+            part_of_file_name: None,
+            thumbnail_folder_path: None,
+            thumbnail_fallback_file_path: None,
+            is_default: false,
+            placeholder_folder_path: None,
+            playlist_id: None,
+            use_publish_at_schedule: false,
+            publish_at_schedule: None,
+            set_playlist_after_publication: false,
+            video_language: None,
+            description_language: None,
+            category_id: None,
+            youtube_account_id: uid(ACCT),
+            enable_automation: false,
+            automation_settings: None,
+        }
+    }
+
+    fn fixture_graph() -> ContentGraph {
+        ContentGraph {
+            accounts: vec![crate::domain::YoutubeAccount {
+                guid: uid(ACCT),
+                name: "DefaultAccount".to_string(),
+                refresh_token: None,
+                refresh_token_custom_api_credentials: None,
+            }],
+            playlists: vec![crate::domain::Playlist {
+                playlist_id: "FirstPlaylistId".to_string(),
+                title: "First Playlist".to_string(),
+                created: stamp(),
+                last_modified: stamp(),
+                not_exists_on_youtube: false,
+                youtube_account_id: uid(ACCT),
+            }],
+            // Pool order deliberately differs from output order.
+            uploads_all: vec![upload(U1), upload(U2), upload(U3), upload(U4)],
+            templates: vec![template(T1, vec![uid(U3), uid(U1)])],
+            upload_list_order: vec![uid(U2), uid(U1)],
+        }
+    }
+
+    fn store_with(graph: ContentGraph) -> (tempfile::TempDir, ContentStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ContentStore::new(StoragePaths::from_dir(dir.path().to_path_buf()));
+        store.replace_graph(graph);
+        (dir, store)
+    }
+
+    #[test]
+    fn dedup_merge_order_is_upload_list_first_then_template_only() {
+        let graph = fixture_graph();
+        let merged = snapshot_all_uploads(&graph)
+            .iter()
+            .map(|upload| upload.guid)
+            .collect::<Vec<_>>();
+        assert_eq!(merged, vec![uid(U2), uid(U1), uid(U3)]);
+        // U4 is in neither the upload list nor any template: excluded.
+
+        // Lookup helpers by id.
+        assert_eq!(graph.template_by_id(&uid(T1)).unwrap().name, "T");
+        assert_eq!(graph.upload_by_id(&uid(U4)).unwrap().guid, uid(U4));
+        assert_eq!(
+            graph.account_by_id(&uid(ACCT)).unwrap().name,
+            "DefaultAccount"
+        );
+        assert_eq!(
+            graph.playlist_by_id("FirstPlaylistId").unwrap().title,
+            "First Playlist"
+        );
+        assert!(
+            graph
+                .upload_by_id(&uid("99999999-8888-7777-6666-555555555555"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn serialize_all_uploads_and_upload_list_write_merged_order() {
+        let (_dir, store) = store_with(fixture_graph());
+        store.serialize_all_uploads().unwrap();
+        store.serialize_upload_list().unwrap();
+
+        let uploads_text = std::fs::read_to_string(&store.paths().uploads).unwrap();
+        let uploads: AllUploadsRaw = serde_json::from_str(&uploads_text).unwrap();
+        let guids: Vec<String> = uploads
+            .iter()
+            .map(|upload| upload.guid.to_string())
+            .collect();
+        assert_eq!(guids, vec![U2, U1, U3]);
+
+        let list_text = std::fs::read_to_string(&store.paths().upload_list).unwrap();
+        let list: UploadListRaw = serde_json::from_str(&list_text).unwrap();
+        assert_eq!(list.uploads, Some(vec![uid(U2), uid(U1)]));
+
+        // Template references in the written uploads point at T1 for
+        // the template-owned entries and stay as stored in the graph.
+        let value: serde_json::Value = serde_json::from_str(&uploads_text).unwrap();
+        assert_eq!(value[1]["guid"], U1);
+    }
+
+    #[test]
+    fn serialize_template_playlist_account_settings_and_progress() {
+        let (dir, store) = store_with(fixture_graph());
+        store.serialize_template_list().unwrap();
+        store.serialize_playlist_list().unwrap();
+        store.serialize_youtube_account_list().unwrap();
+
+        let templates: TemplateListRaw = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("templatelist.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(templates.templates.unwrap().len(), 1);
+
+        let playlists: PlaylistListRaw = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("playlistlist.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            playlists.playlists.unwrap()[0].playlist_id,
+            "FirstPlaylistId"
+        );
+
+        let accounts: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("accountlist.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(accounts["youtubeAccounts"][0]["guid"], ACCT);
+
+        let mut settings = UserSettings::default();
+        settings.client_id = Some("cid".to_string());
+        store.set_settings(settings);
+        store.serialize_settings().unwrap();
+        let written: SettingsRaw = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(written.client_id.as_deref(), Some("cid"));
+
+        store
+            .serialize_upload_progress(&UploadProgressRaw {
+                upload_guid: uid(U1),
+                bytes_sent: 99,
+            })
+            .unwrap();
+        let progress: UploadProgressRaw = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("uploadprogress.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(progress.upload_guid, uid(U1));
+        assert_eq!(progress.bytes_sent, 99);
+    }
+
+    #[test]
+    fn write_upload_result_writes_file_and_omits_null_template_name() {
+        let (dir, store) = store_with(ContentGraph::default());
+        let info = UploadResultAutomationInfo {
+            template_name: None,
+            uploaded_files: BTreeMap::from([("a.mkv".to_string(), "id1".to_string())]),
+        };
+        store
+            .write_upload_result("after-upload.json", &info)
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("after-upload.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"uploadedFiles": {"a.mkv": "id1"}})
+        );
+    }
+
+    #[test]
+    fn stopped_store_skips_serializes_as_ok_noop() {
+        let (_dir, store) = store_with(fixture_graph());
+        assert!(store.is_enabled());
+        assert!(store.stop());
+        assert!(!store.is_enabled());
+        // Idempotent second stop drains immediately.
+        assert!(store.stop());
+
+        store.serialize_all_uploads().unwrap();
+        store.serialize_template_list().unwrap();
+        assert!(!store.paths().uploads.exists());
+        assert!(!store.paths().template_list.exists());
+    }
+
+    #[test]
+    fn stop_waits_for_open_write_then_drains() {
+        let (_dir, store) = store_with(fixture_graph());
+        let store = std::sync::Arc::new(store);
+        let guard = store.begin_write().expect("enabled store begins a write");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stopper = {
+            let store = store.clone();
+            std::thread::spawn(move || {
+                let drained = store.stop();
+                let _ = tx.send(drained);
+            })
+        };
+        // stop() must block while the write is open (10s timeout in
+        // the implementation; we release the guard well before).
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(300))
+                .is_err()
+        );
+        drop(guard);
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap());
+        stopper.join().unwrap();
+        assert!(store.begin_write().is_none());
+    }
+}
