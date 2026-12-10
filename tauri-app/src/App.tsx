@@ -8,6 +8,7 @@ import { ConfirmDialog } from "./components/ConfirmDialog";
 import { Ribbon, MAIN_TABS } from "./components/Ribbon";
 import { StatusBar } from "./components/StatusBar";
 import { Toast, type ToastItem, type ToastKind } from "./components/Toast";
+import { UploadScreen } from "./screens/UploadScreen";
 import {
   filterPlaylistsByAccount,
   filterTemplatesByAccount,
@@ -54,18 +55,12 @@ function isTauri(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
-interface PerUploadEventRecord {
-  event: string;
-  payload: unknown;
-  received_at: number;
-}
-
 type DialogKind = "about" | "donate" | null;
 
 const TAB_SCREENS = [
   {
     heading: "Uploads",
-    note: "The uploads screen lands in Task 7. Files added here (Add Files or drag-and-drop) are added to the upload list; session state above is live.",
+    note: "Upload list and cards.",
   },
   { heading: "Templates", note: "The templates screen lands in Task 8." },
   { heading: "Playlists", note: "The playlists screen lands in Task 8." },
@@ -175,6 +170,7 @@ export default function App() {
 
   // --- persisted app state mirrors ---
   const [uploads, setUploads] = useState<UploadView[]>([]);
+  const [uploadsVersion, setUploadsVersion] = useState(0);
   const [templates, setTemplates] = useState<TemplateView[]>([]);
   const [playlists, setPlaylists] = useState<PlaylistView[]>([]);
   const [accounts, setAccounts] = useState<InitialState["accounts"]>([]);
@@ -205,7 +201,6 @@ export default function App() {
   const accountFilterRef = useRef(accountFilter);
   accountFilterRef.current = accountFilter;
   const addFilesRef = useRef<(paths: string[]) => Promise<void>>(async () => undefined);
-  const perUploadEventsRef = useRef<PerUploadEventRecord[]>([]);
   const toastIdRef = useRef(1);
 
   const pushToast = useCallback((kind: ToastKind, message: string) => {
@@ -224,6 +219,7 @@ export default function App() {
     try {
       const state = await api.getInitialState();
       setUploads(state.uploads);
+      setUploadsVersion((version) => version + 1); // clears screen event overlays
       setTemplates(state.templates);
       setPlaylists(state.playlists);
       setAccounts(state.accounts);
@@ -234,6 +230,32 @@ export default function App() {
       return null;
     }
   }, [pushError]);
+
+  // --- upload list mutations flowing back from the upload screen ---
+  const replaceUpload = useCallback((view: UploadView) => {
+    setUploads((current) => current.map((upload) => (upload.guid === view.guid ? view : upload)));
+  }, []);
+
+  const removeUpload = useCallback((guid: string) => {
+    setUploads((current) => current.filter((upload) => upload.guid !== guid));
+  }, []);
+
+  const reorderUploadsLocal = useCallback((orderedGuids: string[]) => {
+    setUploads((current) => {
+      const byGuid = new Map(current.map((upload) => [upload.guid, upload]));
+      const next: UploadView[] = [];
+      for (const guid of orderedGuids) {
+        const upload = byGuid.get(guid);
+        if (upload) {
+          next.push(upload);
+          byGuid.delete(guid);
+        }
+      }
+      // Defensive: keep entries the permutation did not mention.
+      for (const upload of byGuid.values()) next.push(upload);
+      return next;
+    });
+  }, []);
 
   const applySettingsPatch = useCallback(
     async (patch: SettingsPatch): Promise<SettingsView | null> => {
@@ -396,22 +418,16 @@ export default function App() {
     };
   }, [refresh, pushError, pushToast]);
 
-  // Upload + session + reserved events.
+  // Upload session events. Per-upload progress events are consumed by the
+  // upload screen itself (Task 7); this shell listens to session + stats.
   useEffect(() => {
     if (!isTauri()) return;
     let disposed = false;
     const unlistens: UnlistenFn[] = [];
 
-    function hold(record: { event: string; payload: unknown }) {
-      const events = perUploadEventsRef.current;
-      events.push({ ...record, received_at: Date.now() });
-      if (events.length > 500) events.splice(0, events.length - 500); // held for Task 7; bounded
-    }
-
     async function subscribe() {
       const registrations = await Promise.all([
         api.onUploadSessionStarted(() => {
-          perUploadEventsRef.current = [];
           setAppStatus("running"); // session-started
           setSessionResult(null);
           setStats(null);
@@ -423,10 +439,6 @@ export default function App() {
           void refresh();
         }),
         api.onUploadStatsUpdated((payload: UploadStatsDto) => setStats(payload)), // stats-updated
-        api.onUploadStarting((payload) => hold({ event: api.UPLOAD_STARTING_EVENT, payload })), // per-upload (Task 7)
-        api.onUploadFinished((payload) => hold({ event: api.UPLOAD_FINISHED_EVENT, payload })),
-        api.onUploadBytesSent((payload) => hold({ event: api.UPLOAD_BYTES_SENT_EVENT, payload })),
-        api.onResumableSessionUriSet((payload) => hold({ event: api.UPLOAD_RESUMABLE_SESSION_URI_SET_EVENT, payload })),
         api.onAutoSettingPlaylistsChanged((payload) => {
           // Reserved Phase 6 event; no Phase 4 emitter. Placeholder
           // semantics: only the message is shown. In C# the message's
@@ -609,18 +621,36 @@ export default function App() {
               only the active tab's panel is mounted (automatic
               activation), replaced by the real screens in Tasks 7-8. */}
           <section
-            className="screen-placeholder"
+            className={activeTab === 0 ? "screen" : "screen-placeholder"}
             role="tabpanel"
             id={`tab-panel-${activeTab}`}
             aria-labelledby={`tab-${activeTab}`}
             tabIndex={0}
             data-tab={tabName}
           >
-            <h2 id="screen-heading">{screen.heading}</h2>
-            <p>{screen.note}</p>
-            <p className="field-hint tabular-nums">
-              {filteredUploads.length} uploads · {filteredTemplates.length} templates · {filteredPlaylists.length} playlists match current account filter.
-            </p>
+            {activeTab === 0 ? (
+              <UploadScreen
+                uploads={uploads}
+                uploadsVersion={uploadsVersion}
+                templates={templates}
+                playlists={playlists}
+                accounts={accounts}
+                accountFilter={accountFilter}
+                resumeUploads={resumeUploads}
+                onReplaceUpload={replaceUpload}
+                onRemoveUpload={removeUpload}
+                onReorderUploads={reorderUploadsLocal}
+                onError={pushError}
+              />
+            ) : (
+              <>
+                <h2 id="screen-heading">{screen.heading}</h2>
+                <p>{screen.note}</p>
+                <p className="field-hint tabular-nums">
+                  {filteredUploads.length} uploads · {filteredTemplates.length} templates · {filteredPlaylists.length} playlists match current account filter.
+                </p>
+              </>
+            )}
           </section>
         </main>
       </div>

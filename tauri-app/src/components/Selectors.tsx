@@ -1,4 +1,5 @@
 import { useEffect, useId, useState } from "react";
+import type { ReactNode } from "react";
 
 import { getCategories, getCultures } from "../api";
 import {
@@ -22,6 +23,40 @@ import type {
 } from "../types";
 
 // ---------------------------------------------------------------------------
+// Shared list fetches
+// ---------------------------------------------------------------------------
+
+// Every upload card mounts several selects, so cache the embedded list
+// per filter instead of invoking once per card. Rejected promises are
+// evicted so a later mount can retry.
+const culturesCache = new Map<string, Promise<CultureView[]>>();
+
+function loadCultures(filter: string | null): Promise<CultureView[]> {
+  const key = filter ?? "";
+  let pending = culturesCache.get(key);
+  if (pending === undefined) {
+    pending = getCultures(filter).catch((error: unknown) => {
+      culturesCache.delete(key);
+      throw error;
+    });
+    culturesCache.set(key, pending);
+  }
+  return pending;
+}
+
+let categoriesPromise: Promise<CategoryView[]> | null = null;
+
+function loadCategories(): Promise<CategoryView[]> {
+  if (categoriesPromise === null) {
+    categoriesPromise = getCategories().catch((error: unknown) => {
+      categoriesPromise = null;
+      throw error;
+    });
+  }
+  return categoriesPromise;
+}
+
+// ---------------------------------------------------------------------------
 // Generic labeled select
 // ---------------------------------------------------------------------------
 
@@ -38,16 +73,21 @@ export interface SelectFieldProps {
   disabled?: boolean;
   id?: string;
   placeholder?: string;
+  /** Optional control rendered beside the label (e.g. reset-to-template). */
+  labelAction?: ReactNode;
 }
 
-export function SelectField({ label, value, onChange, options, disabled = false, id, placeholder }: SelectFieldProps) {
+export function SelectField({ label, value, onChange, options, disabled = false, id, placeholder, labelAction }: SelectFieldProps) {
   const autoId = useId();
   const fieldId = id ?? autoId;
   return (
     <div className="field">
-      <label className="field-label" htmlFor={fieldId}>
-        {label}
-      </label>
+      <div className="field-label-row">
+        <label className="field-label" htmlFor={fieldId}>
+          {label}
+        </label>
+        {labelAction}
+      </div>
       <select
         id={fieldId}
         className="field-input field-select"
@@ -80,6 +120,7 @@ export interface AccountSelectProps {
   allLabel?: string;
   disabled?: boolean;
   id?: string;
+  labelAction?: ReactNode;
 }
 
 export function AccountSelect({
@@ -91,6 +132,7 @@ export function AccountSelect({
   allLabel = "All",
   disabled = false,
   id,
+  labelAction,
 }: AccountSelectProps) {
   const options: SelectOption[] = [
     ...(includeAll ? [{ value: "", label: allLabel }] : []),
@@ -111,6 +153,7 @@ export function AccountSelect({
       options={options}
       disabled={disabled}
       id={id}
+      labelAction={labelAction}
     />
   );
 }
@@ -132,6 +175,7 @@ export interface TemplateSelectProps {
   noneLabel?: string;
   disabled?: boolean;
   id?: string;
+  labelAction?: ReactNode;
 }
 
 export function TemplateSelect({
@@ -147,6 +191,7 @@ export function TemplateSelect({
   noneLabel = "None",
   disabled = false,
   id,
+  labelAction,
 }: TemplateSelectProps) {
   const accountName = (accountId: Uuid): string => accounts.find((account) => account.guid === accountId)?.name ?? "";
   const realOptions = availableTemplates(templates, accountFilter).map((template) => {
@@ -173,6 +218,7 @@ export function TemplateSelect({
       options={options}
       disabled={disabled}
       id={id}
+      labelAction={labelAction}
     />
   );
 }
@@ -192,6 +238,7 @@ export interface PlaylistSelectProps {
   noneLabel?: string;
   disabled?: boolean;
   id?: string;
+  labelAction?: ReactNode;
 }
 
 export function PlaylistSelect({
@@ -205,6 +252,7 @@ export function PlaylistSelect({
   noneLabel = "None",
   disabled = false,
   id,
+  labelAction,
 }: PlaylistSelectProps) {
   const accountName = (accountId: Uuid): string => accounts.find((account) => account.guid === accountId)?.name ?? "";
   const realOptions = filterPlaylistsByAccount(playlists, accountFilter)
@@ -227,6 +275,7 @@ export function PlaylistSelect({
       options={options}
       disabled={disabled}
       id={id}
+      labelAction={labelAction}
     />
   );
 }
@@ -244,6 +293,9 @@ export interface LanguageSelectProps {
   filter?: string | null;
   disabled?: boolean;
   id?: string;
+  labelAction?: ReactNode;
+  /** C# card combos display `EnglishName` only; settings shows both. */
+  showEnglishOnly?: boolean;
 }
 
 export function LanguageSelect({
@@ -255,13 +307,16 @@ export function LanguageSelect({
   filter = null,
   disabled = false,
   id,
+  labelAction,
+  showEnglishOnly = false,
 }: LanguageSelectProps) {
   const [cultures, setCultures] = useState<CultureView[]>([]);
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
     let disposed = false;
-    getCultures(filter)
+    setFailed(false);
+    loadCultures(filter)
       .then((result) => {
         if (!disposed) setCultures(result);
       })
@@ -275,19 +330,26 @@ export function LanguageSelect({
 
   const options: SelectOption[] = [
     ...(includeNone ? [{ value: "", label: noneLabel }] : []),
-    ...cultures.map((culture) => ({ value: culture.name, label: `${culture.name} - ${culture.english_name}` })),
+    ...cultures.map((culture) => ({
+      value: culture.name,
+      label: showEnglishOnly ? culture.english_name : `${culture.name} - ${culture.english_name}`,
+    })),
   ];
   const current = value ?? "";
   const safeValue = options.some((option) => option.value === current) ? current : "";
   return (
-    <SelectField
-      label={label}
-      value={safeValue}
-      onChange={(next) => onChange(next === "" ? null : next)}
-      options={options}
-      disabled={disabled || failed}
-      id={id}
-    />
+    <>
+      <SelectField
+        label={label}
+        value={safeValue}
+        onChange={(next) => onChange(next === "" ? null : next)}
+        options={options}
+        disabled={disabled || failed}
+        id={id}
+        labelAction={labelAction}
+      />
+      {failed ? <p className="field-hint field-hint-error">Could not load languages.</p> : null}
+    </>
   );
 }
 
@@ -303,6 +365,7 @@ export interface CategorySelectProps {
   noneLabel?: string;
   disabled?: boolean;
   id?: string;
+  labelAction?: ReactNode;
 }
 
 export function CategorySelect({
@@ -313,13 +376,14 @@ export function CategorySelect({
   noneLabel = "None",
   disabled = false,
   id,
+  labelAction,
 }: CategorySelectProps) {
   const [categories, setCategories] = useState<CategoryView[]>([]);
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
     let disposed = false;
-    getCategories()
+    loadCategories()
       .then((result) => {
         if (!disposed) setCategories(result);
       })
@@ -338,14 +402,18 @@ export function CategorySelect({
   const current = value === null ? "" : String(value);
   const safeValue = options.some((option) => option.value === current) ? current : "";
   return (
-    <SelectField
-      label={label}
-      value={safeValue}
-      onChange={(next) => onChange(next === "" ? null : Number(next))}
-      options={options}
-      disabled={disabled || failed}
-      id={id}
-    />
+    <>
+      <SelectField
+        label={label}
+        value={safeValue}
+        onChange={(next) => onChange(next === "" ? null : Number(next))}
+        options={options}
+        disabled={disabled || failed}
+        id={id}
+        labelAction={labelAction}
+      />
+      {failed ? <p className="field-hint field-hint-error">Could not load categories.</p> : null}
+    </>
   );
 }
 
@@ -359,12 +427,23 @@ export interface VisibilitySelectProps {
   onChange: (value: Visibility) => void;
   disabled?: boolean;
   id?: string;
+  labelAction?: ReactNode;
 }
 
-export function VisibilitySelect({ label = "Visibility", value, onChange, disabled = false, id }: VisibilitySelectProps) {
+export function VisibilitySelect({ label = "Visibility", value, onChange, disabled = false, id, labelAction }: VisibilitySelectProps) {
   const options: SelectOption[] = VISIBILITIES.map((visibility) => ({
     value: visibility,
     label: visibilityLabel(visibility),
   }));
-  return <SelectField label={label} value={value} onChange={(next) => onChange(next as Visibility)} options={options} disabled={disabled} id={id} />;
+  return (
+    <SelectField
+      label={label}
+      value={value}
+      onChange={(next) => onChange(next as Visibility)}
+      options={options}
+      disabled={disabled}
+      id={id}
+      labelAction={labelAction}
+    />
+  );
 }

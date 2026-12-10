@@ -12,6 +12,7 @@ import type {
   BulkTemplateSelector,
   PlaylistView,
   PostUploadAction,
+  StatusInformationView,
   TemplateView,
   UploadStatsDto,
   UploadTemplateAttribute,
@@ -487,4 +488,187 @@ export const APP_STATUS_LABELS: Record<AppStatus, string> = {
 
 export function appStatusLabel(status: AppStatus): string {
   return APP_STATUS_LABELS[status];
+}
+
+// ---------------------------------------------------------------------------
+// Upload card helpers (Task 7; C# `UploadViewModel` + `YoutubeLimits`)
+// ---------------------------------------------------------------------------
+
+/** C# `YoutubeLimits.FileSizeLimit` (125 GiB; `domain/upload.rs::FILE_SIZE_LIMIT`). */
+export const FILE_SIZE_LIMIT = 125 * 1024 * 1024 * 1024;
+
+/** C# `YoutubeInvalidCharsRule` message for the card text fields. */
+export const YOUTUBE_INVALID_CHARS_MESSAGE = "Characters < and > not allowed.";
+
+/** C# `YoutubeInvalidCharsRule`: `<` and `>` are rejected on card text fields. */
+export function hasYoutubeInvalidChars(value: string): boolean {
+  return value.includes("<") || value.includes(">");
+}
+
+/**
+ * Client mirror of C# `Upload.VerifyForUpload()` (title, description,
+ * tags, file size) for the card's Reset State enable rule. The command
+ * re-verifies authoritatively.
+ */
+export function canVerifyUpload(upload: UploadView): boolean {
+  if (utf16Length(upload.title) > TITLE_LIMIT) return false;
+  if (upload.description !== null && utf16Length(upload.description) > DESCRIPTION_LIMIT) return false;
+  if (upload.tags_character_count > TAGS_LIMIT) return false;
+  if (upload.file_length > FILE_SIZE_LIMIT) return false;
+  return true;
+}
+
+export type UploadStatusColorKind = "success" | "warning" | "muted";
+
+/**
+ * C# `UploadViewModel.UploadStatusColor`: Finished/Uploading green,
+ * ReadyForUpload amber, Failed/Stopped amber only while the resume
+ * toggle is on, Paused neutral.
+ */
+export function uploadStatusColorKind(status: UplStatus, resumeUploads: boolean): UploadStatusColorKind {
+  switch (status) {
+    case "Finished":
+    case "Uploading":
+      return "success";
+    case "ReadyForUpload":
+      return "warning";
+    case "Failed":
+    case "Stopped":
+      return resumeUploads ? "warning" : "muted";
+    case "Paused":
+      return "muted";
+  }
+}
+
+/** C# `UploadedTotalInfo`: `{bytesSent/1MB:N0} / {fileLength/1MB:N0} MB`. */
+export function formatUploadedTotal(bytesSent: number, fileLength: number): string {
+  const toMb = (value: number) => formatThousands(Math.trunc(value / BYTE_MEGA_BYTE_FACTOR));
+  return `${toMb(bytesSent)} / ${toMb(fileLength)} MB`;
+}
+
+/** Latest status information entry (the domain appends, so the last is newest). */
+export function latestStatusInformation(upload: UploadView): StatusInformationView | null {
+  return upload.status_information.length > 0
+    ? upload.status_information[upload.status_information.length - 1]
+    : null;
+}
+
+/** `StatusInformationToStringConverter` single-entry form with date/time + code. */
+export function statusInformationText(info: StatusInformationView): string {
+  const code = info.code ? ` (${info.code})` : "";
+  return `${formatNaiveDateTime(info.date_time)} ${info.message}${code}`;
+}
+
+const DATE_TIME_FORMAT = new Intl.DateTimeFormat(undefined, {
+  year: "numeric",
+  month: "numeric",
+  day: "numeric",
+  hour: "numeric",
+  minute: "2-digit",
+});
+
+/** Display a wire `NaiveDateTime` (`YYYY-MM-DDTHH:MM:SS`) like C# `DateTime.ToString("g")`. */
+export function formatNaiveDateTime(value: string): string {
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) return value;
+  return DATE_TIME_FORMAT.format(parsed);
+}
+
+/** Date (`YYYY-MM-DD`) part of a wire `NaiveDateTime`. */
+export function naiveDateTimeDate(value: string): string {
+  return value.slice(0, 10);
+}
+
+/** Time (`HH:MM`) part of a wire `NaiveDateTime`. */
+export function naiveDateTimeTime(value: string): string {
+  return value.slice(11, 16);
+}
+
+/** Quarter-hour times offered by the publish-at time combo (`QuarterHoursSource`). */
+export const QUARTER_HOUR_VALUES: string[] = Array.from({ length: 96 }, (_, index) => {
+  const hours = Math.floor(index / 4);
+  const minutes = (index % 4) * 15;
+  return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}`;
+});
+
+function pad2(value: number): string {
+  return String(value).padStart(2, "0");
+}
+
+/**
+ * C# `Upload.ResetPublishAt` value: now truncated to the minute, plus
+ * 24 hours, rounded up to the next quarter hour. Computed on wall-clock
+ * fields with UTC arithmetic so DST never shifts the result (the wire
+ * value is a naive local timestamp).
+ */
+export function resetPublishAtValue(now: Date): string {
+  const base = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate(), now.getHours(), now.getMinutes());
+  const shifted = new Date(base + 24 * 60 * 60 * 1000);
+  const remainder = shifted.getUTCMinutes() % 15;
+  const rounded = new Date(
+    Date.UTC(
+      shifted.getUTCFullYear(),
+      shifted.getUTCMonth(),
+      shifted.getUTCDate(),
+      shifted.getUTCHours(),
+      remainder === 0 ? shifted.getUTCMinutes() : shifted.getUTCMinutes() + (15 - remainder),
+    ),
+  );
+  return (
+    `${rounded.getUTCFullYear()}-${pad2(rounded.getUTCMonth() + 1)}-${pad2(rounded.getUTCDate())}` +
+    `T${pad2(rounded.getUTCHours())}:${pad2(rounded.getUTCMinutes())}:00`
+  );
+}
+
+/** Normalize an invoke rejection to a display string. */
+export function errorMessage(error: unknown): string {
+  if (typeof error === "string") return error;
+  if (error instanceof Error) return error.message;
+  try {
+    return JSON.stringify(error);
+  } catch {
+    return String(error);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Upload list reorder (Task 7; C# `UploadList.Reorder` under a filter)
+// ---------------------------------------------------------------------------
+
+/**
+ * Fills the visible slots of the full list with a reordered visible
+ * sequence, leaving hidden (account-filtered-out) items at their exact
+ * positions. Returns the full permutation `reorder_uploads` requires.
+ */
+export function mapVisibleIntoFull(fullOrder: Uuid[], visibleIds: Uuid[], nextVisible: Uuid[]): Uuid[] {
+  if (visibleIds.length !== nextVisible.length) return fullOrder;
+  const visibleSet = new Set(visibleIds);
+  let index = 0;
+  const mapped = fullOrder.map((guid) => (visibleSet.has(guid) ? nextVisible[index++] : guid));
+  return index === nextVisible.length ? mapped : fullOrder;
+}
+
+/**
+ * Drag permutation: C# `UploadList.Reorder` semantics (insert before
+ * the target; dropping downwards lands one slot above the target).
+ */
+export function dragPermutation(fullOrder: Uuid[], visibleIds: Uuid[], dragged: Uuid, target: Uuid): Uuid[] {
+  const from = visibleIds.indexOf(dragged);
+  const targetIndex = visibleIds.indexOf(target);
+  if (from < 0 || targetIndex < 0 || from === targetIndex) return fullOrder;
+  const nextVisible = visibleIds.filter((guid) => guid !== dragged);
+  const insertAt = from < targetIndex ? targetIndex - 1 : targetIndex;
+  nextVisible.splice(insertAt, 0, dragged);
+  return mapVisibleIntoFull(fullOrder, visibleIds, nextVisible);
+}
+
+/** Adjacent swap for the keyboard Move Up/Down alternative. */
+export function movePermutation(fullOrder: Uuid[], visibleIds: Uuid[], guid: Uuid, delta: number): Uuid[] {
+  const from = visibleIds.indexOf(guid);
+  const to = from + delta;
+  if (from < 0 || to < 0 || to >= visibleIds.length) return fullOrder;
+  const nextVisible = visibleIds.slice();
+  nextVisible.splice(from, 1);
+  nextVisible.splice(to, 0, guid);
+  return mapVisibleIntoFull(fullOrder, visibleIds, nextVisible);
 }

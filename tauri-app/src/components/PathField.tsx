@@ -12,8 +12,12 @@ export interface PathFieldProps {
   disabled?: boolean;
   placeholder?: string;
   id?: string;
-  /** Optional error surface for a failed browse (e.g. dialog unavailable). */
-  onError?: (message: string) => void;
+  /**
+   * Error surface for a failed browse (dialog unavailable). Required:
+   * every consumer must decide where the failure is shown instead of
+   * silently swallowing it (Task 6 review deferral).
+   */
+  onError: (message: string) => void;
 }
 
 /**
@@ -49,7 +53,7 @@ export function PathField({
       });
       if (typeof selected === "string") onChange(selected);
     } catch (error) {
-      onError?.(
+      onError(
         `Could not open picker for ${label}. ${error instanceof Error ? error.message : String(error)}`,
       );
     }
