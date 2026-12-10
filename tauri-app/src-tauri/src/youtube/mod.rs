@@ -4,6 +4,7 @@ pub mod credentials;
 pub mod dto;
 pub mod error;
 pub mod playlists;
+pub mod thumbnail;
 pub mod token;
 pub mod token_cache;
 pub mod videos;
@@ -27,9 +28,11 @@ pub use error::{
     create_http_status_information,
 };
 pub use playlists::{
-    GetPlaylistItemsOutcome, GetPlaylistsOutcome, PLAYLIST_ITEMS_ENDPOINT, PLAYLISTS_ENDPOINT,
-    PlaylistApi, PlaylistItemsInput, get_playlist_items, get_playlists,
+    AddToPlaylistOutcome, GetPlaylistItemsOutcome, GetPlaylistsOutcome, PLAYLIST_ITEMS_ENDPOINT,
+    PLAYLISTS_ENDPOINT, PlaylistApi, PlaylistItemsInput, add_to_playlist, get_playlist_items,
+    get_playlists,
 };
+pub use thumbnail::{AddThumbnailOutcome, THUMBNAILS_SET_ENDPOINT, ThumbnailData, add_thumbnail};
 pub use token::{AccessToken, parse_access_token_response, refresh_token_to_store};
 pub use token_cache::{TOKEN_REFRESH_MARGIN, TokenService};
 pub use videos::{IsPublicOutcome, VIDEOS_ENDPOINT, is_public};

@@ -140,10 +140,16 @@ pub struct YoutubePlaylistItemPostRequestSnippet {
     pub resource_id: YoutubePlaylistItemPostRequestResourceId,
 }
 
+/// `kind` is private (Task 6 review carry-over): the C# getter-only
+/// property always serialized the constant `"youtube#video"`, and a
+/// public field would let callers bypass that invariant. Construction
+/// goes through [`YoutubePlaylistItemPostRequestResourceId::new`] (or
+/// [`YoutubePlaylistItemPostRequest::new`]); serialization still emits
+/// the constant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct YoutubePlaylistItemPostRequestResourceId {
     #[serde(rename = "kind")]
-    pub kind: &'static str,
+    kind: &'static str,
     #[serde(rename = "videoId")]
     pub video_id: String,
 }

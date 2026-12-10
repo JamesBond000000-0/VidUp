@@ -1,9 +1,12 @@
-//! Playlist query services: `get_playlists` and `get_playlist_items`.
+//! Playlist services: the `get_playlists` / `get_playlist_items`
+//! queries and the `add_to_playlist` post-processing call.
 //!
 //! Ports `VidUp.Youtube/PlaylistService/YoutubePlaylistService.cs`
-//! (`GetPlaylistsAsync`) and the query half of
+//! (`GetPlaylistsAsync`) and both halves of
 //! `VidUp.Youtube/PlaylistItemService/YoutubePlaylistItemService.cs`
-//! (`GetPlaylistsPlaylistItemsAsync`). The services are free functions
+//! (`GetPlaylistsPlaylistItemsAsync`, `AddToPlaylistAsync` — the
+//! latter's binding asymmetry is documented on [`add_to_playlist`]).
+//! The services are free functions
 //! over primitive inputs (account [`Uuid`], refresh token, resolved
 //! credentials pair) plus the shared [`TokenService`]; the `*_with_endpoint`
 //! variants are the crate-internal injection seam the wiremock tests use
@@ -51,8 +54,10 @@
 //!   deviation from C#'s unencoded string interpolation): parameter
 //!   order matches the C# construction, values are percent-encoded.
 //!
-//! The authenticated-GET helper ([`execute_authenticated_get`]) is
-//! shared with `videos::is_public`; it returns HTTP error responses as
+//! The authenticated-request helpers ([`execute_authenticated_get`],
+//! [`execute_authenticated_request`]) are shared with `videos::is_public`
+//! and the post-processing services (`add_to_playlist` here,
+//! `thumbnail::add_thumbnail`); they return HTTP error responses as
 //! values so each service applies its own status-code policy (the 404
 //! rule above, quota classification), while token-fetch, transport,
 //! and cancellation failures surface as typed [`YoutubeError`]s for the
@@ -60,11 +65,14 @@
 
 use std::collections::{HashMap, HashSet};
 
+use reqwest::header::CONTENT_TYPE;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::domain::StatusInformation;
-use crate::youtube::dto::{YoutubePlaylistItemsGetResponse, YoutubePlaylistsGetResponse};
+use crate::youtube::dto::{
+    YoutubePlaylistItemPostRequest, YoutubePlaylistItemsGetResponse, YoutubePlaylistsGetResponse,
+};
 use crate::youtube::error::{HttpStatusError, YoutubeError};
 use crate::youtube::token_cache::TokenService;
 
@@ -135,38 +143,23 @@ pub struct GetPlaylistItemsOutcome {
 const MAX_RESULTS: &str = "50";
 const PLAYLISTS_MESSAGE: &str = "Could not receive playlists.";
 const PLAYLIST_ITEMS_MESSAGE: &str = "Could not receive playlist videos.";
+const ADD_TO_PLAYLIST_MESSAGE: &str = "Could not add video to playlist.";
 
-/// Outcome of an authenticated GET: the response body on success, or the
+/// Outcome of an authenticated request: the response body on success, or the
 /// typed HTTP error (status/reason/body) for the caller to classify.
-pub(crate) enum AuthenticatedGet {
+pub(crate) enum AuthenticatedResponse {
     Success(String),
     HttpError(HttpStatusError),
 }
 
-/// Runs an authenticated GET for the account on the standard client
-/// (via [`TokenService::build_authenticated_request`]). Token-fetch
-/// failures surface as the typed [`YoutubeError`] from the token
-/// service; transport failures and cancellation while sending/reading
-/// are `Transport`/`Cancelled`. HTTP error statuses are returned as
-/// [`AuthenticatedGet::HttpError`] values, not errors.
-pub(crate) async fn execute_authenticated_get(
-    token_service: &TokenService,
-    url: reqwest::Url,
-    account_id: Uuid,
-    refresh_token: Option<&str>,
-    credentials: (&str, &str),
+/// Sends an already-built authenticated request. Transport failures and
+/// cancellation while sending/reading are `Transport`/`Cancelled`;
+/// HTTP error statuses are returned as
+/// [`AuthenticatedResponse::HttpError`] values, not errors.
+pub(crate) async fn execute_authenticated_request(
+    builder: reqwest::RequestBuilder,
     cancel: &CancellationToken,
-) -> Result<AuthenticatedGet, YoutubeError> {
-    let builder = token_service
-        .build_authenticated_request(
-            reqwest::Method::GET,
-            url,
-            account_id,
-            refresh_token,
-            credentials,
-            cancel.clone(),
-        )
-        .await?;
+) -> Result<AuthenticatedResponse, YoutubeError> {
     let send = builder.send();
     let response = tokio::select! {
         biased;
@@ -184,9 +177,9 @@ pub(crate) async fn execute_authenticated_get(
     .map_err(|e| YoutubeError::Transport(e.to_string()))?;
 
     if status.is_success() {
-        Ok(AuthenticatedGet::Success(content))
+        Ok(AuthenticatedResponse::Success(content))
     } else {
-        Ok(AuthenticatedGet::HttpError(HttpStatusError::new(
+        Ok(AuthenticatedResponse::HttpError(HttpStatusError::new(
             status.as_u16(),
             status.canonical_reason().unwrap_or_default(),
             Some(content),
@@ -194,10 +187,35 @@ pub(crate) async fn execute_authenticated_get(
     }
 }
 
-/// Maps a token-fetch error to the service's auth [`StatusInformation`]:
+/// Runs an authenticated GET for the account on the standard client
+/// (via [`TokenService::build_authenticated_request`]). Token-fetch
+/// failures surface as the typed [`YoutubeError`] from the token
+/// service; see [`execute_authenticated_request`] for the rest.
+pub(crate) async fn execute_authenticated_get(
+    token_service: &TokenService,
+    url: reqwest::Url,
+    account_id: Uuid,
+    refresh_token: Option<&str>,
+    credentials: (&str, &str),
+    cancel: &CancellationToken,
+) -> Result<AuthenticatedResponse, YoutubeError> {
+    let builder = token_service
+        .build_authenticated_request(
+            reqwest::Method::GET,
+            url,
+            account_id,
+            refresh_token,
+            credentials,
+            cancel.clone(),
+        )
+        .await?;
+    execute_authenticated_request(builder, cancel).await
+}
+
+/// Maps a token-fetch error to the caller's auth [`StatusInformation`]:
 /// local auth failures and auth-endpoint HTTP responses (`ApiResponse`)
-/// both carried the auth code in C# (`ERR0015`/`ERR0013`); every other
-/// variant propagates as `Err` by the caller. `error.to_status_information`
+/// both carried the service's auth code in C#; every other variant
+/// propagates as `Err` by the caller. `error.to_status_information`
 /// renders the `ApiResponse` arm with the authentication-error flags,
 /// matching C#'s `AuthenticationException` creator overload.
 pub(crate) fn authentication_status_information(
@@ -309,8 +327,8 @@ pub(crate) async fn get_playlists_with_endpoint(
         )
         .await
         {
-            Ok(AuthenticatedGet::Success(body)) => body,
-            Ok(AuthenticatedGet::HttpError(http)) => {
+            Ok(AuthenticatedResponse::Success(body)) => body,
+            Ok(AuthenticatedResponse::HttpError(http)) => {
                 let error = YoutubeError::Http(http);
                 if error.is_quota() {
                     outcome.status_information =
@@ -419,14 +437,14 @@ pub(crate) async fn get_playlist_items_with_endpoint(
             )
             .await
             {
-                Ok(AuthenticatedGet::Success(body)) => body,
-                Ok(AuthenticatedGet::HttpError(http)) if http.status == 404 => {
+                Ok(AuthenticatedResponse::Success(body)) => body,
+                Ok(AuthenticatedResponse::HttpError(http)) if http.status == 404 => {
                     // 404 = playlist no longer exists on YouTube; not an
                     // error, and partial items for it are discarded.
                     playlist_not_found = true;
                     break;
                 }
-                Ok(AuthenticatedGet::HttpError(http)) => {
+                Ok(AuthenticatedResponse::HttpError(http)) => {
                     let error = YoutubeError::Http(http);
                     if error.is_quota() {
                         outcome.status_information =
@@ -479,6 +497,189 @@ pub(crate) async fn get_playlist_items_with_endpoint(
         }
     }
     Ok(outcome)
+}
+
+/// Outcome of [`add_to_playlist`]: success flag, the result
+/// `StatusInformation` (present only for auth/quota failures — see
+/// [`add_to_playlist`] for the C# asymmetry), and the records the
+/// caller appends to the upload (the C# `upload.AddStatusInformation`
+/// calls; recording into the domain upload stays caller-side).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddToPlaylistOutcome {
+    pub success: bool,
+    pub status_information: Option<StatusInformation>,
+    pub upload_records: Vec<StatusInformation>,
+}
+
+fn add_to_playlist_success() -> AddToPlaylistOutcome {
+    AddToPlaylistOutcome {
+        success: true,
+        status_information: None,
+        upload_records: Vec::new(),
+    }
+}
+
+/// Auth/quota failure: the same record goes to both the result and
+/// `upload_records` (C# parity).
+fn add_to_playlist_failure_both(status: StatusInformation) -> AddToPlaylistOutcome {
+    AddToPlaylistOutcome {
+        success: false,
+        status_information: Some(status.clone()),
+        upload_records: vec![status],
+    }
+}
+
+/// Non-quota/generic failure: the record goes to `upload_records`
+/// only; the result `status_information` stays `None` (C# parity).
+fn add_to_playlist_failure_upload_only(status: StatusInformation) -> AddToPlaylistOutcome {
+    AddToPlaylistOutcome {
+        success: false,
+        status_information: None,
+        upload_records: vec![status],
+    }
+}
+
+/// Classifies a token-fetch/send error for [`add_to_playlist_with_endpoint`]:
+/// cancellation (the token was requested) is a failure with no records;
+/// auth failures are ERR0010 in both result and upload records; every
+/// other failure is a generic ERR0001 upload-only record.
+fn classify_add_to_playlist_error(error: YoutubeError) -> AddToPlaylistOutcome {
+    if matches!(error, YoutubeError::Cancelled) {
+        return AddToPlaylistOutcome {
+            success: false,
+            status_information: None,
+            upload_records: Vec::new(),
+        };
+    }
+    if let Some(status) =
+        authentication_status_information(&error, "ERR0010", ADD_TO_PLAYLIST_MESSAGE)
+    {
+        return add_to_playlist_failure_both(status);
+    }
+    add_to_playlist_failure_upload_only(
+        error.to_status_information("ERR0001", ADD_TO_PLAYLIST_MESSAGE),
+    )
+}
+
+/// Adds `video_id` to `playlist_id` on YouTube
+/// (`POST youtube/v3/playlistItems?part=snippet`, JSON body built by
+/// [`YoutubePlaylistItemPostRequest::new`], `Content-Type:
+/// application/json`, standard client via [`TokenService`]).
+///
+/// Ports the `AddToPlaylistAsync` half of C#
+/// `YoutubePlaylistItemService`, including its error-record asymmetry:
+///
+/// - Precondition unmet (video id missing/blank, or playlist absent —
+///   `playlist_id` is `None`): success with no records and no HTTP.
+///   A present-but-blank playlist id still attempts the POST, exactly
+///   like C# checking only `upload.Playlist != null`.
+/// - Auth failure: ERR0010 in both `status_information` and
+///   `upload_records`, `success = false`.
+/// - Quota HTTP response (body contains `quotaExceeded`): ERR0011 in
+///   both, `success = false`.
+/// - Non-quota HTTP response: ERR0012 in `upload_records` only
+///   (`status_information` stays `None`), `success = false`.
+/// - Any other failure (transport, parse): ERR0001 in
+///   `upload_records` only, `success = false`.
+/// - Cancellation with the token requested: `success = false` with no
+///   records at all (a user stop is not a playlist failure).
+///
+/// Recording into the domain `Upload` stays caller-side: this service
+/// only returns the records in `upload_records`.
+#[allow(clippy::too_many_arguments)]
+pub async fn add_to_playlist(
+    token_service: &TokenService,
+    account_id: Uuid,
+    refresh_token: Option<&str>,
+    credentials: (&str, &str),
+    video_id: Option<&str>,
+    playlist_id: Option<&str>,
+    cancel: CancellationToken,
+) -> AddToPlaylistOutcome {
+    add_to_playlist_with_endpoint(
+        token_service,
+        account_id,
+        refresh_token,
+        credentials,
+        video_id,
+        playlist_id,
+        PLAYLIST_ITEMS_ENDPOINT,
+        cancel,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn add_to_playlist_with_endpoint(
+    token_service: &TokenService,
+    account_id: Uuid,
+    refresh_token: Option<&str>,
+    credentials: (&str, &str),
+    video_id: Option<&str>,
+    playlist_id: Option<&str>,
+    endpoint: &str,
+    cancel: CancellationToken,
+) -> AddToPlaylistOutcome {
+    // C# precondition: non-blank VideoId and a present Playlist object.
+    let Some(video_id) = video_id.filter(|id| !id.trim().is_empty()) else {
+        return add_to_playlist_success();
+    };
+    let Some(playlist_id) = playlist_id else {
+        return add_to_playlist_success();
+    };
+
+    let request = YoutubePlaylistItemPostRequest::new(playlist_id, video_id);
+    let body = match serde_json::to_string(&request) {
+        Ok(body) => body,
+        Err(e) => {
+            return add_to_playlist_failure_upload_only(
+                YoutubeError::Parse(e.to_string())
+                    .to_status_information("ERR0001", ADD_TO_PLAYLIST_MESSAGE),
+            );
+        }
+    };
+    let url = match build_get_url(endpoint, &[("part", "snippet")]) {
+        Ok(url) => url,
+        Err(e) => {
+            return add_to_playlist_failure_upload_only(
+                e.to_status_information("ERR0001", ADD_TO_PLAYLIST_MESSAGE),
+            );
+        }
+    };
+
+    let builder = match token_service
+        .build_authenticated_request(
+            reqwest::Method::POST,
+            url,
+            account_id,
+            refresh_token,
+            credentials,
+            cancel.clone(),
+        )
+        .await
+    {
+        Ok(builder) => builder.header(CONTENT_TYPE, "application/json").body(body),
+        Err(error) => return classify_add_to_playlist_error(error),
+    };
+
+    match execute_authenticated_request(builder, &cancel).await {
+        Ok(AuthenticatedResponse::Success(_)) => add_to_playlist_success(),
+        Ok(AuthenticatedResponse::HttpError(http)) => {
+            let error = YoutubeError::Http(http);
+            if error.is_quota() {
+                add_to_playlist_failure_both(
+                    error.to_status_information("ERR0011", ADD_TO_PLAYLIST_MESSAGE),
+                )
+            } else {
+                // C# asymmetry: non-quota HTTP records ERR0012 on the
+                // upload only; the result status stays None.
+                add_to_playlist_failure_upload_only(
+                    error.to_status_information("ERR0012", ADD_TO_PLAYLIST_MESSAGE),
+                )
+            }
+        }
+        Err(error) => classify_add_to_playlist_error(error),
+    }
 }
 
 #[cfg(test)]
@@ -1305,5 +1506,236 @@ mod tests {
         assert!(!debug.contains("test-refresh-token"), "{debug}");
         assert!(!debug.contains(CREDS.1), "{debug}");
         assert!(debug.contains("<redacted>"), "{debug}");
+    }
+
+    fn playlist_items_post_endpoint(server: &MockServer) -> String {
+        format!("{}/youtube/v3/playlistItems", server.uri())
+    }
+
+    async fn mount_add_to_playlist(server: &MockServer, status: u16, body: &str) {
+        Mock::given(method("POST"))
+            .and(path("/youtube/v3/playlistItems"))
+            .respond_with(ResponseTemplate::new(status).set_body_string(body.to_string()))
+            .mount(server)
+            .await;
+    }
+
+    fn header_value(request: &Request, name: &str) -> Option<String> {
+        request
+            .headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string)
+    }
+
+    #[tokio::test]
+    async fn add_to_playlist_precondition_skips_no_http() {
+        let server = token_server().await;
+        mount_add_to_playlist(&server, 200, "{}").await;
+        let service = token_service(&server);
+
+        // Blank/missing video id, or playlist absent: success, no records.
+        for (video_id, playlist_id) in [
+            (None, Some("PL123")),
+            (Some("   "), Some("PL123")),
+            (Some("vid456"), None),
+        ] {
+            let outcome = add_to_playlist_with_endpoint(
+                &service,
+                account_id(),
+                Some("test-refresh-token"),
+                CREDS,
+                video_id,
+                playlist_id,
+                &playlist_items_post_endpoint(&server),
+                CancellationToken::new(),
+            )
+            .await;
+            assert!(outcome.success, "{video_id:?}/{playlist_id:?}");
+            assert_eq!(outcome.status_information, None);
+            assert!(outcome.upload_records.is_empty());
+        }
+        assert_eq!(
+            requests_to(&server, "/youtube/v3/playlistItems")
+                .await
+                .len(),
+            0
+        );
+        // No token fetch either: the precondition short-circuits before auth.
+        assert_eq!(server.received_requests().await.unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn add_to_playlist_success_posts_json_body_with_constant_kind() {
+        let server = token_server().await;
+        mount_add_to_playlist(&server, 200, "{}").await;
+        let service = token_service(&server);
+
+        let outcome = add_to_playlist_with_endpoint(
+            &service,
+            account_id(),
+            Some("test-refresh-token"),
+            CREDS,
+            Some("vid456"),
+            Some("PL123"),
+            &playlist_items_post_endpoint(&server),
+            CancellationToken::new(),
+        )
+        .await;
+
+        assert!(outcome.success);
+        assert_eq!(outcome.status_information, None);
+        assert!(outcome.upload_records.is_empty());
+
+        let requests = requests_to(&server, "/youtube/v3/playlistItems").await;
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, wiremock::http::Method::POST);
+        assert_eq!(
+            query_param_value(&requests[0], "part").as_deref(),
+            Some("snippet")
+        );
+        assert_eq!(
+            header_value(&requests[0], "content-type").as_deref(),
+            Some("application/json")
+        );
+        assert_eq!(
+            header_value(&requests[0], "authorization").as_deref(),
+            Some("Bearer ya29.query-token")
+        );
+        assert_eq!(
+            String::from_utf8(requests[0].body.clone()).unwrap(),
+            "{\"snippet\":{\"playlistId\":\"PL123\",\"resourceId\":{\"kind\":\"youtube#video\",\"videoId\":\"vid456\"}}}"
+        );
+    }
+
+    #[tokio::test]
+    async fn add_to_playlist_auth_failure_records_both_err0010() {
+        let server = failing_token_server().await;
+        let service = token_service(&server);
+
+        let outcome = add_to_playlist_with_endpoint(
+            &service,
+            account_id(),
+            Some("test-refresh-token"),
+            CREDS,
+            Some("vid456"),
+            Some("PL123"),
+            &playlist_items_post_endpoint(&server),
+            CancellationToken::new(),
+        )
+        .await;
+
+        assert!(!outcome.success);
+        let status = outcome.status_information.expect("auth status");
+        assert_eq!(status.code, "ERR0010");
+        assert!(status.is_authentication_error(), "{}", status.message);
+        assert!(
+            status.message.contains("Could not add video to playlist."),
+            "{}",
+            status.message
+        );
+        assert_eq!(outcome.upload_records, vec![status]);
+    }
+
+    #[tokio::test]
+    async fn add_to_playlist_quota_http_records_both_err0011() {
+        let server = token_server().await;
+        mount_add_to_playlist(&server, 403, QUOTA_BODY).await;
+        let service = token_service(&server);
+
+        let outcome = add_to_playlist_with_endpoint(
+            &service,
+            account_id(),
+            Some("test-refresh-token"),
+            CREDS,
+            Some("vid456"),
+            Some("PL123"),
+            &playlist_items_post_endpoint(&server),
+            CancellationToken::new(),
+        )
+        .await;
+
+        assert!(!outcome.success);
+        let status = outcome.status_information.expect("quota status");
+        assert_eq!(status.code, "ERR0011");
+        assert!(status.is_quota_error(), "{}", status.message);
+        assert_eq!(outcome.upload_records, vec![status]);
+    }
+
+    #[tokio::test]
+    async fn add_to_playlist_non_quota_http_records_upload_only_err0012() {
+        let server = token_server().await;
+        mount_add_to_playlist(&server, 500, "boom").await;
+        let service = token_service(&server);
+
+        let outcome = add_to_playlist_with_endpoint(
+            &service,
+            account_id(),
+            Some("test-refresh-token"),
+            CREDS,
+            Some("vid456"),
+            Some("PL123"),
+            &playlist_items_post_endpoint(&server),
+            CancellationToken::new(),
+        )
+        .await;
+
+        assert!(!outcome.success);
+        // C# asymmetry: the result's StatusInformation stays None.
+        assert_eq!(outcome.status_information, None);
+        assert_eq!(outcome.upload_records.len(), 1);
+        let record = &outcome.upload_records[0];
+        assert_eq!(record.code, "ERR0012");
+        assert!(!record.is_quota_error(), "{}", record.message);
+        assert!(record.message.contains("500"), "{}", record.message);
+    }
+
+    #[tokio::test]
+    async fn add_to_playlist_generic_transport_records_upload_only_err0001() {
+        let server = token_server().await;
+        let service = token_service(&server);
+
+        let outcome = add_to_playlist_with_endpoint(
+            &service,
+            account_id(),
+            Some("test-refresh-token"),
+            CREDS,
+            Some("vid456"),
+            Some("PL123"),
+            "http://127.0.0.1:1/youtube/v3/playlistItems",
+            CancellationToken::new(),
+        )
+        .await;
+
+        assert!(!outcome.success);
+        assert_eq!(outcome.status_information, None);
+        assert_eq!(outcome.upload_records.len(), 1);
+        assert_eq!(outcome.upload_records[0].code, "ERR0001");
+    }
+
+    #[tokio::test]
+    async fn add_to_playlist_cancelled_no_records() {
+        let server = token_server().await;
+        mount_add_to_playlist(&server, 200, "{}").await;
+        let service = token_service(&server);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let outcome = add_to_playlist_with_endpoint(
+            &service,
+            account_id(),
+            Some("test-refresh-token"),
+            CREDS,
+            Some("vid456"),
+            Some("PL123"),
+            &playlist_items_post_endpoint(&server),
+            cancel,
+        )
+        .await;
+
+        assert!(!outcome.success);
+        assert_eq!(outcome.status_information, None);
+        assert!(outcome.upload_records.is_empty());
+        assert_eq!(server.received_requests().await.unwrap().len(), 0);
     }
 }

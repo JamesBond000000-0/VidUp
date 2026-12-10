@@ -40,8 +40,8 @@ use crate::domain::StatusInformation;
 use crate::youtube::dto::YoutubeVideosGetResponse;
 use crate::youtube::error::YoutubeError;
 use crate::youtube::playlists::{
-    AuthenticatedGet, authentication_status_information, build_get_url, execute_authenticated_get,
-    parse_json_body,
+    AuthenticatedResponse, authentication_status_information, build_get_url,
+    execute_authenticated_get, parse_json_body,
 };
 use crate::youtube::token_cache::TokenService;
 
@@ -112,8 +112,8 @@ pub(crate) async fn is_public_with_endpoint(
         )
         .await
         {
-            Ok(AuthenticatedGet::Success(body)) => body,
-            Ok(AuthenticatedGet::HttpError(http)) => {
+            Ok(AuthenticatedResponse::Success(body)) => body,
+            Ok(AuthenticatedResponse::HttpError(http)) => {
                 let error = YoutubeError::Http(http);
                 if error.is_quota() {
                     outcome.status_information =
