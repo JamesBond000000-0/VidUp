@@ -1,4 +1,7 @@
+pub mod commands;
+pub mod cultures;
 pub mod domain;
+pub mod dto;
 pub mod os_windows;
 pub mod persistence;
 pub mod tracer;
@@ -8,6 +11,7 @@ use crate::persistence::load::{ReserializeFlags, load_content, load_settings};
 use crate::persistence::paths::{StoragePaths, documents_data_dir, resolve_folder_suffix};
 use crate::persistence::save::ContentStore;
 use crate::tracer::Tracer;
+use crate::youtube::TokenService;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::Manager;
@@ -26,12 +30,16 @@ pub struct LoadOutcomeSummary {
 
 /// Managed application state. Exactly one `ContentStore` exists;
 /// the debouncer is attached once by `ContentStore::new_arc`.
-/// `TokenService`/`AuthService`/`UploadRunner` singletons arrive
-/// in Task 5.
+/// `token_service`: the single shared `TokenService`
+/// (`youtube::token_cache`); `update_settings` clears its cache on
+/// credential changes; Task 5 reuses this `Arc`, never a second
+/// instance. `AuthService`/`UploadRunner` singletons arrive in
+/// Task 5.
 pub struct AppState {
     pub store: Arc<ContentStore>,
     pub tracer: Arc<Tracer>,
     pub load_outcome: LoadOutcomeSummary,
+    pub token_service: Arc<TokenService>,
 }
 
 /// Resolves the data directory the C# way: `appsettings.json`
@@ -114,10 +122,18 @@ pub fn run() {
                 store,
                 tracer,
                 load_outcome: summary,
+                token_service: Arc::new(TokenService::new()),
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![greet])
+        .invoke_handler(tauri::generate_handler![
+            greet,
+            commands::get_initial_state,
+            commands::get_settings,
+            commands::update_settings,
+            commands::get_categories,
+            commands::get_cultures,
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
