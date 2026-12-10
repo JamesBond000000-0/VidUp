@@ -1047,11 +1047,11 @@ impl Schedule {
 
     /// C# `WeeklySetDayActive(dayIndex, active)` with a Monday-first
     /// `day_index` (0 = Monday .. 6 = Sunday). The last active day cannot
-    /// be deactivated. Activating a day while an advanced schedule is
-    /// active fills a missing entry with `[00:00:00, None, None]`;
-    /// deactivating keeps any existing entry (dormant). (C# fills whenever
-    /// the advanced flag is on, even when deactivating; per the brief,
-    /// only activation auto-fills here.)
+    /// be deactivated. While an advanced schedule is active, a missing
+    /// entry for the day is filled with `[00:00:00, None, None]`
+    /// regardless of the `active` value (C# :860-868, after the
+    /// last-active-day check), so deactivating under an advanced schedule
+    /// can create a dormant entry; deactivating never removes an entry.
     pub fn weekly_set_day_active(
         &mut self,
         day_index: i32,
@@ -1069,7 +1069,7 @@ impl Schedule {
                 "{weekday} is the last active day and can't be disabled."
             )));
         }
-        if active && self.weekly_has_advanced_schedule {
+        if self.weekly_has_advanced_schedule {
             self.weekly_day_times.entry(weekday).or_insert(zero_slot());
         }
         self.weekly_days[day_index] = active;
@@ -1294,7 +1294,7 @@ fn daily_slot_messages(day_index: i32) -> SlotMessages {
 
 fn weekly_slot_messages(day_of_week: Weekday) -> SlotMessages {
     SlotMessages {
-        slot0_unset: format!("{day_of_week} Time 1 must not be unset."),
+        slot0_unset: "Weekly Time 1 must not be unset.".to_string(),
         slot0_smaller_than_slot1: format!(
             "{day_of_week} Time 1 must be smaller than {day_of_week} Time 2."
         ),
@@ -2532,7 +2532,7 @@ mod tests {
         assert_eq!(
             schedule.weekly_set_day_time(Weekday::Tuesday, 0, None),
             Err(ScheduleError::InvalidSchedule(
-                "Tuesday Time 1 must not be unset.".to_string()
+                "Weekly Time 1 must not be unset.".to_string()
             ))
         );
         assert!(!schedule.weekly_day_times.contains_key(&Weekday::Tuesday));
@@ -2917,6 +2917,25 @@ mod tests {
             Err(ScheduleError::InvalidSchedule(
                 "Monday is the last active day and can't be disabled.".to_string()
             ))
+        );
+    }
+
+    #[test]
+    fn weekly_set_day_active_fills_missing_entry_even_when_deactivating() {
+        // C# WeeklySetDayActive fills a missing entry whenever the advanced
+        // schedule is on, regardless of the `active` value (after the
+        // last-active-day check): deactivating creates a dormant entry.
+        let mut schedule = Schedule::new(sample_now()); // only Monday active
+        schedule.weekly_set_day_active(1, true).unwrap(); // Tuesday, not advanced yet
+        assert!(!schedule.weekly_day_times.contains_key(&Weekday::Tuesday));
+        // enable advanced directly so the Tuesday entry stays missing
+        schedule.weekly_has_advanced_schedule = true;
+
+        schedule.weekly_set_day_active(1, false).unwrap();
+        assert!(!schedule.weekly_days[1]);
+        assert_eq!(
+            schedule.weekly_day_times[&Weekday::Tuesday],
+            first_slot(0, 0)
         );
     }
 
