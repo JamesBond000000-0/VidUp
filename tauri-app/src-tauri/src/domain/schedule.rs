@@ -19,10 +19,13 @@
 //!   entry order, including dormant entries whose combination is not in
 //!   `monthly_month_relative_based_combinations`.
 
-use crate::domain::enums::{DayPosition, ScheduleFrequency, Weekday, weekday_from_dotnet_number};
+use crate::domain::enums::{
+    DayPosition, ScheduleFrequency, Weekday, dotnet_day_of_week_number, monday_first_index,
+    weekday_from_dotnet_number,
+};
 use crate::domain::quarter_hour::rounded_to_next_quarter_hour;
 use crate::domain::schedule_time::{MonthRelativeCombination, ScheduleTime};
-use chrono::{NaiveDate, NaiveDateTime};
+use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use std::collections::BTreeMap;
 use thiserror::Error;
@@ -352,12 +355,599 @@ impl Schedule {
             monthly_month_relative_based_day_times: Some(vec![(combination, first_slot)]),
         }
     }
+
+    /// Next publish datetime strictly after `after`, mirroring .NET
+    /// `Schedule.GetNextDateTime(dateTimeAfter, ignoreStartDateLimitations)`.
+    ///
+    /// `now` stands in for the C# `DateTime.Now` reads (the +24h lower
+    /// bound and the SpecificDate tomorrow logic), which keeps the
+    /// calculation deterministic and testable. `SpecificDate` ignores
+    /// `after` entirely, exactly as in C#.
+    ///
+    /// Deviations forced by the Rust representation, all reported as
+    /// [`ScheduleError::InvalidSchedule`] instead of the C# exception:
+    /// - a frequency (`daily_day_frequency` etc.) that is not positive:
+    ///   C# would divide by zero (zero) or misbehave (negative). An
+    ///   out-of-range `schedule_frequency` cannot occur because it is an
+    ///   enum.
+    /// - a missing advanced day-times entry or an unset first slot: C#
+    ///   throws `KeyNotFoundException` / complains about `.Value` on null.
+    /// - a search date before `start_date` in the week/month index
+    ///   helpers (unreachable after the lower-bound clamp): C# throws
+    ///   `ArgumentException`.
+    pub fn get_next_date_time(
+        &self,
+        after: NaiveDateTime,
+        ignore_start_date_limitations: bool,
+        now: NaiveDateTime,
+    ) -> Result<NaiveDateTime, ScheduleError> {
+        let after = self.get_date_time_after(after, ignore_start_date_limitations, now)?;
+        match self.schedule_frequency {
+            ScheduleFrequency::SpecificDate => self.specific_date_get_next_date_time(now),
+            ScheduleFrequency::Daily => self.daily_get_next_date_time(after),
+            ScheduleFrequency::Weekly => self.weekly_get_next_date_time(after),
+            ScheduleFrequency::Monthly => {
+                if self.monthly_month_date_based {
+                    self.monthly_get_next_date_time_month_date_based(after)
+                } else {
+                    self.monthly_get_next_date_time_month_relative_based(after)
+                }
+            }
+        }
+    }
+
+    /// C# `getDateTimeAfter`: clamp `after` up to `now + 24h` and to
+    /// `uploaded_until` (both skipped when ignoring start-date
+    /// limitations), and always up to `start_date`.
+    fn get_date_time_after(
+        &self,
+        mut after: NaiveDateTime,
+        ignore_start_date_limitations: bool,
+        now: NaiveDateTime,
+    ) -> Result<NaiveDateTime, ScheduleError> {
+        if !ignore_start_date_limitations {
+            // Newly scheduled uploads shall be at least 24 hours in the future.
+            let in24_hours = add_days_datetime(now, 1)?;
+            if in24_hours > after {
+                after = in24_hours;
+            }
+        }
+        if self.start_date > after {
+            after = self.start_date;
+        }
+        if !ignore_start_date_limitations && self.uploaded_until > after {
+            after = self.uploaded_until;
+        }
+        Ok(after)
+    }
+
+    /// C# `specificDateGetNextDateTime`: based on `now`, ignoring `after`.
+    fn specific_date_get_next_date_time(
+        &self,
+        now: NaiveDateTime,
+    ) -> Result<NaiveDateTime, ScheduleError> {
+        let in24_hours = add_days_datetime(now, 1)?;
+        if self.specific_date_date_time >= in24_hours {
+            return Ok(self.specific_date_date_time);
+        }
+        let tomorrow_date = add_days_date(now.date(), 1)?;
+        let tomorrow = tomorrow_date.and_time(self.specific_date_date_time.time());
+        if tomorrow >= in24_hours {
+            Ok(tomorrow)
+        } else {
+            add_days_datetime(tomorrow, 1)
+        }
+    }
+
+    fn daily_get_next_date_time(
+        &self,
+        after: NaiveDateTime,
+    ) -> Result<NaiveDateTime, ScheduleError> {
+        let mut potential = self.daily_get_next_date(after.date())?;
+        if self.daily_has_advanced_schedule {
+            let mut day_index = self.daily_get_day_index(potential)?;
+            if potential == after.date() {
+                let slots = self.daily_slots(day_index)?;
+                if let Some(slot) = try_get_time_span_after(slots, after.time()) {
+                    return Ok(potential.and_time(slot.to_naive_time()));
+                }
+                potential = self.daily_get_next_date(add_days_date(potential, 1)?)?;
+                day_index = self.daily_get_day_index(potential)?;
+            }
+            let slot = require_first_slot(self.daily_slots(day_index)?)?;
+            return Ok(potential.and_time(slot.to_naive_time()));
+        }
+        if potential == after.date() && self.daily_default_time.to_naive_time() <= after.time() {
+            potential = self.daily_get_next_date(add_days_date(potential, 1)?)?;
+        }
+        Ok(potential.and_time(self.daily_default_time.to_naive_time()))
+    }
+
+    fn daily_slots(&self, day_index: usize) -> Result<&[Option<ScheduleTime>; 3], ScheduleError> {
+        self.daily_day_times
+            .get(&(day_index as i32))
+            .ok_or_else(|| {
+                invalid_schedule(format!(
+                    "No daily day times found for day index {day_index}."
+                ))
+            })
+    }
+
+    /// C# `dailyGetNextDate`.
+    fn daily_get_next_date(&self, date: NaiveDate) -> Result<NaiveDate, ScheduleError> {
+        let frequency = positive_frequency(self.daily_day_frequency, "Daily day frequency")?;
+        let remainder = (date - self.start_date.date()).num_days() % frequency;
+        if remainder > 0 {
+            return add_days_date(date, frequency - remainder);
+        }
+        Ok(date)
+    }
+
+    /// C# `dailyGetDayIndex`.
+    fn daily_get_day_index(&self, date: NaiveDate) -> Result<usize, ScheduleError> {
+        let frequency = positive_frequency(self.daily_day_frequency, "Daily day frequency")?;
+        let mut day_indexes: i64 = 1;
+        if self.daily_days[1] {
+            day_indexes = 2;
+        }
+        if self.daily_days[2] {
+            day_indexes = 3;
+        }
+        let index = (date - self.start_date.date()).num_days() / frequency % day_indexes;
+        usize::try_from(index)
+            .map_err(|_| invalid_schedule("Daily day index is before the start date.".to_string()))
+    }
+
+    fn weekly_get_next_date_time(
+        &self,
+        after: NaiveDateTime,
+    ) -> Result<NaiveDateTime, ScheduleError> {
+        let mut potential = self.weekly_get_next_date(after)?;
+        if self.weekly_has_advanced_schedule {
+            if potential == after.date() {
+                let weekday = weekday_of(potential);
+                let slots = self.weekly_slots(weekday)?;
+                if let Some(slot) = try_get_time_span_after(slots, after.time()) {
+                    return Ok(potential.and_time(slot.to_naive_time()));
+                }
+                potential = self.weekly_get_next_date(midnight(add_days_date(potential, 1)?))?;
+            }
+            let slot = require_first_slot(self.weekly_slots(weekday_of(potential))?)?;
+            return Ok(potential.and_time(slot.to_naive_time()));
+        }
+        if potential == after.date() && self.weekly_default_time.to_naive_time() <= after.time() {
+            potential = self.weekly_get_next_date(midnight(add_days_date(potential, 1)?))?;
+        }
+        Ok(potential.and_time(self.weekly_default_time.to_naive_time()))
+    }
+
+    fn weekly_slots(&self, weekday: Weekday) -> Result<&[Option<ScheduleTime>; 3], ScheduleError> {
+        self.weekly_day_times
+            .get(&weekday)
+            .ok_or_else(|| invalid_schedule(format!("No weekly day times found for {weekday}.")))
+    }
+
+    /// C# `weeklyGetNextDate` (BUG-07: an advanced search restarts at the
+    /// beginning of the target week).
+    fn weekly_get_next_date(&self, date_time: NaiveDateTime) -> Result<NaiveDate, ScheduleError> {
+        let frequency = positive_frequency(self.weekly_week_frequency, "Weekly week frequency")?;
+        let mut week_index = weekly_get_week_index(self.start_date, date_time)?;
+        let remainder = week_index % frequency;
+        let week_advanced = remainder > 0;
+        if week_advanced {
+            week_index += frequency - remainder;
+        }
+        let start_day_index = if week_advanced {
+            0
+        } else {
+            monday_first_index(weekday_of(date_time.date())) as i64
+        };
+        for index in start_day_index..=6 {
+            if self.weekly_days[index as usize] {
+                return add_days_date(
+                    beginning_of_week(self.start_date.date()),
+                    week_index * 7 + index,
+                );
+            }
+        }
+        let first = self
+            .weekly_days
+            .iter()
+            .position(|&active| active)
+            .ok_or_else(|| {
+                invalid_schedule("No day of the week is active in this schedule.".to_string())
+            })? as i64;
+        week_index += frequency;
+        add_days_date(
+            beginning_of_week(self.start_date.date()),
+            week_index * 7 + first,
+        )
+    }
+
+    fn monthly_get_next_date_time_month_date_based(
+        &self,
+        after: NaiveDateTime,
+    ) -> Result<NaiveDateTime, ScheduleError> {
+        let (corrected, mut potential, original_day) =
+            self.monthly_get_next_date_month_date_based(after)?;
+        if self.monthly_has_advanced_schedule {
+            if potential == after.date() {
+                let day = advanced_schedule_day(corrected, potential, original_day);
+                let slots = self.monthly_date_based_slots(day)?;
+                if let Some(slot) = try_get_time_span_after(slots, after.time()) {
+                    return Ok(potential.and_time(slot.to_naive_time()));
+                }
+                let (corrected, next_potential, next_original) = self
+                    .monthly_get_next_date_month_date_based(midnight(add_days_date(
+                        potential, 1,
+                    )?))?;
+                potential = next_potential;
+                let day = advanced_schedule_day(corrected, potential, next_original);
+                let slot = require_first_slot(self.monthly_date_based_slots(day)?)?;
+                return Ok(potential.and_time(slot.to_naive_time()));
+            }
+            let day = advanced_schedule_day(corrected, potential, original_day);
+            let slot = require_first_slot(self.monthly_date_based_slots(day)?)?;
+            return Ok(potential.and_time(slot.to_naive_time()));
+        }
+        if potential == after.date() && self.monthly_default_time.to_naive_time() <= after.time() {
+            (_, potential, _) = self
+                .monthly_get_next_date_month_date_based(midnight(add_days_date(potential, 1)?))?;
+        }
+        Ok(potential.and_time(self.monthly_default_time.to_naive_time()))
+    }
+
+    fn monthly_date_based_slots(
+        &self,
+        day: u32,
+    ) -> Result<&[Option<ScheduleTime>; 3], ScheduleError> {
+        self.monthly_month_date_based_day_times
+            .get(&((day - 1) as i32))
+            .ok_or_else(|| invalid_schedule(format!("No monthly day times found for day {day}.")))
+    }
+
+    /// C# `monthlyGetNextDateMonthDateBased`: slightly different signature
+    /// as for daily and weekly, because the original (nominal) day is
+    /// needed when the date was corrected to the last day of a shorter
+    /// month, to look up the advanced slots under the nominal day
+    /// (BUG-12). BUG-07: an advanced search restarts at the beginning of
+    /// the target month.
+    fn monthly_get_next_date_month_date_based(
+        &self,
+        date_time: NaiveDateTime,
+    ) -> Result<(bool, NaiveDate, u32), ScheduleError> {
+        let frequency =
+            positive_frequency(self.monthly_month_frequency, "Monthly month frequency")?;
+        let mut corrected = false;
+        let mut month_index = monthly_get_month_index(self.start_date, date_time)?;
+        let remainder = month_index % frequency;
+        let month_advanced = remainder > 0;
+        if month_advanced {
+            month_index += frequency - remainder;
+        }
+        let target_month =
+            add_months_to_first(beginning_of_month(self.start_date.date()), month_index)?;
+        let max_days = days_in_month(target_month.year(), target_month.month());
+
+        let start_index = if month_advanced {
+            0usize
+        } else {
+            (date_time.day() - 1) as usize
+        };
+        for index in start_index..31usize {
+            if self.monthly_month_date_based_dates[index] {
+                let mut day_index = index;
+                if (day_index as u32 + 1) > max_days {
+                    corrected = true;
+                    day_index = (max_days - 1) as usize;
+                }
+                let next_date = add_days_date(target_month, day_index as i64)?;
+                return Ok((corrected, next_date, (index + 1) as u32));
+            }
+        }
+
+        let first = self
+            .monthly_month_date_based_dates
+            .iter()
+            .position(|&active| active)
+            .ok_or_else(|| {
+                invalid_schedule("No day of the month is active in this schedule.".to_string())
+            })?;
+        month_index += frequency;
+        let fallback_month =
+            add_months_to_first(beginning_of_month(self.start_date.date()), month_index)?;
+        // The end-of-month correction applies in the fallback as well (BUG-12).
+        let fallback_max_days = days_in_month(fallback_month.year(), fallback_month.month());
+        let mut fallback_day = first;
+        if (fallback_day as u32 + 1) > fallback_max_days {
+            corrected = true;
+            fallback_day = (fallback_max_days - 1) as usize;
+        }
+        let next_date = add_days_date(fallback_month, fallback_day as i64)?;
+        Ok((corrected, next_date, (first + 1) as u32))
+    }
+
+    fn monthly_get_next_date_time_month_relative_based(
+        &self,
+        after: NaiveDateTime,
+    ) -> Result<NaiveDateTime, ScheduleError> {
+        let (combination, mut potential) =
+            self.monthly_get_next_date_month_relative_based(after)?;
+        if self.monthly_has_advanced_schedule {
+            if potential == after.date() {
+                let slots = self.monthly_relative_slots(combination)?;
+                if let Some(slot) = try_get_time_span_after(slots, after.time()) {
+                    return Ok(potential.and_time(slot.to_naive_time()));
+                }
+                let (next_combination, next_potential) = self
+                    .monthly_get_next_date_month_relative_based(midnight(add_days_date(
+                        potential, 1,
+                    )?))?;
+                potential = next_potential;
+                let slot = require_first_slot(self.monthly_relative_slots(next_combination)?)?;
+                return Ok(potential.and_time(slot.to_naive_time()));
+            }
+            let slot = require_first_slot(self.monthly_relative_slots(combination)?)?;
+            return Ok(potential.and_time(slot.to_naive_time()));
+        }
+        if potential == after.date() && self.monthly_default_time.to_naive_time() <= after.time() {
+            (_, potential) = self.monthly_get_next_date_month_relative_based(midnight(
+                add_days_date(potential, 1)?,
+            ))?;
+        }
+        Ok(potential.and_time(self.monthly_default_time.to_naive_time()))
+    }
+
+    /// Value-equality lookup in the relative day-times list. Mirrors the
+    /// C# dictionary, where a later assignment for the same combination
+    /// replaces the earlier one, hence the reverse search.
+    fn monthly_relative_slots(
+        &self,
+        combination: MonthRelativeCombination,
+    ) -> Result<&[Option<ScheduleTime>; 3], ScheduleError> {
+        self.monthly_month_relative_based_day_times
+            .as_ref()
+            .and_then(|entries| {
+                entries
+                    .iter()
+                    .rev()
+                    .find(|(key, _)| *key == combination)
+                    .map(|(_, slots)| slots)
+            })
+            .ok_or_else(|| {
+                invalid_schedule(format!(
+                    "No monthly relative day times found for {combination:?}."
+                ))
+            })
+    }
+
+    /// C# `monthlyGetNextDateMonthRelativeBased`: walk the scheduled
+    /// months (bounded at 1200) until one contains a date on/after
+    /// `date_time`; combinations landing on the same date are dropped,
+    /// first combination wins.
+    fn monthly_get_next_date_month_relative_based(
+        &self,
+        date_time: NaiveDateTime,
+    ) -> Result<(MonthRelativeCombination, NaiveDate), ScheduleError> {
+        if self.monthly_month_relative_based_combinations.is_empty() {
+            return Err(invalid_schedule(
+                "No month relative day combinations in this schedule.".to_string(),
+            ));
+        }
+        let frequency =
+            positive_frequency(self.monthly_month_frequency, "Monthly month frequency")?;
+        let mut month_index = monthly_get_month_index(self.start_date, date_time)?;
+        let remainder = month_index % frequency;
+        if remainder > 0 {
+            month_index += frequency - remainder;
+        }
+        let mut month_start =
+            add_months_to_first(beginning_of_month(self.start_date.date()), month_index)?;
+
+        for _ in 0..1200 {
+            let mut month_dates: Vec<(MonthRelativeCombination, NaiveDate)> = Vec::new();
+            for combination in &self.monthly_month_relative_based_combinations {
+                if let Some(date) = monthly_get_day_of_month(
+                    month_start,
+                    combination.day_of_week,
+                    combination.day_position,
+                ) && !month_dates.iter().any(|(_, existing)| *existing == date)
+                {
+                    month_dates.push((*combination, date));
+                }
+            }
+            month_dates.sort_by_key(|entry| entry.1);
+            if let Some(entry) = month_dates
+                .iter()
+                .find(|(_, date)| *date >= date_time.date())
+            {
+                return Ok(*entry);
+            }
+            month_start = add_months_to_first(month_start, frequency)?;
+        }
+        Err(invalid_schedule(
+            "No matching date found in this schedule.".to_string(),
+        ))
+    }
+}
+
+fn invalid_schedule(message: String) -> ScheduleError {
+    ScheduleError::InvalidSchedule(message)
+}
+
+fn positive_frequency(value: i32, name: &str) -> Result<i64, ScheduleError> {
+    let value = i64::from(value);
+    if value > 0 {
+        Ok(value)
+    } else {
+        Err(invalid_schedule(format!("{name} must be positive.")))
+    }
+}
+
+fn midnight(date: NaiveDate) -> NaiveDateTime {
+    date.and_hms_opt(0, 0, 0)
+        .expect("midnight is a valid chrono time")
+}
+
+fn add_days_date(date: NaiveDate, days: i64) -> Result<NaiveDate, ScheduleError> {
+    date.checked_add_signed(chrono::Duration::days(days))
+        .ok_or_else(|| invalid_schedule("date arithmetic out of range".to_string()))
+}
+
+fn add_days_datetime(date_time: NaiveDateTime, days: i64) -> Result<NaiveDateTime, ScheduleError> {
+    date_time
+        .checked_add_signed(chrono::Duration::days(days))
+        .ok_or_else(|| invalid_schedule("date arithmetic out of range".to_string()))
+}
+
+/// C# `getDayForAdvancedSchedule`.
+fn advanced_schedule_day(corrected: bool, potential: NaiveDate, original_day: u32) -> u32 {
+    if corrected {
+        original_day
+    } else {
+        potential.day()
+    }
+}
+
+/// The first advanced slot, mirroring the C# `.Value` on slot 0.
+fn require_first_slot(slots: &[Option<ScheduleTime>; 3]) -> Result<ScheduleTime, ScheduleError> {
+    slots[0].ok_or_else(|| invalid_schedule("First advanced schedule time is not set.".to_string()))
+}
+
+/// C# `*TryGetTimeSpanAfter`: slots are probed in reverse order (2, 1, 0),
+/// each hit overwriting the previous candidate, so with ascending slots
+/// this is the smallest slot strictly after `time_of_day`; an exact-equal
+/// slot is skipped. Returns `None` when no slot qualifies.
+fn try_get_time_span_after(
+    slots: &[Option<ScheduleTime>; 3],
+    time_of_day_after: NaiveTime,
+) -> Option<ScheduleTime> {
+    let mut result = None;
+    for slot in slots.iter().rev() {
+        if let Some(slot) = slot
+            && slot.to_naive_time() > time_of_day_after
+        {
+            result = Some(*slot);
+        }
+    }
+    result
+}
+
+fn weekday_of(date: NaiveDate) -> Weekday {
+    match date.weekday() {
+        chrono::Weekday::Mon => Weekday::Monday,
+        chrono::Weekday::Tue => Weekday::Tuesday,
+        chrono::Weekday::Wed => Weekday::Wednesday,
+        chrono::Weekday::Thu => Weekday::Thursday,
+        chrono::Weekday::Fri => Weekday::Friday,
+        chrono::Weekday::Sat => Weekday::Saturday,
+        chrono::Weekday::Sun => Weekday::Sunday,
+    }
+}
+
+/// C# `weeklyGetBeginningOfWeek` (Monday-first).
+fn beginning_of_week(date: NaiveDate) -> NaiveDate {
+    let day_index = monday_first_index(weekday_of(date)) as i64;
+    date.checked_add_signed(chrono::Duration::days(-day_index))
+        .expect("beginning of week stays within the calendar")
+}
+
+/// C# `weeklyGetWeekIndex`.
+fn weekly_get_week_index(
+    start_date: NaiveDateTime,
+    end_date: NaiveDateTime,
+) -> Result<i64, ScheduleError> {
+    if end_date < start_date {
+        return Err(invalid_schedule(
+            "endDate cannot be less than startDate".to_string(),
+        ));
+    }
+    Ok((beginning_of_week(end_date.date()) - beginning_of_week(start_date.date())).num_days() / 7)
+}
+
+/// C# `monthlyGetBeginningOfMonth`.
+fn beginning_of_month(date: NaiveDate) -> NaiveDate {
+    NaiveDate::from_ymd_opt(date.year(), date.month(), 1)
+        .expect("the first of a month is a valid chrono date")
+}
+
+/// Add `months` to a first-of-month date (C# `AddMonths` on the 1st).
+fn add_months_to_first(date: NaiveDate, months: i64) -> Result<NaiveDate, ScheduleError> {
+    debug_assert_eq!(date.day(), 1);
+    let total = i64::from(date.year()) * 12 + i64::from(date.month()) - 1 + months;
+    let year = i32::try_from(total.div_euclid(12))
+        .map_err(|_| invalid_schedule("date arithmetic out of range".to_string()))?;
+    let month = (total.rem_euclid(12) + 1) as u32;
+    NaiveDate::from_ymd_opt(year, month, 1)
+        .ok_or_else(|| invalid_schedule("date arithmetic out of range".to_string()))
+}
+
+fn days_in_month(year: i32, month: u32) -> u32 {
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => unreachable!("chrono month is within 1..=12"),
+    }
+}
+
+/// C# `monthlyGetMonthIndex`.
+fn monthly_get_month_index(
+    start_date: NaiveDateTime,
+    end_date: NaiveDateTime,
+) -> Result<i64, ScheduleError> {
+    if end_date < start_date {
+        return Err(invalid_schedule(
+            "endDate cannot be less than startDate".to_string(),
+        ));
+    }
+    Ok(i64::from(
+        (end_date.year() - start_date.year()) * 12 + end_date.month() as i32
+            - start_date.month() as i32,
+    ))
+}
+
+/// C# `monthlyGetDayOfMonth`.
+fn monthly_get_day_of_month(
+    month: NaiveDate,
+    day: Weekday,
+    day_position: DayPosition,
+) -> Option<NaiveDate> {
+    let month_first = beginning_of_month(month);
+    let searched_day = i64::from(dotnet_day_of_week_number(day));
+    let day_position_int = i64::from(day_position.to_u32());
+    if day_position_int <= 4 {
+        let first_day = i64::from(dotnet_day_of_week_number(weekday_of(month_first)));
+        let adjusted_searched = if searched_day < first_day {
+            searched_day + 7
+        } else {
+            searched_day
+        };
+        let result = month_first.checked_add_signed(chrono::Duration::days(
+            (adjusted_searched - first_day) + 7 * day_position_int,
+        ))?;
+        return (result.month() == month_first.month()).then_some(result);
+    }
+    let from_last = day_position_int - 5;
+    let days_in = days_in_month(month_first.year(), month_first.month());
+    let month_last =
+        month_first.checked_add_signed(chrono::Duration::days(i64::from(days_in) - 1))?;
+    let mut last_day = i64::from(dotnet_day_of_week_number(weekday_of(month_last)));
+    if searched_day > last_day {
+        last_day += 7;
+    }
+    let result = month_last.checked_add_signed(chrono::Duration::days(
+        (searched_day - last_day) - 7 * from_last,
+    ))?;
+    (result.month() == month_first.month()).then_some(result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::enums::{DayPosition, ScheduleFrequency, Weekday};
+    use crate::domain::enums::{DayPosition, ScheduleFrequency, Weekday, monday_first_index};
     use crate::domain::schedule_time::{MonthRelativeCombination, ScheduleTime};
     use chrono::{NaiveDate, NaiveDateTime};
     use serde_json::{Value, json};
@@ -716,5 +1306,511 @@ mod tests {
             );
             previous = position + needle.len();
         }
+    }
+
+    // ---- get_next_date_time builders (mirror `ScheduleTestData`) ----
+
+    fn dt(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> NaiveDateTime {
+        NaiveDate::from_ymd_opt(year, month, day)
+            .unwrap()
+            .and_hms_opt(hour, minute, 0)
+            .unwrap()
+    }
+
+    fn weekly_start() -> NaiveDateTime {
+        dt(2026, 1, 5, 0, 0) // a Monday
+    }
+
+    fn monthly_start() -> NaiveDateTime {
+        dt(2026, 1, 1, 0, 0)
+    }
+
+    fn next(schedule: &Schedule, after: NaiveDateTime) -> Result<NaiveDateTime, ScheduleError> {
+        schedule.get_next_date_time(after, true, sample_now())
+    }
+
+    fn create_weekly(week_frequency: i32, active_days: &[Weekday]) -> Schedule {
+        let mut schedule = Schedule::new(sample_now());
+        schedule.schedule_frequency = ScheduleFrequency::Weekly;
+        schedule.start_date = weekly_start();
+        schedule.weekly_week_frequency = week_frequency;
+        schedule.weekly_default_time = time(12, 0);
+        schedule.weekly_days = [false; 7];
+        for weekday in active_days {
+            schedule.weekly_days[monday_first_index(*weekday)] = true;
+        }
+        schedule
+    }
+
+    fn create_monthly_date_based(month_frequency: i32, active_days: &[i32]) -> Schedule {
+        let mut schedule = Schedule::new(sample_now());
+        schedule.schedule_frequency = ScheduleFrequency::Monthly;
+        schedule.start_date = monthly_start();
+        schedule.monthly_month_frequency = month_frequency;
+        schedule.monthly_month_date_based = true;
+        schedule.monthly_default_time = time(12, 0);
+        schedule.monthly_month_date_based_dates = [false; 31];
+        for day in active_days {
+            schedule.monthly_month_date_based_dates[(*day - 1) as usize] = true;
+        }
+        schedule
+    }
+
+    fn create_monthly_relative(
+        month_frequency: i32,
+        day_position: DayPosition,
+        day_of_week: Weekday,
+    ) -> Schedule {
+        let mut schedule = Schedule::new(sample_now());
+        let combination = MonthRelativeCombination {
+            day_position,
+            day_of_week,
+        };
+        schedule.schedule_frequency = ScheduleFrequency::Monthly;
+        schedule.start_date = monthly_start();
+        schedule.monthly_month_frequency = month_frequency;
+        schedule.monthly_month_date_based = false;
+        schedule.monthly_default_time = time(12, 0);
+        schedule.monthly_month_relative_based_combinations = vec![combination];
+        schedule.monthly_month_relative_based_day_times =
+            Some(vec![(combination, first_slot(12, 0))]);
+        schedule
+    }
+
+    // ---- ScheduleNextDateTests (BUG-07) ----
+
+    #[test]
+    fn weekly_every_other_week_monday_cases() {
+        let schedule = create_weekly(2, &[Weekday::Monday]);
+        for (after, expected) in [
+            ((2026, 1, 7, 9, 0), (2026, 1, 19, 12, 0)), // target week, Monday already passed
+            ((2026, 1, 14, 9, 0), (2026, 1, 19, 12, 0)), // off week
+            ((2026, 1, 19, 11, 0), (2026, 1, 19, 12, 0)), // target Monday before default time
+            ((2026, 1, 19, 13, 0), (2026, 2, 2, 12, 0)), // target Monday after default time
+        ] {
+            assert_eq!(
+                next(&schedule, dt(after.0, after.1, after.2, after.3, after.4)),
+                Ok(dt(
+                    expected.0, expected.1, expected.2, expected.3, expected.4
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn weekly_every_third_week_friday_asked_on_saturday_of_off_week() {
+        // target weeks start 2026-01-05, 2026-01-26, ...; Fridays: 2026-01-09, 2026-01-30
+        let schedule = create_weekly(3, &[Weekday::Friday]);
+        assert_eq!(
+            next(&schedule, dt(2026, 1, 17, 9, 0)),
+            Ok(dt(2026, 1, 30, 12, 0))
+        );
+    }
+
+    #[test]
+    fn weekly_every_week_monday_and_thursday_asked_on_tuesday() {
+        let schedule = create_weekly(1, &[Weekday::Monday, Weekday::Thursday]);
+        assert_eq!(
+            next(&schedule, dt(2026, 1, 6, 9, 0)),
+            Ok(dt(2026, 1, 8, 12, 0))
+        );
+    }
+
+    #[test]
+    fn monthly_every_other_month_on_5th_cases() {
+        let schedule = create_monthly_date_based(2, &[5]);
+        for (after, expected) in [
+            ((2026, 2, 20, 9, 0), (2026, 3, 5, 12, 0)), // off month
+            ((2026, 1, 20, 9, 0), (2026, 3, 5, 12, 0)), // target month, day already passed
+            ((2026, 3, 5, 11, 0), (2026, 3, 5, 12, 0)), // target day before default time
+        ] {
+            assert_eq!(
+                next(&schedule, dt(after.0, after.1, after.2, after.3, after.4)),
+                Ok(dt(
+                    expected.0, expected.1, expected.2, expected.3, expected.4
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn monthly_every_other_month_on_10th_and_20th_asked_in_off_month() {
+        let schedule = create_monthly_date_based(2, &[10, 20]);
+        assert_eq!(
+            next(&schedule, dt(2026, 2, 15, 9, 0)),
+            Ok(dt(2026, 3, 10, 12, 0))
+        );
+    }
+
+    #[test]
+    fn monthly_relative_first_monday_asked_after_january_date() {
+        let schedule = create_monthly_relative(1, DayPosition::First, Weekday::Monday);
+        assert_eq!(
+            next(&schedule, dt(2026, 1, 20, 9, 0)),
+            Ok(dt(2026, 2, 2, 12, 0))
+        );
+    }
+
+    #[test]
+    fn monthly_relative_second_friday_every_other_month_asked_in_off_month() {
+        let schedule = create_monthly_relative(2, DayPosition::Second, Weekday::Friday);
+        assert_eq!(
+            next(&schedule, dt(2026, 2, 10, 9, 0)),
+            Ok(dt(2026, 3, 13, 12, 0))
+        );
+    }
+
+    // ---- ScheduleEdgeCaseTests (BUG-12) ----
+
+    #[test]
+    fn monthly_on_31st_asked_after_january_31st_clamps_to_end_of_february() {
+        let schedule = create_monthly_date_based(1, &[31]);
+        assert_eq!(
+            next(&schedule, dt(2026, 1, 31, 13, 0)),
+            Ok(dt(2026, 2, 28, 12, 0))
+        );
+    }
+
+    #[test]
+    fn monthly_on_30th_asked_after_january_31st_clamps_to_end_of_february() {
+        // the fallback into the next month must clamp as well
+        let schedule = create_monthly_date_based(1, &[30]);
+        assert_eq!(
+            next(&schedule, dt(2026, 1, 31, 13, 0)),
+            Ok(dt(2026, 2, 28, 12, 0))
+        );
+    }
+
+    #[test]
+    fn weekly_no_active_day_errors_invalid_schedule() {
+        let schedule: Schedule = serde_json::from_value(json!({
+            "scheduleFrequency": 2,
+            "startDate": "2026-01-05T00:00:00",
+            "weeklyWeekFrequency": 1,
+            "weeklyDefaultTime": "12:00:00",
+            "weeklyDays": [false, false, false, false, false, false, false]
+        }))
+        .unwrap();
+        assert_eq!(
+            next(&schedule, dt(2026, 1, 7, 0, 0)),
+            Err(ScheduleError::InvalidSchedule(
+                "No day of the week is active in this schedule.".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn monthly_date_based_no_active_day_errors_invalid_schedule() {
+        let schedule: Schedule = serde_json::from_value(json!({
+            "scheduleFrequency": 3,
+            "startDate": "2026-01-01T00:00:00",
+            "monthlyMonthFrequency": 1,
+            "monthlyMonthDateBased": true,
+            "monthlyDefaultTime": "12:00:00",
+            "monthlyMonthDateBasedDates": vec![false; 31]
+        }))
+        .unwrap();
+        assert_eq!(
+            next(&schedule, dt(2026, 1, 7, 0, 0)),
+            Err(ScheduleError::InvalidSchedule(
+                "No day of the month is active in this schedule.".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn monthly_relative_no_combinations_errors_invalid_schedule() {
+        let schedule: Schedule = serde_json::from_value(json!({
+            "scheduleFrequency": 3,
+            "startDate": "2026-01-01T00:00:00",
+            "monthlyMonthFrequency": 1,
+            "monthlyMonthDateBased": false,
+            "monthlyDefaultTime": "12:00:00",
+            "monthlyMonthRelativeBasedCombinations": []
+        }))
+        .unwrap();
+        assert_eq!(
+            next(&schedule, dt(2026, 1, 7, 0, 0)),
+            Err(ScheduleError::InvalidSchedule(
+                "No month relative day combinations in this schedule.".to_string()
+            ))
+        );
+    }
+
+    // ---- ScheduleCopyTests (calculation part; JSON equality is Task 4) ----
+
+    #[test]
+    fn copy_keeps_uploaded_until_and_ignore_uploads_before_and_calculates_same() {
+        let mut schedule = create_weekly(1, &[Weekday::Monday]);
+        schedule.uploaded_until = dt(2026, 3, 1, 10, 30);
+        schedule.ignore_uploads_before = Some(dt(2026, 2, 1, 0, 0));
+
+        let copy = schedule.clone();
+
+        assert_eq!(copy.uploaded_until, schedule.uploaded_until);
+        assert_eq!(copy.ignore_uploads_before, schedule.ignore_uploads_before);
+        let expected = Ok(dt(2026, 1, 12, 12, 0));
+        assert_eq!(next(&schedule, dt(2026, 1, 7, 9, 0)), expected);
+        assert_eq!(next(&copy, dt(2026, 1, 7, 9, 0)), expected);
+    }
+
+    // ---- MonthRelativeCombinationTests (calculation parts, BUG-22) ----
+
+    #[test]
+    fn advanced_relative_load_roundtrip_calculates_with_day_times() {
+        let combination = MonthRelativeCombination {
+            day_position: DayPosition::Second,
+            day_of_week: Weekday::Friday,
+        };
+        let mut schedule = create_monthly_relative(1, DayPosition::Second, Weekday::Friday);
+        schedule.monthly_has_advanced_schedule = true;
+        schedule.monthly_month_relative_based_day_times =
+            Some(vec![(combination, first_slot(8, 30))]);
+
+        let loaded: Schedule =
+            serde_json::from_value(serde_json::to_value(&schedule).unwrap()).unwrap();
+
+        let expected = Ok(dt(2026, 2, 13, 8, 30));
+        assert_eq!(next(&loaded, dt(2026, 1, 20, 9, 0)), expected);
+        assert_eq!(next(&loaded.clone(), dt(2026, 1, 20, 9, 0)), expected);
+    }
+
+    #[test]
+    fn deactivated_combination_keeps_day_times_and_applies_them_on_reactivation() {
+        let first_monday = MonthRelativeCombination {
+            day_position: DayPosition::First,
+            day_of_week: Weekday::Monday,
+        };
+        let second_friday = MonthRelativeCombination {
+            day_position: DayPosition::Second,
+            day_of_week: Weekday::Friday,
+        };
+        let mut schedule = create_monthly_relative(1, DayPosition::Second, Weekday::Friday);
+        schedule.monthly_has_advanced_schedule = true;
+        // Dormant (deactivated) first-Monday entry keeps its day times.
+        schedule.monthly_month_relative_based_day_times = Some(vec![
+            (second_friday, first_slot(8, 30)),
+            (first_monday, first_slot(7, 15)),
+        ]);
+
+        let mut loaded: Schedule =
+            serde_json::from_value(serde_json::to_value(&schedule).unwrap()).unwrap();
+
+        // still inactive after the roundtrip: the second Friday wins
+        assert_eq!(
+            next(&loaded, dt(2026, 1, 20, 9, 0)),
+            Ok(dt(2026, 2, 13, 8, 30))
+        );
+
+        // after reactivation its kept day time applies: the first Monday at 7:15
+        loaded
+            .monthly_month_relative_based_combinations
+            .push(first_monday);
+        assert_eq!(
+            next(&loaded, dt(2026, 1, 20, 9, 0)),
+            Ok(dt(2026, 2, 2, 7, 15))
+        );
+    }
+
+    // ---- Additional branch coverage (no C# golden cases) ----
+
+    #[test]
+    fn specific_date_is_now_based_and_ignores_after() {
+        let now = dt(2026, 1, 1, 10, 0);
+        let mut schedule = Schedule::new(now);
+        schedule.schedule_frequency = ScheduleFrequency::SpecificDate;
+
+        // A specific date at least 24h after `now` is returned unchanged,
+        // whatever `after` says.
+        schedule.specific_date_date_time = dt(2026, 1, 5, 9, 30);
+        assert_eq!(
+            schedule.get_next_date_time(dt(2026, 2, 1, 0, 0), true, now),
+            Ok(dt(2026, 1, 5, 9, 30))
+        );
+
+        // Too soon: tomorrow at the specific time of day (still >= now+24h).
+        schedule.specific_date_date_time = dt(2026, 1, 1, 12, 0);
+        assert_eq!(
+            schedule.get_next_date_time(dt(2026, 2, 1, 0, 0), true, now),
+            Ok(dt(2026, 1, 2, 12, 0))
+        );
+
+        // Tomorrow at the specific time would precede now+24h: one more day.
+        schedule.specific_date_date_time = dt(2026, 1, 1, 9, 0);
+        assert_eq!(
+            schedule.get_next_date_time(dt(2026, 2, 1, 0, 0), true, now),
+            Ok(dt(2026, 1, 3, 9, 0))
+        );
+    }
+
+    #[test]
+    fn daily_every_other_day_default_time_cases() {
+        let mut schedule = Schedule::new(sample_now());
+        schedule.schedule_frequency = ScheduleFrequency::Daily;
+        schedule.start_date = dt(2026, 1, 1, 0, 0);
+        schedule.daily_day_frequency = 2;
+        schedule.daily_default_time = time(12, 0);
+        schedule.daily_has_advanced_schedule = false;
+
+        for (after, expected) in [
+            ((2026, 1, 1, 11, 0), (2026, 1, 1, 12, 0)),
+            ((2026, 1, 1, 13, 0), (2026, 1, 3, 12, 0)),
+            ((2026, 1, 2, 9, 0), (2026, 1, 3, 12, 0)),
+            // exact default time on the day: `<=` pushes to the next scheduled day
+            ((2026, 1, 3, 12, 0), (2026, 1, 5, 12, 0)),
+        ] {
+            assert_eq!(
+                next(&schedule, dt(after.0, after.1, after.2, after.3, after.4)),
+                Ok(dt(
+                    expected.0, expected.1, expected.2, expected.3, expected.4
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn daily_advanced_slots_are_strictly_after_and_next_day_uses_slot0() {
+        let mut schedule = Schedule::new(sample_now());
+        schedule.schedule_frequency = ScheduleFrequency::Daily;
+        schedule.start_date = dt(2026, 1, 1, 0, 0);
+        schedule.daily_day_frequency = 1;
+        schedule.daily_days = [true, false, false];
+        schedule.daily_has_advanced_schedule = true;
+        schedule.daily_day_times =
+            BTreeMap::from([(0, [Some(time(8, 0)), Some(time(9, 0)), Some(time(10, 0))])]);
+
+        assert_eq!(
+            next(&schedule, dt(2026, 1, 1, 8, 30)),
+            Ok(dt(2026, 1, 1, 9, 0))
+        );
+        // exact-equal time is skipped
+        assert_eq!(
+            next(&schedule, dt(2026, 1, 1, 9, 0)),
+            Ok(dt(2026, 1, 1, 10, 0))
+        );
+        assert_eq!(
+            next(&schedule, dt(2026, 1, 1, 10, 0)),
+            Ok(dt(2026, 1, 2, 8, 0))
+        );
+    }
+
+    #[test]
+    fn weekly_advanced_slots_are_strictly_after_and_next_week_uses_slot0() {
+        let mut schedule = create_weekly(1, &[Weekday::Monday]);
+        schedule.weekly_has_advanced_schedule = true;
+        schedule.weekly_day_times = BTreeMap::from([(
+            Weekday::Monday,
+            [Some(time(8, 0)), Some(time(9, 0)), Some(time(10, 0))],
+        )]);
+
+        assert_eq!(
+            next(&schedule, dt(2026, 1, 5, 8, 30)),
+            Ok(dt(2026, 1, 5, 9, 0))
+        );
+        assert_eq!(
+            next(&schedule, dt(2026, 1, 5, 10, 0)),
+            Ok(dt(2026, 1, 12, 8, 0))
+        );
+        assert_eq!(
+            next(&schedule, dt(2026, 1, 6, 9, 0)),
+            Ok(dt(2026, 1, 12, 8, 0))
+        );
+    }
+
+    #[test]
+    fn lower_bound_clamp_applies_when_not_ignoring_start_date_limitations() {
+        let mut schedule = create_weekly(1, &[Weekday::Monday]);
+        let now = dt(2026, 1, 6, 11, 0);
+
+        // now + 24h clamps `after` (2026-01-07 09:00) to 2026-01-07 11:00,
+        // still landing on the next Monday.
+        assert_eq!(
+            schedule.get_next_date_time(dt(2026, 1, 7, 9, 0), false, now),
+            Ok(dt(2026, 1, 12, 12, 0))
+        );
+
+        // uploadedUntil clamps further when not ignoring.
+        schedule.uploaded_until = dt(2026, 1, 13, 9, 0);
+        assert_eq!(
+            schedule.get_next_date_time(dt(2026, 1, 7, 9, 0), false, now),
+            Ok(dt(2026, 1, 19, 12, 0))
+        );
+
+        // ... but is ignored when ignoring start-date limitations.
+        assert_eq!(
+            schedule.get_next_date_time(dt(2026, 1, 7, 9, 0), true, now),
+            Ok(dt(2026, 1, 12, 12, 0))
+        );
+
+        // startDate always clamps, even when ignoring.
+        assert_eq!(
+            schedule.get_next_date_time(dt(2026, 1, 1, 9, 0), true, now),
+            Ok(dt(2026, 1, 5, 12, 0))
+        );
+    }
+
+    #[test]
+    fn monthly_date_based_advanced_clamped_day_uses_nominal_day_slots() {
+        let mut schedule = create_monthly_date_based(1, &[31]);
+        schedule.monthly_has_advanced_schedule = true;
+        // Nominal day 31 (key 30) carries the 08:30 slot; Feb 28 itself
+        // (key 27) carries a different one that must not be picked.
+        schedule.monthly_month_date_based_day_times = BTreeMap::from([
+            (30, [Some(time(8, 30)), Some(time(9, 30)), None]),
+            (27, first_slot(7, 15)),
+        ]);
+
+        // Same-day clamp: Feb 28 07:00 looks up the nominal day-31 slots.
+        assert_eq!(
+            next(&schedule, dt(2026, 2, 28, 7, 0)),
+            Ok(dt(2026, 2, 28, 8, 30))
+        );
+        // Future clamp: slot 0 of the nominal day is used.
+        assert_eq!(
+            next(&schedule, dt(2026, 1, 31, 13, 0)),
+            Ok(dt(2026, 2, 28, 8, 30))
+        );
+    }
+
+    #[test]
+    fn monthly_relative_advanced_same_day_slots_are_strictly_after() {
+        let combination = MonthRelativeCombination {
+            day_position: DayPosition::Second,
+            day_of_week: Weekday::Friday,
+        };
+        let mut schedule = create_monthly_relative(1, DayPosition::Second, Weekday::Friday);
+        schedule.monthly_has_advanced_schedule = true;
+        schedule.monthly_month_relative_based_day_times = Some(vec![(
+            combination,
+            [Some(time(8, 30)), Some(time(9, 30)), None],
+        )]);
+
+        // 2026-02-13 is the second Friday of February 2026.
+        assert_eq!(
+            next(&schedule, dt(2026, 2, 13, 7, 0)),
+            Ok(dt(2026, 2, 13, 8, 30))
+        );
+        // exact-equal time is skipped
+        assert_eq!(
+            next(&schedule, dt(2026, 2, 13, 8, 30)),
+            Ok(dt(2026, 2, 13, 9, 30))
+        );
+        // after the last slot: next month's second Friday (2026-03-13), slot 0
+        assert_eq!(
+            next(&schedule, dt(2026, 2, 13, 9, 30)),
+            Ok(dt(2026, 3, 13, 8, 30))
+        );
+    }
+
+    #[test]
+    fn zero_frequency_returns_invalid_schedule_instead_of_dividing_by_zero() {
+        let mut schedule = Schedule::new(sample_now());
+        schedule.schedule_frequency = ScheduleFrequency::Daily;
+        schedule.start_date = dt(2026, 1, 1, 0, 0);
+        schedule.daily_day_frequency = 0;
+        assert!(matches!(
+            next(&schedule, dt(2026, 1, 7, 9, 0)),
+            Err(ScheduleError::InvalidSchedule(_))
+        ));
     }
 }
