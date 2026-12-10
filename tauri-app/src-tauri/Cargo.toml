@@ -25,7 +25,7 @@ serde_json = "1"
 chrono = { version = "0.4.45", features = ["serde"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 thiserror = "2"
-tokio = { version = "1", features = ["time", "net", "io-util", "sync"] }
+tokio = { version = "1", features = ["time", "net", "io-util", "sync", "fs"] }
 uuid = { version = "1", features = ["serde", "v4"] }
 sha2 = "0.11"
 base64 = "0.22"

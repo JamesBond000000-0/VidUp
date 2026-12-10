@@ -4,6 +4,7 @@ pub mod credentials;
 pub mod dto;
 pub mod error;
 pub mod playlists;
+pub mod throttle;
 pub mod thumbnail;
 pub mod token;
 pub mod token_cache;
@@ -36,9 +37,14 @@ pub use playlists::{
 pub use thumbnail::{AddThumbnailOutcome, THUMBNAILS_SET_ENDPOINT, ThumbnailData, add_thumbnail};
 pub use token::{AccessToken, parse_access_token_response, refresh_token_to_store};
 pub use token_cache::{TOKEN_REFRESH_MARGIN, TokenService};
+pub use throttle::{
+    MAX_DELAY, RING_SIZE, SLOTS_PER_SECOND, SLOT_DURATION, STATS_HISTORY_SLOTS,
+    UPLOAD_HISTORY_SLOTS, Throttle, should_delay, slot_at, speed_at,
+};
 pub use upload::{
-    RETRY_DELAY, ResumeCheckResult, ResumeOutcome, UPLOAD_VIDEOS_ENDPOINT, UploadFailure,
-    UploadFailureKind, UploadSessionView, YoutubeVideoPostRequest, YoutubeVideoPostResponse,
-    evaluate_resume, initiate_session, query_resume_position,
+    CHUNK_SIZE, RETRY_DELAY, ResumeCheckResult, ResumeOutcome, SendOutcome,
+    UPLOAD_VIDEOS_ENDPOINT, UploadFailure, UploadFailureKind, UploadResult, UploadSessionView,
+    YoutubeVideoPostRequest, YoutubeVideoPostResponse, evaluate_resume, get_result,
+    initiate_session, query_resume_position, send_chunks,
 };
 pub use videos::{IsPublicOutcome, VIDEOS_ENDPOINT, is_public};

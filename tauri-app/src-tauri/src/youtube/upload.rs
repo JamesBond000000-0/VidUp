@@ -1,14 +1,18 @@
-//! Upload session initiation and resume-position query.
+//! Upload session initiation, resume-position query, and the
+//! chunked resumable sender.
 //!
 //! Ports `VidUp.Youtube/VideoUploadService/YoutubeVideoUploadService.cs`
-//! (`requestNewUploadAsync` session initiation and
-//! `getResumePositionAsync` resume query) and
+//! (`requestNewUploadAsync` session initiation,
+//! `getResumePositionAsync` resume query, and the `UploadAsync`
+//! body-send loop adapted to per-chunk PUTs) and
 //! `VidUp.Youtube/VideoUploadService/ResumePositionEvaluator.cs` (the
 //! Phase 0 spike's `evaluate_resume` port, migrated here with its
-//! tests; `upload_spike.rs` is deleted by Task 9 once the real sender
-//! lands). Both C# calls used `HttpHelper.StandardClient`, so both go
-//! through [`TokenService::build_authenticated_request`] (which is
-//! bound to the shared standard client).
+//! tests; Task 9 deleted `upload_spike.rs` once the evaluator tests
+//! passed from this home and the real sender landed). The
+//! initiation and resume-query calls used `HttpHelper.StandardClient`
+//! in C#, so both go through [`TokenService::build_authenticated_request`]
+//! (bound to the shared standard client); chunk PUTs use the upload
+//! client (infinite timeout, no redirects).
 //!
 //! Binding semantics / documented deviations from C#:
 //!
@@ -58,6 +62,17 @@
 //!   200/201 resume response without a video id takes the HTTP path
 //!   (ERR0026) exactly like C#'s `HttpStatusException` throw from the
 //!   `Failed` evaluation.
+//! - **Chunked sender ([`send_chunks`], plan deviation 5):**
+//!   sequential 1 MiB PUTs with `Content-Range` on every chunk;
+//!   per-chunk 308 resync via [`evaluate_resume`]; 200/201 without
+//!   an id resolves through the resume query. Body-send record
+//!   codes mirror C#: auth ERR0023, HTTP ERR0024, generic ERR0027,
+//!   timeout ERR0021, exhausted ERR0021, resume INF0017; quota
+//!   fails immediately. Full semantics and the remaining
+//!   deviations (single-query no-id resolution, no-progress 308
+//!   budget, fail-fast local IO, server-confirmed stopped offset)
+//!   are documented on [`send_chunks`]. Pre-send throttling is
+//!   [`Throttle`](super::throttle::Throttle)'s 3-second window.
 //! - **Cancellation** (before a try, during the retry wait, while
 //!   fetching a token, sending, or reading) returns
 //!   [`UploadFailureKind::Stopped`] with the records accumulated so
@@ -81,13 +96,16 @@ use std::path::Path;
 use std::time::Duration;
 
 use chrono::{DateTime, Local, LocalResult, NaiveDateTime, TimeZone, Timelike};
-use reqwest::header::{CONTENT_TYPE, HeaderValue, LOCATION, RANGE};
+use reqwest::header::{
+    AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue, LOCATION, RANGE,
+};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::domain::{StatusInformation, StatusInformationType, Upload, Visibility};
 use crate::youtube::error::{HttpStatusError, YoutubeError};
+use crate::youtube::throttle::Throttle;
 use crate::youtube::playlists::build_get_url;
 use crate::youtube::token_cache::TokenService;
 
@@ -846,6 +864,648 @@ async fn query_resume_position_impl(
     }
 }
 
+/// Sequential chunk size for [`send_chunks`] (1 MiB).
+pub const CHUNK_SIZE: u64 = 1024 * 1024;
+
+/// C# `UploadResult` (`UploadResult.cs`): terminal upload outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UploadResult {
+    FailedWithoutDataSent,
+    FailedWithDataSent,
+    StoppedWithoutDataSent,
+    StoppedWithDataSent,
+    Finished,
+}
+
+/// Port of C# `getResult`: the `WithDataSent` variants require
+/// `final_bytes - initial_bytes > 1 MiB` strictly; `stopped`
+/// selects the stopped variants. A final behind the initial
+/// saturates to a zero delta (documented deviation from C#'s
+/// signed subtraction, which could only go negative through a
+/// stream-position regression).
+pub fn get_result(initial_bytes: u64, final_bytes: u64, stopped: bool) -> UploadResult {
+    if final_bytes.saturating_sub(initial_bytes) > CHUNK_SIZE {
+        if stopped {
+            UploadResult::StoppedWithDataSent
+        } else {
+            UploadResult::FailedWithDataSent
+        }
+    } else if stopped {
+        UploadResult::StoppedWithoutDataSent
+    } else {
+        UploadResult::FailedWithoutDataSent
+    }
+}
+
+/// Successful/terminal outcome of [`send_chunks`]: the engine
+/// appends `records` to the upload and applies `result` (mirroring
+/// how C# added records and returned `UploadResult` from
+/// `UploadAsync`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendOutcome {
+    pub result: UploadResult,
+    pub video_id: Option<String>,
+    /// Last server-confirmed byte offset (total when finished).
+    pub bytes_sent: u64,
+    pub records: Vec<StatusInformation>,
+}
+
+fn send_outcome(
+    result: UploadResult,
+    video_id: Option<String>,
+    bytes_sent: u64,
+    records: Vec<StatusInformation>,
+) -> SendOutcome {
+    SendOutcome {
+        result,
+        video_id,
+        bytes_sent,
+        records,
+    }
+}
+
+/// C# `ToString("N0")`: digit groups of three separated by commas.
+fn format_grouped(value: u64) -> String {
+    let digits = value.to_string();
+    let bytes = digits.as_bytes();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in bytes.iter().enumerate() {
+        if index > 0 && (bytes.len() - index) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(*digit as char);
+    }
+    out
+}
+
+/// One chunk PUT attempt, classified like the C# body-send catch
+/// arms (`UploadAsync` :310-382) plus the chunked-strategy
+/// outcomes (308 resync, completed, no-id).
+enum ChunkAttempt {
+    Completed(String),
+    /// Server-confirmed resume offset from a 308 answer.
+    Resume(u64),
+    /// 200/201 without a readable video id (C# BUG-17 path).
+    NoId,
+    Auth(YoutubeError),
+    Http(HttpStatusError),
+    /// Transport timeout (C# `TaskCanceledException` wrapping a
+    /// `TimeoutException`): ERR0021, distinct from user cancellation.
+    Timeout,
+    Generic(YoutubeError),
+    Stopped,
+}
+
+fn map_attempt_error(error: AttemptError) -> ChunkAttempt {
+    match error {
+        AttemptError::Auth(e) => ChunkAttempt::Auth(e),
+        AttemptError::Http(http) => ChunkAttempt::Http(http),
+        AttemptError::Generic(e) => ChunkAttempt::Generic(e),
+        AttemptError::Stopped => ChunkAttempt::Stopped,
+    }
+}
+
+/// Sends one chunk (or the finalizing empty PUT) on the upload
+/// client. The token fetch is the only standard-client step; the
+/// PUT itself mirrors C# `UploadClient` (infinite timeout, no
+/// redirects — 308 must reach the caller).
+#[allow(clippy::too_many_arguments)]
+async fn chunk_attempt(
+    token_service: &TokenService,
+    account_id: Uuid,
+    refresh_token: Option<&str>,
+    credentials: (&str, &str),
+    session_url: &reqwest::Url,
+    content_range: &str,
+    body: Vec<u8>,
+    file_length: u64,
+    cancel: &CancellationToken,
+) -> ChunkAttempt {
+    let access_token = match token_service
+        .ensure_access_token(account_id, refresh_token, credentials, cancel.clone())
+        .await
+    {
+        Ok(token) => token,
+        Err(e) => return map_attempt_error(classify(e)),
+    };
+    let bearer = match TokenService::bearer_header(&access_token) {
+        Ok(value) => value,
+        Err(e) => return ChunkAttempt::Generic(e),
+    };
+    let content_length = body.len();
+    let builder = token_service
+        .upload_client()
+        .request(reqwest::Method::PUT, session_url.clone())
+        .header(AUTHORIZATION, bearer)
+        .header("Content-Range", content_range)
+        .header(CONTENT_LENGTH, content_length.to_string())
+        .body(body);
+
+    let send = builder.send();
+    let response = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return ChunkAttempt::Stopped,
+        result = send => result,
+    };
+    let response = match response {
+        Ok(response) => response,
+        Err(e) if e.is_timeout() => return ChunkAttempt::Timeout,
+        Err(e) => return ChunkAttempt::Generic(YoutubeError::Transport(e.to_string())),
+    };
+
+    let status = response.status();
+    let headers = response.headers();
+    let range = header_string(headers, RANGE);
+    let reason = status.canonical_reason().unwrap_or_default().to_string();
+    let text = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return ChunkAttempt::Stopped,
+        result = response.text() => result,
+    };
+    let text = match text {
+        Ok(text) => text,
+        Err(e) if e.is_timeout() => return ChunkAttempt::Timeout,
+        Err(e) => return ChunkAttempt::Generic(YoutubeError::Transport(e.to_string())),
+    };
+
+    match status.as_u16() {
+        308 => {
+            let (_, bytes_sent, _) =
+                evaluate_resume(308, range.as_deref(), Some(&text), file_length);
+            ChunkAttempt::Resume(bytes_sent.min(file_length))
+        }
+        200 | 201 => {
+            let (result, _, video_id) =
+                evaluate_resume(status.as_u16(), None, Some(&text), file_length);
+            match result {
+                ResumeCheckResult::Completed => {
+                    ChunkAttempt::Completed(video_id.unwrap_or_default())
+                }
+                _ => ChunkAttempt::NoId,
+            }
+        }
+        other => ChunkAttempt::Http(HttpStatusError::new(
+            other,
+            reason,
+            Some(text),
+        )),
+    }
+}
+
+async fn read_chunk(
+    file: &mut tokio::fs::File,
+    offset: u64,
+    length: usize,
+) -> Result<Vec<u8>, String> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    file.seek(std::io::SeekFrom::Start(offset))
+        .await
+        .map_err(|e| format!("seek to {offset} failed: {e}"))?;
+    let mut buffer = vec![0u8; length];
+    file.read_exact(&mut buffer)
+        .await
+        .map_err(|e| format!("read at {offset} failed: {e}"))?;
+    Ok(buffer)
+}
+
+/// Sends the file at `file_path` to the resumable session
+/// `session_uri` in sequential 1 MiB PUTs, starting at
+/// `initial_bytes_sent`, and returns the terminal
+/// [`SendOutcome`]. `file_length` is the total file size (always
+/// known, so every chunk PUT carries `Content-Range`).
+/// `on_progress` is invoked per chunk with the server-confirmed
+/// offset, corrected by the `Range` header on a 308 resync.
+///
+/// Binding chunked strategy (plan deviation 5): every chunk PUT
+/// carries `Content-Range: bytes {start}-{end}/{total}` and
+/// `Content-Length` = chunk length (the C# single-PUT
+/// no-header-at-offset-0 special case does not apply). A 308
+/// resyncs the offset via [`evaluate_resume`] (Range end + 1;
+/// no/invalid Range resumes at 0 per the evaluator). 200/201 with
+/// a video id completes; 200/201 without an id resolves through
+/// the resume query ([`query_resume_position`]) and continues or
+/// finishes accordingly. Any other status, an auth failure, a
+/// timeout, or a transport failure consumes the retry budget
+/// (3 tries per server position, 5 s cancellable waits, budget
+/// reset when the server position changes, quota fails
+/// immediately) and resolves through the resume query with an
+/// INF0017 record, mirroring the C# retry loop. Before any
+/// offset reaches `file_length` the finalizing empty
+/// `bytes */{file_length}` PUT is sent. The pre-send
+/// [`Throttle`] check runs before every data chunk; cancellation
+/// is honoured between chunks and during every wait.
+///
+/// Documented deviations from the C# single-PUT loop: the 200/201
+/// no-id resume is resolved by one query and continued without
+/// C#'s extra 5 s wait + second query; a 308 that makes no
+/// progress counts against the retry budget instead of looping
+/// forever; local file open/read failures fail fast with a
+/// generic ERR0027 record (the engine pre-checks existence,
+/// C# ERR0020); the stopped `bytes_sent` is the last
+/// server-confirmed offset rather than C#'s stream position.
+#[allow(clippy::too_many_arguments)]
+pub async fn send_chunks(
+    token_service: &TokenService,
+    account_id: Uuid,
+    refresh_token: Option<&str>,
+    credentials: (&str, &str),
+    session_uri: &str,
+    file_path: &Path,
+    file_length: u64,
+    initial_bytes_sent: u64,
+    throttle: &Throttle,
+    cancel: CancellationToken,
+    on_progress: &mut (dyn FnMut(u64) + Send),
+) -> SendOutcome {
+    send_chunks_impl(
+        token_service,
+        account_id,
+        refresh_token,
+        credentials,
+        session_uri,
+        file_path,
+        file_length,
+        initial_bytes_sent,
+        throttle,
+        RETRY_DELAY,
+        cancel,
+        on_progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_chunks_impl(
+    token_service: &TokenService,
+    account_id: Uuid,
+    refresh_token: Option<&str>,
+    credentials: (&str, &str),
+    session_uri: &str,
+    file_path: &Path,
+    file_length: u64,
+    initial_bytes_sent: u64,
+    throttle: &Throttle,
+    retry_delay: Duration,
+    cancel: CancellationToken,
+    on_progress: &mut (dyn FnMut(u64) + Send),
+) -> SendOutcome {
+    let mut file = match tokio::fs::File::open(file_path).await {
+        Ok(file) => file,
+        Err(e) => {
+            let error = YoutubeError::Transport(format!("open {} failed: {e}", file_path.display()));
+            return send_outcome(
+                get_result(initial_bytes_sent, initial_bytes_sent, false),
+                None,
+                initial_bytes_sent,
+                vec![error.to_status_information(
+                    "ERR0027",
+                    &format!(
+                        "Upload failed with resume position {} try 1, current position {}.",
+                        format_grouped(initial_bytes_sent),
+                        format_grouped(initial_bytes_sent)
+                    ),
+                )],
+            );
+        }
+    };
+
+    let session_url = match reqwest::Url::parse(session_uri) {
+        Ok(url) => url,
+        Err(e) => {
+            let error = YoutubeError::Parse(format!("Invalid resumable session URI: {e}"));
+            return send_outcome(
+                get_result(initial_bytes_sent, initial_bytes_sent, false),
+                None,
+                initial_bytes_sent,
+                vec![error.to_status_information(
+                    "ERR0027",
+                    &format!(
+                        "Upload failed with resume position {} try 1, current position {}.",
+                        format_grouped(initial_bytes_sent),
+                        format_grouped(initial_bytes_sent)
+                    ),
+                )],
+            );
+        }
+    };
+
+    let mut records: Vec<StatusInformation> = Vec::new();
+    let mut offset = initial_bytes_sent;
+    let mut last_position = initial_bytes_sent;
+    let mut upload_try: u32 = 1;
+    let mut error = false;
+
+    loop {
+        if error {
+            if upload_try > 3 {
+                records.push(plain_status_information(
+                    "ERR0021",
+                    format!(
+                        "Upload not successful after 3 tries for resume position {last_position}."
+                    ),
+                ));
+                return send_outcome(
+                    get_result(initial_bytes_sent, offset, false),
+                    None,
+                    offset,
+                    records,
+                );
+            }
+            error = false;
+            if retry_wait(retry_delay, &cancel).await {
+                return send_outcome(
+                    get_result(initial_bytes_sent, offset, true),
+                    None,
+                    offset,
+                    records,
+                );
+            }
+            match query_resume_position_impl(
+                token_service,
+                account_id,
+                refresh_token,
+                credentials,
+                session_uri,
+                file_length,
+                retry_delay,
+                cancel.clone(),
+            )
+            .await
+            {
+                Ok(ResumeOutcome::Completed { video_id }) => {
+                    on_progress(file_length);
+                    return send_outcome(
+                        UploadResult::Finished,
+                        Some(video_id),
+                        file_length,
+                        records,
+                    );
+                }
+                Ok(ResumeOutcome::Resume { bytes_sent }) => {
+                    offset = bytes_sent.min(file_length);
+                    if offset != last_position {
+                        upload_try = 1;
+                        last_position = offset;
+                    }
+                    records.push(plain_status_information(
+                        "INF0017",
+                        format!(
+                            "Resumed upload on position {} try {}.",
+                            format_grouped(offset),
+                            upload_try
+                        ),
+                    ));
+                    on_progress(offset);
+                }
+                Err(failure) => {
+                    let stopped = failure.kind == UploadFailureKind::Stopped;
+                    records.extend(failure.records);
+                    return send_outcome(
+                        get_result(initial_bytes_sent, offset, stopped),
+                        None,
+                        offset,
+                        records,
+                    );
+                }
+            }
+        }
+
+        if cancel.is_cancelled() {
+            return send_outcome(
+                get_result(initial_bytes_sent, offset, true),
+                None,
+                offset,
+                records,
+            );
+        }
+
+        let finalizing = offset >= file_length;
+        let chunk_start = offset.min(file_length);
+        let (content_range, body) = if finalizing {
+            (format!("bytes */{file_length}"), Vec::new())
+        } else {
+            if throttle.wait_before_send(&cancel).await.is_err() {
+                return send_outcome(
+                    get_result(initial_bytes_sent, offset, true),
+                    None,
+                    offset,
+                    records,
+                );
+            }
+            let chunk_length = (file_length - offset).min(CHUNK_SIZE) as usize;
+            let body = match read_chunk(&mut file, offset, chunk_length).await {
+                Ok(body) => body,
+                Err(message) => {
+                    records.push(
+                        YoutubeError::Transport(message).to_status_information(
+                            "ERR0027",
+                            &format!(
+                                "Upload failed with resume position {} try {}, current position {}.",
+                                format_grouped(last_position),
+                                upload_try,
+                                format_grouped(offset)
+                            ),
+                        ),
+                    );
+                    return send_outcome(
+                        get_result(initial_bytes_sent, offset, false),
+                        None,
+                        offset,
+                        records,
+                    );
+                }
+            };
+            throttle.record(body.len() as u64);
+            let chunk_end = offset + body.len() as u64 - 1;
+            (
+                format!("bytes {offset}-{chunk_end}/{file_length}"),
+                body,
+            )
+        };
+
+        match chunk_attempt(
+            token_service,
+            account_id,
+            refresh_token,
+            credentials,
+            &session_url,
+            &content_range,
+            body,
+            file_length,
+            &cancel,
+        )
+        .await
+        {
+            ChunkAttempt::Completed(video_id) => {
+                on_progress(file_length);
+                return send_outcome(
+                    UploadResult::Finished,
+                    Some(video_id),
+                    file_length,
+                    records,
+                );
+            }
+            ChunkAttempt::Resume(server_offset) => {
+                let progressed = server_offset > chunk_start;
+                offset = server_offset;
+                if offset != last_position {
+                    upload_try = 1;
+                    last_position = offset;
+                }
+                on_progress(offset);
+                if !progressed {
+                    // A 308 acknowledging nothing new must not loop
+                    // forever: count it against the retry budget.
+                    upload_try += 1;
+                    if upload_try > 3 {
+                        records.push(plain_status_information(
+                            "ERR0021",
+                            format!(
+                                "Upload not successful after 3 tries for resume position {last_position}."
+                            ),
+                        ));
+                        return send_outcome(
+                            get_result(initial_bytes_sent, offset, false),
+                            None,
+                            offset,
+                            records,
+                        );
+                    }
+                }
+            }
+            ChunkAttempt::NoId => {
+                match query_resume_position_impl(
+                    token_service,
+                    account_id,
+                    refresh_token,
+                    credentials,
+                    session_uri,
+                    file_length,
+                    retry_delay,
+                    cancel.clone(),
+                )
+                .await
+                {
+                    Ok(ResumeOutcome::Completed { video_id }) => {
+                        on_progress(file_length);
+                        return send_outcome(
+                            UploadResult::Finished,
+                            Some(video_id),
+                            file_length,
+                            records,
+                        );
+                    }
+                    Ok(ResumeOutcome::Resume { bytes_sent }) => {
+                        records.push(plain_status_information(
+                            "ERR0027",
+                            format!(
+                                "Upload response contained no video id, resume position {} try {}.",
+                                format_grouped(chunk_start),
+                                upload_try
+                            ),
+                        ));
+                        offset = bytes_sent.min(file_length);
+                        if offset != last_position {
+                            upload_try = 1;
+                            last_position = offset;
+                        } else {
+                            upload_try += 1;
+                            if upload_try > 3 {
+                                records.push(plain_status_information(
+                                    "ERR0021",
+                                    format!(
+                                        "Upload not successful after 3 tries for resume position {last_position}."
+                                    ),
+                                ));
+                                return send_outcome(
+                                    get_result(initial_bytes_sent, offset, false),
+                                    None,
+                                    offset,
+                                    records,
+                                );
+                            }
+                        }
+                        records.push(plain_status_information(
+                            "INF0017",
+                            format!(
+                                "Resumed upload on position {} try {}.",
+                                format_grouped(offset),
+                                upload_try
+                            ),
+                        ));
+                        on_progress(offset);
+                    }
+                    Err(failure) => {
+                        let stopped = failure.kind == UploadFailureKind::Stopped;
+                        records.extend(failure.records);
+                        return send_outcome(
+                            get_result(initial_bytes_sent, offset, stopped),
+                            None,
+                            offset,
+                            records,
+                        );
+                    }
+                }
+            }
+            ChunkAttempt::Auth(e) => {
+                records.push(e.to_status_information("ERR0023", "Could not upload."));
+                error = true;
+                upload_try += 1;
+            }
+            ChunkAttempt::Http(http) => {
+                let quota = http.is_quota();
+                records.push(YoutubeError::Http(http).to_status_information(
+                    "ERR0024",
+                    &format!(
+                        "Upload failed with resume position {last_position} try {upload_try}, current position {offset}."
+                    ),
+                ));
+                if quota {
+                    return send_outcome(
+                        get_result(initial_bytes_sent, offset, false),
+                        None,
+                        offset,
+                        records,
+                    );
+                }
+                error = true;
+                upload_try += 1;
+            }
+            ChunkAttempt::Timeout => {
+                records.push(plain_status_information(
+                    "ERR0021",
+                    format!(
+                        "Timeout on upload resume position {last_position} try {upload_try}, current position {offset}."
+                    ),
+                ));
+                error = true;
+                upload_try += 1;
+            }
+            ChunkAttempt::Generic(e) => {
+                records.push(e.to_status_information(
+                    "ERR0027",
+                    &format!(
+                        "Upload failed with resume position {} try {}, current position {}.",
+                        format_grouped(last_position),
+                        upload_try,
+                        format_grouped(offset)
+                    ),
+                ));
+                error = true;
+                upload_try += 1;
+            }
+            ChunkAttempt::Stopped => {
+                return send_outcome(
+                    get_result(initial_bytes_sent, offset, true),
+                    None,
+                    offset,
+                    records,
+                );
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -853,7 +1513,7 @@ mod tests {
     use chrono::{NaiveDate, NaiveDateTime, TimeZone};
     use std::sync::Arc;
     use std::time::Duration;
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
     const ACCOUNT: &str = "8aa4ba25-5c5e-4206-86f1-9de211b34bd0";
@@ -1763,5 +2423,535 @@ mod tests {
         assert_eq!(failure.kind, UploadFailureKind::Stopped);
         assert!(failure.records.is_empty());
         assert_eq!(server.received_requests().await.unwrap().len(), 0);
+    }
+
+    // --- Chunked sender (Task 9) ---
+
+    const MIB: u64 = 1024 * 1024;
+
+    fn unlimited_throttle() -> crate::youtube::throttle::Throttle {
+        crate::youtube::throttle::Throttle::new(std::sync::Arc::new(
+            std::sync::atomic::AtomicU64::new(0),
+        ))
+    }
+
+    fn record_codes_of(outcome: &SendOutcome) -> Vec<String> {
+        outcome
+            .records
+            .iter()
+            .map(|record| record.code.clone())
+            .collect()
+    }
+
+    fn temp_file(total: usize) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("video.bin");
+        std::fs::write(&path, vec![7u8; total]).unwrap();
+        (dir, path)
+    }
+
+    async fn mount_range(server: &MockServer, range: &str, response: ResponseTemplate) {
+        Mock::given(method("PUT"))
+            .and(path(SESSION_PATH))
+            .and(header("content-range", range))
+            .respond_with(response)
+            .mount(server)
+            .await;
+    }
+
+    fn progress_collector() -> (
+        std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
+        impl FnMut(u64),
+    ) {
+        let progress = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cloned = std::sync::Arc::clone(&progress);
+        (
+            progress,
+            move |bytes_sent: u64| cloned.lock().unwrap().push(bytes_sent),
+        )
+    }
+
+    #[test]
+    fn get_result_delta_rule_strictly_greater_than_1mib() {
+        assert_eq!(get_result(0, 0, false), UploadResult::FailedWithoutDataSent);
+        assert_eq!(get_result(0, MIB, false), UploadResult::FailedWithoutDataSent);
+        assert_eq!(get_result(0, MIB + 1, false), UploadResult::FailedWithDataSent);
+        assert_eq!(get_result(0, 0, true), UploadResult::StoppedWithoutDataSent);
+        assert_eq!(get_result(0, MIB, true), UploadResult::StoppedWithoutDataSent);
+        assert_eq!(get_result(0, MIB + 1, true), UploadResult::StoppedWithDataSent);
+        // Final behind initial saturates to the without-data variants.
+        assert_eq!(
+            get_result(5 * MIB, 4 * MIB, true),
+            UploadResult::StoppedWithoutDataSent
+        );
+        assert_eq!(
+            get_result(5 * MIB, 4 * MIB, false),
+            UploadResult::FailedWithoutDataSent
+        );
+    }
+
+    #[tokio::test]
+    async fn send_happy_path_three_chunks_308s_then_complete() {
+        let server = token_server().await;
+        let total = 3 * MIB;
+        mount_range(
+            &server,
+            "bytes 0-1048575/3145728",
+            ResponseTemplate::new(308).insert_header("range", "bytes=0-1048575"),
+        )
+        .await;
+        mount_range(
+            &server,
+            "bytes 1048576-2097151/3145728",
+            ResponseTemplate::new(308).insert_header("range", "bytes=0-2097151"),
+        )
+        .await;
+        mount_range(
+            &server,
+            "bytes 2097152-3145727/3145728",
+            ResponseTemplate::new(201)
+                .set_body_json(serde_json::json!({"id": "vid-happy"})),
+        )
+        .await;
+        let service = token_service(&server);
+        let (_dir, path) = temp_file(total as usize);
+        let throttle = unlimited_throttle();
+        let (progress, mut on_progress) = progress_collector();
+
+        let outcome = send_chunks_impl(
+            &service,
+            account_id(),
+            Some("test-refresh-token"),
+            CREDS,
+            &session_uri(&server),
+            &path,
+            total,
+            0,
+            &throttle,
+            Duration::from_millis(1),
+            CancellationToken::new(),
+            &mut on_progress,
+        )
+        .await;
+
+        assert_eq!(outcome.result, UploadResult::Finished);
+        assert_eq!(outcome.video_id.as_deref(), Some("vid-happy"));
+        assert_eq!(outcome.bytes_sent, total);
+        assert!(outcome.records.is_empty(), "{:?}", outcome.records);
+        assert_eq!(*progress.lock().unwrap(), vec![MIB, 2 * MIB, total]);
+        let requests = requests_to(&server, SESSION_PATH).await;
+        assert_eq!(requests.len(), 3);
+        let ranges: Vec<Option<String>> = requests
+            .iter()
+            .map(|r| header_value(r, "content-range"))
+            .collect();
+        assert_eq!(
+            ranges,
+            vec![
+                Some("bytes 0-1048575/3145728".to_string()),
+                Some("bytes 1048576-2097151/3145728".to_string()),
+                Some("bytes 2097152-3145727/3145728".to_string()),
+            ]
+        );
+        for request in &requests {
+            assert_eq!(
+                header_value(request, "content-length").as_deref(),
+                Some("1048576")
+            );
+            assert_eq!(request.body.len() as u64, MIB);
+            assert_eq!(
+                header_value(request, "authorization").as_deref(),
+                Some("Bearer ya29.upload-token")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn send_partial_chunk_resync_next_put_starts_at_range_end_plus_one() {
+        let server = token_server().await;
+        let total = 2 * MIB;
+        mount_range(
+            &server,
+            "bytes 0-1048575/2097152",
+            ResponseTemplate::new(308).insert_header("range", "bytes=0-999"),
+        )
+        .await;
+        mount_range(
+            &server,
+            "bytes 1000-1049575/2097152",
+            ResponseTemplate::new(308).insert_header("range", "bytes=0-1049575"),
+        )
+        .await;
+        mount_range(
+            &server,
+            "bytes 1049576-2097151/2097152",
+            ResponseTemplate::new(201)
+                .set_body_json(serde_json::json!({"id": "vid-partial"})),
+        )
+        .await;
+        let service = token_service(&server);
+        let (_dir, path) = temp_file(total as usize);
+        let throttle = unlimited_throttle();
+        let (progress, mut on_progress) = progress_collector();
+
+        let outcome = send_chunks_impl(
+            &service,
+            account_id(),
+            Some("test-refresh-token"),
+            CREDS,
+            &session_uri(&server),
+            &path,
+            total,
+            0,
+            &throttle,
+            Duration::from_millis(1),
+            CancellationToken::new(),
+            &mut on_progress,
+        )
+        .await;
+
+        assert_eq!(outcome.result, UploadResult::Finished);
+        assert_eq!(outcome.video_id.as_deref(), Some("vid-partial"));
+        assert_eq!(
+            *progress.lock().unwrap(),
+            vec![1000, 1049576, total],
+            "progress must be corrected by the server Range on resync"
+        );
+        let requests = requests_to(&server, SESSION_PATH).await;
+        let ranges: Vec<Option<String>> = requests
+            .iter()
+            .map(|r| header_value(r, "content-range"))
+            .collect();
+        assert_eq!(
+            ranges,
+            vec![
+                Some("bytes 0-1048575/2097152".to_string()),
+                Some("bytes 1000-1049575/2097152".to_string()),
+                Some("bytes 1049576-2097151/2097152".to_string()),
+            ]
+        );
+        assert_eq!(
+            header_value(&requests[1], "content-length").as_deref(),
+            Some("1048576")
+        );
+        assert!(requests[1].body.starts_with(&[7u8; 16]));
+    }
+
+    #[tokio::test]
+    async fn send_ok200_without_id_queries_resume_then_completes() {
+        let server = token_server().await;
+        let total = 2 * MIB;
+        mount_range(
+            &server,
+            "bytes 0-1048575/2097152",
+            ResponseTemplate::new(200).set_body_string("{}"),
+        )
+        .await;
+        mount_range(
+            &server,
+            "bytes */2097152",
+            ResponseTemplate::new(308).insert_header("range", "bytes=0-1048575"),
+        )
+        .await;
+        mount_range(
+            &server,
+            "bytes 1048576-2097151/2097152",
+            ResponseTemplate::new(201)
+                .set_body_json(serde_json::json!({"id": "vid-resumed"})),
+        )
+        .await;
+        let service = token_service(&server);
+        let (_dir, path) = temp_file(total as usize);
+        let throttle = unlimited_throttle();
+        let (progress, mut on_progress) = progress_collector();
+
+        let outcome = send_chunks_impl(
+            &service,
+            account_id(),
+            Some("test-refresh-token"),
+            CREDS,
+            &session_uri(&server),
+            &path,
+            total,
+            0,
+            &throttle,
+            Duration::from_millis(1),
+            CancellationToken::new(),
+            &mut on_progress,
+        )
+        .await;
+
+        assert_eq!(outcome.result, UploadResult::Finished);
+        assert_eq!(outcome.video_id.as_deref(), Some("vid-resumed"));
+        assert_eq!(
+            record_codes_of(&outcome),
+            vec!["ERR0027".to_string(), "INF0017".to_string()]
+        );
+        assert_eq!(*progress.lock().unwrap(), vec![MIB, total]);
+        let requests = requests_to(&server, SESSION_PATH).await;
+        let ranges: Vec<Option<String>> = requests
+            .iter()
+            .map(|r| header_value(r, "content-range"))
+            .collect();
+        assert_eq!(
+            ranges,
+            vec![
+                Some("bytes 0-1048575/2097152".to_string()),
+                Some("bytes */2097152".to_string()),
+                Some("bytes 1048576-2097151/2097152".to_string()),
+            ],
+            "order must be chunk, resume query, resumed chunk"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_quota_mid_send_stops_immediately_with_records() {
+        let server = token_server().await;
+        let total = 2 * MIB;
+        mount_range(
+            &server,
+            "bytes 0-1048575/2097152",
+            ResponseTemplate::new(308).insert_header("range", "bytes=0-1048575"),
+        )
+        .await;
+        mount_range(
+            &server,
+            "bytes 1048576-2097151/2097152",
+            ResponseTemplate::new(403).set_body_string(QUOTA_BODY),
+        )
+        .await;
+        let service = token_service(&server);
+        let (_dir, path) = temp_file(total as usize);
+        let throttle = unlimited_throttle();
+        let (_progress, mut on_progress) = progress_collector();
+
+        let outcome = send_chunks_impl(
+            &service,
+            account_id(),
+            Some("test-refresh-token"),
+            CREDS,
+            &session_uri(&server),
+            &path,
+            total,
+            0,
+            &throttle,
+            Duration::from_millis(1),
+            CancellationToken::new(),
+            &mut on_progress,
+        )
+        .await;
+
+        // Delta is exactly 1 MiB, not strictly greater: without-data variant.
+        assert_eq!(outcome.result, UploadResult::FailedWithoutDataSent);
+        assert_eq!(outcome.bytes_sent, MIB);
+        assert_eq!(record_codes_of(&outcome), vec!["ERR0024".to_string()]);
+        assert!(
+            outcome.records[0].is_quota_error(),
+            "{}",
+            outcome.records[0].message
+        );
+        assert_eq!(requests_to(&server, SESSION_PATH).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn send_http500_retries_with_resume_query_then_exhausts() {
+        let server = token_server().await;
+        mount_range(
+            &server,
+            "bytes 0-999/1000",
+            ResponseTemplate::new(500).set_body_string("boom"),
+        )
+        .await;
+        mount_range(
+            &server,
+            "bytes */1000",
+            ResponseTemplate::new(308),
+        )
+        .await;
+        let service = token_service(&server);
+        let (_dir, path) = temp_file(1000);
+        let throttle = unlimited_throttle();
+        let (_progress, mut on_progress) = progress_collector();
+
+        let outcome = send_chunks_impl(
+            &service,
+            account_id(),
+            Some("test-refresh-token"),
+            CREDS,
+            &session_uri(&server),
+            &path,
+            1000,
+            0,
+            &throttle,
+            Duration::from_millis(1),
+            CancellationToken::new(),
+            &mut on_progress,
+        )
+        .await;
+
+        assert_eq!(outcome.result, UploadResult::FailedWithoutDataSent);
+        assert_eq!(
+            record_codes_of(&outcome),
+            vec![
+                "ERR0024".to_string(),
+                "INF0017".to_string(),
+                "ERR0024".to_string(),
+                "INF0017".to_string(),
+                "ERR0024".to_string(),
+                "ERR0021".to_string(),
+            ]
+        );
+        assert_eq!(
+            outcome.records[5].message,
+            "Upload not successful after 3 tries for resume position 0."
+        );
+        let requests = requests_to(&server, SESSION_PATH).await;
+        assert_eq!(requests.len(), 5, "3 chunk sends + 2 resume queries");
+    }
+
+    #[tokio::test]
+    async fn send_auth_failure_records_err0023_then_failed_query() {
+        let server = failing_token_server().await;
+        let service = token_service(&server);
+        let (_dir, path) = temp_file(1000);
+        let throttle = unlimited_throttle();
+        let (_progress, mut on_progress) = progress_collector();
+
+        let outcome = send_chunks_impl(
+            &service,
+            account_id(),
+            Some("test-refresh-token"),
+            CREDS,
+            &session_uri(&server),
+            &path,
+            1000,
+            0,
+            &throttle,
+            Duration::from_millis(1),
+            CancellationToken::new(),
+            &mut on_progress,
+        )
+        .await;
+
+        assert_eq!(outcome.result, UploadResult::FailedWithoutDataSent);
+        assert_eq!(
+            record_codes_of(&outcome),
+            vec![
+                "ERR0023".to_string(),
+                "ERR0025".to_string(),
+                "ERR0025".to_string(),
+                "ERR0025".to_string(),
+                "ERR0022".to_string(),
+            ]
+        );
+        assert!(
+            outcome.records[0].is_authentication_error(),
+            "{}",
+            outcome.records[0].message
+        );
+        assert_eq!(requests_to(&server, SESSION_PATH).await.len(), 0);
+        assert_eq!(requests_to(&server, "/token").await.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn send_cancel_during_throttle_wait_stopped_no_further_requests() {
+        let server = token_server().await;
+        let service = std::sync::Arc::new(token_service(&server));
+        let (_dir, path) = temp_file((2 * MIB) as usize);
+        // Tiny limit plus primed history: the first pre-send check
+        // computes a capped 2 s wait, so cancellation lands inside it.
+        let limit = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1024));
+        let throttle = std::sync::Arc::new(crate::youtube::throttle::Throttle::new(
+            std::sync::Arc::clone(&limit),
+        ));
+        let now = std::time::Instant::now();
+        throttle.record_at(now + Duration::from_millis(200), MIB);
+        throttle.record_at(now + Duration::from_millis(300), MIB);
+
+        let session = session_uri(&server);
+        let cancel = CancellationToken::new();
+        let spawned_cancel = cancel.clone();
+        let (progress, mut on_progress) = progress_collector();
+        let spawned_throttle = std::sync::Arc::clone(&throttle);
+        let spawned_path = path.clone();
+        let handle = tokio::spawn(async move {
+            send_chunks_impl(
+                &service,
+                account_id(),
+                Some("test-refresh-token"),
+                CREDS,
+                &session,
+                &spawned_path,
+                2 * MIB,
+                0,
+                &spawned_throttle,
+                Duration::from_secs(30),
+                spawned_cancel,
+                &mut on_progress,
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        cancel.cancel();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("cancelled throttle wait must return promptly")
+            .expect("spawned sender must not panic");
+        assert_eq!(outcome.result, UploadResult::StoppedWithoutDataSent);
+        assert!(outcome.records.is_empty(), "{:?}", outcome.records);
+        assert!(progress.lock().unwrap().is_empty());
+        assert_eq!(requests_to(&server, SESSION_PATH).await.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn send_finalizing_empty_put_when_offset_equals_total() {
+        let server = token_server().await;
+        let total = 2 * MIB;
+        mount_range(
+            &server,
+            "bytes */2097152",
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"id": "vid-final"})),
+        )
+        .await;
+        let service = token_service(&server);
+        let (_dir, path) = temp_file(total as usize);
+        let throttle = unlimited_throttle();
+        let (progress, mut on_progress) = progress_collector();
+
+        let outcome = send_chunks_impl(
+            &service,
+            account_id(),
+            Some("test-refresh-token"),
+            CREDS,
+            &session_uri(&server),
+            &path,
+            total,
+            total,
+            &throttle,
+            Duration::from_millis(1),
+            CancellationToken::new(),
+            &mut on_progress,
+        )
+        .await;
+
+        assert_eq!(outcome.result, UploadResult::Finished);
+        assert_eq!(outcome.video_id.as_deref(), Some("vid-final"));
+        assert_eq!(outcome.bytes_sent, total);
+        assert!(outcome.records.is_empty(), "{:?}", outcome.records);
+        assert_eq!(*progress.lock().unwrap(), vec![total]);
+        let requests = requests_to(&server, SESSION_PATH).await;
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            header_value(&requests[0], "content-range").as_deref(),
+            Some("bytes */2097152")
+        );
+        assert!(requests[0].body.is_empty());
+        assert_eq!(
+            header_value(&requests[0], "content-length").as_deref(),
+            Some("0")
+        );
     }
 }
