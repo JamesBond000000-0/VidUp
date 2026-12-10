@@ -487,7 +487,10 @@ function LanguageFilterSettings(props: {
                 <input
                   type="checkbox"
                   checked={culture.selected}
-                  disabled={pendingName === culture.name}
+                  // Any in-flight patch disables all toggles: the next
+                  // filter is built from the current settings snapshot,
+                  // so a rapid second toggle would lose the first (Task 9).
+                  disabled={pendingName !== null}
                   onChange={() => void toggle(culture)}
                 />
                 <span dir="auto">

@@ -6,6 +6,7 @@ import {
   POST_UPLOAD_ACTIONS,
   appStatusLabel,
   clampMaxUploadKbps,
+  errorMessage,
   formatThousands,
   idleStats,
   kbpsFromAppliedBytesPerSecond,
@@ -24,12 +25,6 @@ import type {
   UploaderResultDto,
   Uuid,
 } from "../types";
-
-function errorMessage(error: unknown): string {
-  if (typeof error === "string") return error;
-  if (error instanceof Error) return error.message;
-  return String(error);
-}
 
 // ---------------------------------------------------------------------------
 // Max upload kbps (500ms debounce; clamps mirrored from `clamp_max_upload_kbps`)
@@ -56,7 +51,7 @@ function MaxUploadKbpsField({ networkPackageSizeInBytes, onError }: { networkPac
       const kbps = parseKbpsInput(next);
       void api
         .setMaxUploadKbps(kbps)
-        .catch((error: unknown) => onError(errorMessage(error)));
+        .catch((error: unknown) => onError(`Could not set maximum upload speed. ${errorMessage(error)}`));
     }, 500);
   }
 
@@ -90,9 +85,21 @@ function MaxUploadKbpsField({ networkPackageSizeInBytes, onError }: { networkPac
 function PostponeProcessNameField({ value, onPersist, }: { value: string; onPersist: (name: string) => void }) {
   const [raw, setRaw] = useState(value);
   const timer = useRef<number | null>(null);
+  const rawRef = useRef(value);
+  const lastServerRef = useRef(value);
+  const lastPersistedRef = useRef<string | null>(null);
 
+  // Adopt external changes only when the draft is untouched or is
+  // exactly what was last persisted; otherwise a slow persist
+  // response would overwrite newer typing (Task 9).
   useEffect(() => {
-    setRaw(value);
+    const current = rawRef.current;
+    if (current === lastServerRef.current || current === lastPersistedRef.current) {
+      lastPersistedRef.current = null;
+      rawRef.current = value;
+      setRaw(value);
+    }
+    lastServerRef.current = value;
   }, [value]);
 
   useEffect(() => {
@@ -102,9 +109,13 @@ function PostponeProcessNameField({ value, onPersist, }: { value: string; onPers
   }, []);
 
   function schedule(next: string) {
+    rawRef.current = next;
     setRaw(next);
     if (timer.current !== null) window.clearTimeout(timer.current);
-    timer.current = window.setTimeout(() => onPersist(next), 500);
+    timer.current = window.setTimeout(() => {
+      lastPersistedRef.current = next;
+      onPersist(next);
+    }, 500);
   }
 
   return (

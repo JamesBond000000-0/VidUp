@@ -55,6 +55,7 @@ export function KebabMenu({ label, items, onSelect }: KebabMenuProps) {
         ref={triggerRef}
         className="icon-btn upload-kebab-trigger"
         aria-label={label}
+        aria-expanded={open}
         title={label}
         onClick={(event) => {
           event.preventDefault();
@@ -75,6 +76,10 @@ export function KebabMenu({ label, items, onSelect }: KebabMenuProps) {
               onClick={() => {
                 setOpen(false);
                 onSelect(item.key);
+                // Closing hides the focused item; return focus to the
+                // trigger (a dialog opened by onSelect reclaims focus
+                // in its own open effect) (Task 9).
+                triggerRef.current?.focus();
               }}
             >
               {item.label}

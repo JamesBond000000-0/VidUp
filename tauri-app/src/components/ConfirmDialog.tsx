@@ -18,6 +18,10 @@ export interface ConfirmDialogProps {
  * background inert, Escape cancels, focus returns to the trigger.
  * C# `ConfirmControl` parity: title + body + ACCEPT/CANCEL; here
  * verb-first labels, `showCancel` mirrors C# `showCancelButton`.
+ * On open, focus lands on Cancel for danger dialogs (so Enter/Space
+ * can never fire the destructive action by default) and on Confirm
+ * otherwise; the browser otherwise focuses the first button in DOM
+ * order, which is the destructive one (measured Task 9).
  */
 export function ConfirmDialog({
   open,
@@ -31,6 +35,8 @@ export function ConfirmDialog({
   onCancel,
 }: ConfirmDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const confirmRef = useRef<HTMLButtonElement>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
   const id = useId();
   const titleId = `${id}-title`;
   const bodyId = `${id}-body`;
@@ -40,10 +46,12 @@ export function ConfirmDialog({
     if (!dialog) return;
     if (open) {
       if (!dialog.open) dialog.showModal();
+      const target = danger && showCancel ? cancelRef.current : confirmRef.current;
+      target?.focus();
     } else if (dialog.open) {
       dialog.close();
     }
-  }, [open]);
+  }, [open, danger, showCancel]);
 
   return (
     <dialog
@@ -65,13 +73,14 @@ export function ConfirmDialog({
       <div className="dialog-actions">
         <button
           type="button"
+          ref={confirmRef}
           className={danger ? "btn btn-danger" : "btn btn-primary"}
           onClick={onConfirm}
         >
           {confirmLabel}
         </button>
         {showCancel ? (
-          <button type="button" className="btn btn-secondary" onClick={onCancel}>
+          <button type="button" ref={cancelRef} className="btn btn-secondary" onClick={onCancel}>
             {cancelLabel}
           </button>
         ) : null}

@@ -261,18 +261,64 @@ export function TemplateScreen(props: {
     [enqueue, onError, onReplaceTemplate, template],
   );
 
+  // Whole-object patches must build on the latest *intended* object,
+  // not the render-time DTO: rapid sequential edits queue behind the
+  // first save and would otherwise lose it (Task 9). The shadow is
+  // updated synchronously at commit time and re-adopts the server
+  // value once no commit is ahead of it.
+  const automationShadowRef = useRef<{ guid: Uuid; value: AutomationSettingsView } | null>(null);
+  const automationSeenRef = useRef<AutomationSettingsView | null>(null);
+  const serverAutomation = template?.automation_settings ?? null;
+  useEffect(() => {
+    const shadow = automationShadowRef.current;
+    if (shadow && template && shadow.guid === template.guid) {
+      if (JSON.stringify(shadow.value) === JSON.stringify(automationSeenRef.current)) {
+        automationShadowRef.current = { guid: template.guid, value: serverAutomation ?? DEFAULT_AUTOMATION_SETTINGS };
+      }
+    }
+    automationSeenRef.current = serverAutomation;
+  }, [serverAutomation, template]);
+
   const commitAutomation = useCallback(
     (partial: Partial<AutomationSettingsView>) => {
       if (!template) return;
-      const current = template.automation_settings ?? DEFAULT_AUTOMATION_SETTINGS;
-      patchTemplate({ automation_settings: { ...current, ...partial } });
+      const shadow = automationShadowRef.current;
+      const base =
+        shadow && shadow.guid === template.guid
+          ? shadow.value
+          : (template.automation_settings ?? DEFAULT_AUTOMATION_SETTINGS);
+      const next = { ...base, ...partial };
+      automationShadowRef.current = { guid: template.guid, value: next };
+      patchTemplate({ automation_settings: next });
     },
     [patchTemplate, template],
   );
 
+  const scheduleShadowRef = useRef<{ guid: Uuid; value: Schedule } | null>(null);
+  const scheduleSeenRef = useRef<Schedule | null>(null);
+  const serverSchedule = template?.publish_at_schedule ?? null;
+  useEffect(() => {
+    const shadow = scheduleShadowRef.current;
+    if (shadow && template && shadow.guid === template.guid && serverSchedule) {
+      if (JSON.stringify(shadow.value) === JSON.stringify(scheduleSeenRef.current)) {
+        scheduleShadowRef.current = { guid: template.guid, value: serverSchedule };
+      }
+    }
+    scheduleSeenRef.current = serverSchedule;
+  }, [serverSchedule, template]);
+
   const commitSchedule = useCallback(
-    (next: Schedule) => patchTemplate({ publish_at_schedule: next }),
-    [patchTemplate],
+    (partial: Partial<Schedule>) => {
+      if (!template) return;
+      const shadow = scheduleShadowRef.current;
+      const base =
+        shadow && shadow.guid === template.guid ? shadow.value : template.publish_at_schedule;
+      if (!base) return;
+      const next = { ...base, ...partial };
+      scheduleShadowRef.current = { guid: template.guid, value: next };
+      patchTemplate({ publish_at_schedule: next });
+    },
+    [patchTemplate, template],
   );
 
   // --- debounced text fields (500ms, C# Delay=500) ---
@@ -748,7 +794,7 @@ export function TemplateScreen(props: {
                     label="Schedule frequency"
                     value={schedule.scheduleFrequency}
                     onChange={(value) =>
-                      commitSchedule({ ...schedule, scheduleFrequency: value as ScheduleFrequency })
+                      commitSchedule({ scheduleFrequency: value as ScheduleFrequency })
                     }
                     options={(Object.keys(SCHEDULE_FREQUENCY_LABELS) as ScheduleFrequency[]).map((key) => ({
                       value: key,
@@ -782,7 +828,7 @@ export function TemplateScreen(props: {
                       onChange={(event) => {
                         const date = event.currentTarget.value;
                         if (!date) return;
-                        commitSchedule({ ...schedule, startDate: `${date}${schedule.startDate.slice(10) || "T00:00:00"}` });
+                        commitSchedule({ startDate: `${date}${schedule.startDate.slice(10) || "T00:00:00"}` });
                       }}
                     />
                   </div>
@@ -814,7 +860,6 @@ export function TemplateScreen(props: {
                           const date = event.currentTarget.value;
                           if (!date) return;
                           commitSchedule({
-                            ...schedule,
                             specificDateDateTime: `${date}${schedule.specificDateDateTime.slice(10) || "T00:00:00"}`,
                           });
                         }}
@@ -833,7 +878,6 @@ export function TemplateScreen(props: {
                           const time = event.currentTarget.value;
                           if (!time) return;
                           commitSchedule({
-                            ...schedule,
                             specificDateDateTime: `${naiveDateTimeDate(schedule.specificDateDateTime)}T${scheduleTimeWithSeconds(schedule.specificDateDateTime.slice(11), time)}`,
                           });
                         }}
@@ -848,7 +892,7 @@ export function TemplateScreen(props: {
                       id={`${baseId}-sched-daily-freq`}
                       label="Every N days"
                       value={schedule.dailyDayFrequency}
-                      onCommit={(value) => commitSchedule({ ...schedule, dailyDayFrequency: value })}
+                      onCommit={(value) => commitSchedule({ dailyDayFrequency: value })}
                     />
                     <div className="field">
                       <label className="field-label" htmlFor={`${baseId}-sched-daily-time`}>
@@ -861,7 +905,7 @@ export function TemplateScreen(props: {
                         value={schedule.dailyDefaultTime.slice(0, 5)}
                         onChange={(event) => {
                           const time = event.currentTarget.value;
-                          if (time) commitSchedule({ ...schedule, dailyDefaultTime: scheduleTimeWithSeconds(schedule.dailyDefaultTime, time) });
+                          if (time) commitSchedule({ dailyDefaultTime: scheduleTimeWithSeconds(schedule.dailyDefaultTime, time) });
                         }}
                       />
                     </div>
@@ -874,7 +918,7 @@ export function TemplateScreen(props: {
                       id={`${baseId}-sched-weekly-freq`}
                       label="Every N weeks"
                       value={schedule.weeklyWeekFrequency}
-                      onCommit={(value) => commitSchedule({ ...schedule, weeklyWeekFrequency: value })}
+                      onCommit={(value) => commitSchedule({ weeklyWeekFrequency: value })}
                     />
                     <div className="field">
                       <label className="field-label" htmlFor={`${baseId}-sched-weekly-time`}>
@@ -887,7 +931,7 @@ export function TemplateScreen(props: {
                         value={schedule.weeklyDefaultTime.slice(0, 5)}
                         onChange={(event) => {
                           const time = event.currentTarget.value;
-                          if (time) commitSchedule({ ...schedule, weeklyDefaultTime: scheduleTimeWithSeconds(schedule.weeklyDefaultTime, time) });
+                          if (time) commitSchedule({ weeklyDefaultTime: scheduleTimeWithSeconds(schedule.weeklyDefaultTime, time) });
                         }}
                       />
                     </div>
@@ -901,7 +945,7 @@ export function TemplateScreen(props: {
                         id={`${baseId}-sched-monthly-freq`}
                         label="Every N months"
                         value={schedule.monthlyMonthFrequency}
-                        onCommit={(value) => commitSchedule({ ...schedule, monthlyMonthFrequency: value })}
+                        onCommit={(value) => commitSchedule({ monthlyMonthFrequency: value })}
                       />
                       <div className="field">
                         <label className="field-label" htmlFor={`${baseId}-sched-monthly-time`}>
@@ -914,7 +958,7 @@ export function TemplateScreen(props: {
                           value={schedule.monthlyDefaultTime.slice(0, 5)}
                           onChange={(event) => {
                             const time = event.currentTarget.value;
-                            if (time) commitSchedule({ ...schedule, monthlyDefaultTime: scheduleTimeWithSeconds(schedule.monthlyDefaultTime, time) });
+                            if (time) commitSchedule({ monthlyDefaultTime: scheduleTimeWithSeconds(schedule.monthlyDefaultTime, time) });
                           }}
                         />
                       </div>
@@ -924,7 +968,7 @@ export function TemplateScreen(props: {
                         type="checkbox"
                         checked={schedule.monthlyMonthDateBased}
                         onChange={(event) =>
-                          commitSchedule({ ...schedule, monthlyMonthDateBased: event.currentTarget.checked })
+                          commitSchedule({ monthlyMonthDateBased: event.currentTarget.checked })
                         }
                       />
                       <span>Date based (days of month)</span>

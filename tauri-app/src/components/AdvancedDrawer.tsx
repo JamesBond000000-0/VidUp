@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ChevronDown, X } from "lucide-react";
 
 import * as api from "../api";
@@ -13,6 +13,7 @@ import {
   confirmResetAttributeMessage,
   confirmResetStatusMessage,
   deleteSideNeedsConfirm,
+  errorMessage,
   type AccountFilter,
 } from "../logic";
 import type {
@@ -41,16 +42,6 @@ export interface AdvancedDrawerProps {
   onInfo?: (message: string) => void;
   /** Re-fetch state after a bulk command. */
   onRefresh: () => Promise<void>;
-}
-
-function errorMessage(error: unknown): string {
-  if (typeof error === "string") return error;
-  if (error instanceof Error) return error.message;
-  try {
-    return JSON.stringify(error);
-  } catch {
-    return String(error);
-  }
 }
 
 interface ConfirmState {
@@ -143,15 +134,30 @@ export function AdvancedDrawer({
     setResetAttributeTemplate("All");
   }, [accountFilter]);
 
+  const closeRef = useRef<HTMLButtonElement>(null);
+
+  // The drawer mounts only while open: move focus into it on open
+  // (measured: focus previously stayed on <body>) and return focus
+  // to the ribbon toggle when closed from inside the drawer.
+  useEffect(() => {
+    if (open) closeRef.current?.focus();
+  }, [open]);
+
+  function handleClose() {
+    onClose();
+    document.getElementById("ribbon-advanced-options")?.focus();
+  }
+
   useEffect(() => {
     if (!open) return;
     function onKeyDown(event: KeyboardEvent) {
       if (event.key !== "Escape") return;
       if (confirm !== null) return; // ConfirmDialog handles Escape itself
-      onClose();
+      handleClose();
     }
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, onClose, confirm]);
 
   if (!open) return null;
@@ -163,7 +169,7 @@ export function AdvancedDrawer({
       await onRefresh();
       if (successMessage) onInfo?.(successMessage);
     } catch (error) {
-      onError(errorMessage(error));
+      onError(`Could not complete this action. ${errorMessage(error)}`);
     } finally {
       setBusy(false);
     }
@@ -183,7 +189,7 @@ export function AdvancedDrawer({
     };
     if (deleteSideNeedsConfirm(deleteStatus)) {
       setConfirm({
-        title: "Confirmation",
+        title: "Remove uploads?",
         message: confirmDeleteMessage(templates, deleteTemplate, deleteStatus),
         confirmLabel: "Remove uploads",
         danger: true,
@@ -202,7 +208,7 @@ export function AdvancedDrawer({
       reset_to_status: resetToStatus,
     };
     setConfirm({
-      title: "Confirmation",
+      title: "Reset upload status?",
       message: confirmResetStatusMessage(templates, resetWithTemplate, resetWithStatus, resetToStatus),
       confirmLabel: "Reset status",
       danger: false,
@@ -217,7 +223,7 @@ export function AdvancedDrawer({
       account_filter: accountFilter,
     };
     setConfirm({
-      title: "Confirmation",
+      title: "Reset attributes?",
       message: confirmResetAttributeMessage(templates, resetAttributeTemplate, resetAttribute),
       confirmLabel: "Reset attributes",
       danger: false,
@@ -230,7 +236,7 @@ export function AdvancedDrawer({
       <aside className="drawer" aria-label="Advanced options">
         <div className="drawer-header">
           <h2 className="drawer-title">Advanced</h2>
-          <button type="button" className="icon-btn" aria-label="Close advanced menu" title="Close advanced menu." onClick={onClose}>
+          <button type="button" ref={closeRef} className="icon-btn" aria-label="Close advanced menu" title="Close advanced menu." onClick={handleClose}>
             <X aria-hidden="true" strokeWidth={1.5} size={18} />
           </button>
         </div>
@@ -246,7 +252,7 @@ export function AdvancedDrawer({
                   className="expander-trigger"
                   id={triggerId}
                   aria-expanded={isExpanded}
-                  aria-controls={panelId}
+                  aria-controls={isExpanded ? panelId : undefined}
                   onClick={() => setExpanded(isExpanded ? null : index)}
                 >
                   <span>{expander.title}</span>

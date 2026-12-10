@@ -82,7 +82,7 @@ export interface UploadCardProps {
 // Banner image (get_render_image blob; object URL revoked on replace/unmount)
 // ---------------------------------------------------------------------------
 
-function useUploadBanner(upload: UploadView): string | null {
+function useUploadBanner(upload: UploadView, templateImagePath: string | null): string | null {
   const [url, setUrl] = useState<string | null>(null);
   const urlRef = useRef<string | null>(null);
 
@@ -92,6 +92,8 @@ function useUploadBanner(upload: UploadView): string | null {
     setUrl(next);
   }, []);
 
+  // Template image path is a dependency so editing the template's
+  // banner re-renders this card's banner (Task 7 minor, Task 9 fix).
   useEffect(() => {
     let cancelled = false;
     api
@@ -106,7 +108,7 @@ function useUploadBanner(upload: UploadView): string | null {
     return () => {
       cancelled = true;
     };
-  }, [upload.guid, upload.thumbnail_file_path, upload.template_id, replaceUrl]);
+  }, [upload.guid, upload.thumbnail_file_path, upload.template_id, templateImagePath, replaceUrl]);
 
   useEffect(
     () => () => {
@@ -176,7 +178,16 @@ function useDebouncedField(
 
   useEffect(
     () => () => {
-      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      // Flush a pending edit on unmount (e.g. immediate tab switch)
+      // instead of silently dropping it (Task 9).
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
+        if (draftRef.current !== lastServerRef.current && draftRef.current !== lastCommittedRef.current) {
+          lastCommittedRef.current = draftRef.current;
+          commitRef.current(draftRef.current);
+        }
+      }
     },
     [],
   );
@@ -285,7 +296,10 @@ export function UploadCard(props: UploadCardProps) {
   const descriptionId = `${baseId}-description`;
   const tagsId = `${baseId}-tags`;
 
-  const bannerUrl = useUploadBanner(upload);
+  const cardTemplate = upload.template_id
+    ? (templates.find((candidate) => candidate.guid === upload.template_id) ?? null)
+    : null;
+  const bannerUrl = useUploadBanner(upload, cardTemplate?.image_file_path ?? null);
   const controlsEnabled = !upload.has_resumable_session;
 
   // Serializes this card's mutations so DTO replies apply in order
@@ -360,6 +374,10 @@ export function UploadCard(props: UploadCardProps) {
   function runMenuAction(action: () => void) {
     setMenuOpen(false);
     action();
+    // Closing hides the focused menu item; return focus to the
+    // trigger (Task 9). A confirm dialog opened by the action
+    // reclaims focus in its own open effect.
+    menuTriggerRef.current?.focus();
   }
 
   // --- enable rules (C# UploadViewModel) ---
@@ -401,9 +419,7 @@ export function UploadCard(props: UploadCardProps) {
   const headerTitle = titleDraft.length > TITLE_LIMIT ? titleDraft.slice(0, TITLE_LIMIT) : titleDraft;
   const displayTitle = headerTitle || upload.file_path.split(/[\\/]/).pop() || "Untitled upload";
 
-  const template = upload.template_id
-    ? (templates.find((candidate) => candidate.guid === upload.template_id) ?? null)
-    : null;
+  const template = cardTemplate;
   const showPlaylistHint =
     upload.playlist_id === null &&
     template !== null &&
@@ -448,6 +464,7 @@ export function UploadCard(props: UploadCardProps) {
             ref={menuTriggerRef}
             className="icon-btn upload-kebab-trigger"
             aria-label="Upload actions"
+            aria-expanded={menuOpen}
             title="Upload actions"
             onClick={(event) => {
               event.preventDefault();
@@ -594,7 +611,7 @@ export function UploadCard(props: UploadCardProps) {
               aria-invalid={titleInvalid || undefined}
               aria-describedby={titleInvalid ? `${titleId}-counter ${titleId}-error` : `${titleId}-counter`}
               autoComplete="off"
-              title="You can use placeholders #0#, #1#, ... in the title."
+              title="You can use placeholders #0#, #1#, … in the title."
             />
             {titleInvalid ? (
               <p className="field-error" id={`${titleId}-error`}>
@@ -860,7 +877,7 @@ export function UploadCard(props: UploadCardProps) {
             ) : null}
           </div>
           {latestInfo ? (
-            <p className="upload-error" title={latestInfoText}>
+            <p className="upload-error">
               <AlertTriangle aria-hidden="true" strokeWidth={1.5} size={14} />
               <span className="upload-error-text">{latestInfoText}</span>
             </p>

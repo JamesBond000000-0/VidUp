@@ -43,9 +43,11 @@
   --color-text-muted: oklch(0.5 0.012 250);
   --color-text-on-accent: oklch(1 0 0);
 
-  --color-border-subtle: oklch(0.9 0.004 250);
-  --color-border-default: oklch(0.85 0.005 250);
-  --color-border-input: oklch(0.58 0.012 250); /* form boundary 3:1 */
+  /* Component boundaries meet 3:1 against page + surface (WCAG
+     1.4.11); Task 9 measured the previous 0.9/0.85 steps at ~1.5:1. */
+  --color-border-subtle: oklch(0.62 0.004 250); /* 3.64:1 vs surface, 3.49:1 vs page, 3.10:1 vs inset */
+  --color-border-default: oklch(0.6 0.005 250); /* 3.94:1 vs surface */
+  --color-border-input: oklch(0.58 0.012 250); /* form boundary 4.28:1 vs surface */
 
   --color-accent-solid: oklch(0.5 0.17 255);
   --color-accent-solid-hover: oklch(0.44 0.17 255);
@@ -90,9 +92,9 @@
     --color-text-muted: oklch(0.66 0.01 250);
     --color-text-on-accent: oklch(0.12 0.01 250);
 
-    --color-border-subtle: oklch(0.32 0.012 250);
-    --color-border-default: oklch(0.35 0.012 250);
-    --color-border-input: oklch(0.52 0.012 250);
+    --color-border-subtle: oklch(0.53 0.012 250); /* ~3.3:1 vs surface (Task 9) */
+    --color-border-default: oklch(0.57 0.012 250); /* ~4.0:1 vs surface */
+    --color-border-input: oklch(0.61 0.012 250); /* 4.68:1 vs surface */
 
     --color-accent-solid: oklch(0.62 0.15 255);
     --color-accent-solid-hover: oklch(0.68 0.15 255);
@@ -218,6 +220,11 @@ svg {
 :focus-visible {
   outline: 2px solid var(--color-focus-ring);
   outline-offset: 2px;
+  /* Surface halo in the offset gap: the ring measured only 1.24:1
+     (light) / 1.48:1 (dark) against accent/danger solid fills it sits
+     beside; the halo keeps a >=3:1 surface step on the fill side
+     while the ring keeps >=3:1 against surface and page (Task 9). */
+  box-shadow: 0 0 0 4px var(--color-bg-surface);
 }
 
 /* never remove focus; only suppress mouse focus outlines when supported */
@@ -452,7 +459,8 @@ svg {
   gap: var(--space-2);
   font-size: var(--text-sm);
   min-height: 24px;
-  white-space: nowrap;
+  /* No nowrap: long toggle labels (culture names, automation) must
+     wrap instead of overflowing at 320px (measured Task 9). */
 }
 
 .toggle input[type="checkbox"] {
@@ -769,7 +777,8 @@ svg {
 }
 
 .status-sep {
-  color: var(--color-border-default);
+  /* Text glyph: use a text token, not a border token (Task 9). */
+  color: var(--color-text-muted);
 }
 
 .status-item {
@@ -1471,10 +1480,8 @@ svg {
 }
 
 .upload-error-text {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  overflow: hidden;
+  /* No line clamp: full error text stays reachable without relying
+     on a mouse-only `title` tooltip (Task 9). */
   overflow-wrap: anywhere;
 }
 

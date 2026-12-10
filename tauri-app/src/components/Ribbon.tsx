@@ -80,6 +80,7 @@ function RibbonButton({
   ariaLabel,
   ariaExpanded,
   ariaPressed,
+  id,
 }: {
   icon: LucideIcon;
   label: string;
@@ -89,22 +90,28 @@ function RibbonButton({
   ariaLabel?: string;
   ariaExpanded?: boolean;
   ariaPressed?: boolean;
+  id?: string;
 }) {
+  const reason = title ?? (disabled ? `${label} — not available yet` : label);
   return (
     <button
       type="button"
+      id={id}
       className="ribbon-btn"
       onClick={disabled ? undefined : onClick}
       // `aria-disabled` (focusable + no-op) instead of native `disabled`
-      // so honest `title` tooltips stay reachable (better-accessibility).
+      // so the reason stays reachable; the reason also rides along as
+      // screen-reader-only text because `title` alone is mouse-only
+      // (Task 9).
       aria-disabled={disabled ? true : undefined}
-      title={title ?? (disabled ? `${label} — not available yet` : label)}
+      title={reason}
       aria-label={ariaLabel}
       aria-expanded={ariaExpanded}
       aria-pressed={ariaPressed}
     >
       <Icon className="ribbon-icon" aria-hidden="true" strokeWidth={1.5} size={24} />
       <span className="ribbon-label">{label}</span>
+      {disabled ? <span className="sr-only"> — {reason}</span> : null}
     </button>
   );
 }
@@ -171,7 +178,9 @@ export function Ribbon(props: RibbonProps) {
                 role="tab"
                 id={`tab-${index}`}
                 aria-selected={selected}
-                aria-controls={`tab-panel-${index}`}
+                // Only the active tab's panel is mounted; naming a
+                // nonexistent panel on inactive tabs dangles (Task 9).
+                aria-controls={selected ? `tab-panel-${index}` : undefined}
                 tabIndex={selected ? 0 : -1}
                 className={selected ? "tab tab-active" : "tab"}
                 onClick={() => onSelectTab(index)}
@@ -207,6 +216,7 @@ function renderUpload(props: RibbonProps) {
     <div className="ribbon-groups">
       <div className="ribbon-group">
         <RibbonButton
+          id="ribbon-advanced-options"
           icon={Menu}
           label="Advanced Options"
           title="Advanced Options."
@@ -408,4 +418,3 @@ function renderVidup(props: RibbonProps) {
   );
 }
 
-export type { AppStatus };

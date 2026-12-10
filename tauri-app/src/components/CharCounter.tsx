@@ -1,11 +1,5 @@
-import {
-  DESCRIPTION_LIMIT,
-  TAGS_LIMIT,
-  TITLE_LIMIT,
-  formatThousands,
-  tagsCharacterCountFromRaw,
-  utf16Length,
-} from "../logic";
+// Limits are single-sourced in `logic.ts` (TITLE/DESCRIPTION/TAGS_LIMIT).
+import { formatThousands, tagsCharacterCountFromRaw, utf16Length } from "../logic";
 
 export type CharCounterKind = "plain" | "tags";
 
@@ -18,13 +12,6 @@ export interface CharCounterProps {
   /** Optional explicit id for aria wiring. */
   id?: string;
 }
-
-// Single source: the limits live in `logic.ts` (shared with the card
-// validation and the Rust `YoutubeLimits` mirror); re-exported here so
-// existing consumers keep one import site.
-export const CHAR_COUNTER_TITLE_MAX = TITLE_LIMIT;
-export const CHAR_COUNTER_DESCRIPTION_MAX = DESCRIPTION_LIMIT;
-export const CHAR_COUNTER_TAGS_MAX = TAGS_LIMIT;
 
 /**
  * Counter with over-limit reddening. `plain` counts UTF-16 units;

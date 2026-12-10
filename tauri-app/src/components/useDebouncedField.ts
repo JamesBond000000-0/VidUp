@@ -64,7 +64,17 @@ export function useDebouncedField(
 
   useEffect(
     () => () => {
-      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      // Flush a pending edit on unmount (e.g. immediate tab switch)
+      // instead of silently dropping it (Task 9). The diverged-draft
+      // guard keeps StrictMode's simulated unmount from committing.
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
+        if (draftRef.current !== lastServerRef.current && draftRef.current !== lastCommittedRef.current) {
+          lastCommittedRef.current = draftRef.current;
+          commitRef.current(draftRef.current);
+        }
+      }
     },
     [],
   );

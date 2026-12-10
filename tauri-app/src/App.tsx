@@ -13,6 +13,7 @@ import { PlaylistScreen } from "./screens/PlaylistScreen";
 import { NewAccountDialog, SettingsScreen } from "./screens/SettingsScreen";
 import { NewTemplateDialog, TemplateScreen } from "./screens/TemplateScreen";
 import {
+  errorMessage,
   filterPlaylistsByAccount,
   filterTemplatesByAccount,
   filterUploadsByAccount,
@@ -48,16 +49,6 @@ import "./styles.css";
  * (`MainWindowViewModel.cs`), so this renders e.g. `"VidUp 0.1.0"`.
  */
 export const APP_TITLE = `VidUp ${pkg.version}`;
-
-function errorMessage(error: unknown): string {
-  if (typeof error === "string") return error;
-  if (error instanceof Error) return error.message;
-  try {
-    return JSON.stringify(error);
-  } catch {
-    return String(error);
-  }
-}
 
 function isTauri(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -669,19 +660,22 @@ export default function App() {
     let disposed = false;
     let timer: number | null = null;
     let unlisteners: UnlistenFn[] = [];
+    // Persistent toasts must not stack on every failed resize (Task 9):
+    // report once until a save succeeds again.
+    let boundsErrorReported = false;
 
-    async function persistBounds() {
+    async function persistBounds(isFlush = false) {
       try {
         const { getCurrentWindow } = await import("@tauri-apps/api/window");
         const appWindow = getCurrentWindow();
         const [position, size] = await Promise.all([appWindow.outerPosition(), appWindow.outerSize()]);
-        if (disposed) return;
+        if (disposed && !isFlush) return;
         // Convert physical outer bounds to logical values for storage
         // (see applySavedWindowBounds); round to whole units.
         const scaleFactor = await appWindow.scaleFactor();
         const logicalSize = size.toLogical(scaleFactor);
         const logicalPosition = position.toLogical(scaleFactor);
-        if (disposed) return;
+        if (disposed && !isFlush) return;
         const patch: SettingsPatch = {
           window_width: Math.round(logicalSize.width),
           window_height: Math.round(logicalSize.height),
@@ -689,9 +683,13 @@ export default function App() {
           window_top: Math.round(logicalPosition.y),
         };
         const updated = await api.updateSettings(patch); // which fields update_settings accepts
+        boundsErrorReported = false;
         if (!disposed) setSettings(updated);
       } catch (error) {
-        if (!disposed) pushError(`Could not save window bounds. ${errorMessage(error)}`);
+        if (!disposed && !boundsErrorReported) {
+          boundsErrorReported = true;
+          pushError(`Could not save window bounds. ${errorMessage(error)}`);
+        }
       }
     }
 
@@ -717,8 +715,15 @@ export default function App() {
 
     void subscribe().catch((error: unknown) => pushError(`Could not track window bounds. ${errorMessage(error)}`));
     return () => {
+      // Flush a pending debounced save so a final move/resize inside
+      // the 500ms window is not lost on unmount (Task 9).
+      const hadPending = timer !== null;
       disposed = true;
-      if (timer !== null) window.clearTimeout(timer);
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+      if (hadPending) void persistBounds(true);
       unlisteners.forEach((unlisten) => unlisten());
     };
   }, [pushError]);
@@ -825,7 +830,10 @@ export default function App() {
               only the active tab's panel is mounted (automatic
               activation), replaced by the real screens in Tasks 7-8. */}
           <section
-            className={activeTab === 0 ? "screen" : "screen-placeholder"}
+            // The placeholder card style is only for the VIDUP tab's
+            // static note; real screens must not inherit its 60ch
+            // box-in-a-box constraint (Task 9).
+            className={activeTab === 4 ? "screen-placeholder" : "screen"}
             role="tabpanel"
             id={`tab-panel-${activeTab}`}
             aria-labelledby={`tab-${activeTab}`}
@@ -992,7 +1000,3 @@ export default function App() {
   );
 }
 
-/** Re-exported for component consumers (Tasks 7-8). */
-export type { AppStatus };
-export type { AccountFilter };
-export { ConfirmDialog };

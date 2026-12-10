@@ -312,6 +312,7 @@ export function LanguageSelect({
 }: LanguageSelectProps) {
   const [cultures, setCultures] = useState<CultureView[]>([]);
   const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     let disposed = false;
@@ -326,7 +327,7 @@ export function LanguageSelect({
     return () => {
       disposed = true;
     };
-  }, [filter]);
+  }, [filter, attempt]);
 
   const options: SelectOption[] = [
     ...(includeNone ? [{ value: "", label: noneLabel }] : []),
@@ -348,7 +349,14 @@ export function LanguageSelect({
         id={id}
         labelAction={labelAction}
       />
-      {failed ? <p className="field-hint field-hint-error">Could not load languages.</p> : null}
+      {failed ? (
+        <p className="field-hint field-hint-error">
+          Could not load languages.{" "}
+          <button type="button" className="btn btn-secondary" onClick={() => setAttempt((n) => n + 1)}>
+            Retry
+          </button>
+        </p>
+      ) : null}
     </>
   );
 }
@@ -380,9 +388,11 @@ export function CategorySelect({
 }: CategorySelectProps) {
   const [categories, setCategories] = useState<CategoryView[]>([]);
   const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     let disposed = false;
+    setFailed(false);
     loadCategories()
       .then((result) => {
         if (!disposed) setCategories(result);
@@ -393,7 +403,7 @@ export function CategorySelect({
     return () => {
       disposed = true;
     };
-  }, []);
+  }, [attempt]);
 
   const options: SelectOption[] = [
     ...(includeNone ? [{ value: "", label: noneLabel }] : []),
@@ -412,7 +422,14 @@ export function CategorySelect({
         id={id}
         labelAction={labelAction}
       />
-      {failed ? <p className="field-hint field-hint-error">Could not load categories.</p> : null}
+      {failed ? (
+        <p className="field-hint field-hint-error">
+          Could not load categories.{" "}
+          <button type="button" className="btn btn-secondary" onClick={() => setAttempt((n) => n + 1)}>
+            Retry
+          </button>
+        </p>
+      ) : null}
     </>
   );
 }
