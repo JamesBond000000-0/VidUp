@@ -1,15 +1,20 @@
 //! Persistence layer: storage paths, atomic writes, first-write
-//! backup, raw JSON DTOs, domain conversions, and the save path
-//! (`ContentStore`). File loading lands in Task 8 (`load.rs`).
+//! backup, raw JSON DTOs, domain conversions, the save path
+//! (`ContentStore`), content loading with salvage (`load.rs`),
+//! and debounced saves (`debounce.rs`).
 
 pub mod atomic;
 pub mod backup;
 pub mod bytes;
 pub mod convert;
+pub mod debounce;
+pub mod load;
 pub mod paths;
 pub mod raw;
 pub mod save;
 
+pub use debounce::{DEBOUNCE_DELAY, Debouncer};
+pub use load::{LoadOutcome, ReserializeFlags, load_content, load_settings};
 pub use paths::{StoragePaths, documents_data_dir, resolve_folder_suffix};
 pub use save::{ContentGraph, ContentStore};
 

@@ -1,6 +1,7 @@
 //! ContentStore: the shared in-memory graph plus the synchronous,
 //! locked, atomic save path (mirrors C# `JsonSerializationContent`
-//! and `JsonSerializationSettings` minus the Task 8 debounce timers).
+//! and `JsonSerializationSettings`), with the Task 8 debounced
+//! saves attached via [`ContentStore::new_arc`].
 
 use crate::domain::account::YoutubeAccount;
 use crate::domain::playlist::Playlist;
@@ -12,6 +13,7 @@ use crate::persistence::atomic::write_text_atomic;
 use crate::persistence::convert::{
     playlist_to_raw, settings_to_raw, template_to_raw, upload_to_raw, youtube_account_to_raw,
 };
+use crate::persistence::debounce::Debouncer;
 use crate::persistence::paths::StoragePaths;
 use crate::persistence::raw::account::AccountListRaw;
 use crate::persistence::raw::automation::UploadResultAutomationInfo;
@@ -21,7 +23,7 @@ use crate::persistence::raw::template::TemplateListRaw;
 use crate::persistence::raw::upload_list::UploadListRaw;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -110,6 +112,26 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Builds one debouncer callback: upgrades the weak store reference
+/// and runs the synchronous serialize, ignoring its result
+/// (mirrors the C# debounced-save catch-and-trace swallow; errors
+/// surface only to direct synchronous callers).
+fn debounce_callback(
+    target: Arc<Mutex<Option<Weak<ContentStore>>>>,
+    all_uploads: bool,
+) -> Arc<dyn Fn() + Send + Sync> {
+    Arc::new(move || {
+        let weak = lock_unpoisoned(&target).clone();
+        if let Some(store) = weak.and_then(|weak| weak.upgrade()) {
+            let _ = if all_uploads {
+                store.serialize_all_uploads()
+            } else {
+                store.serialize_template_list()
+            };
+        }
+    })
+}
+
 /// Owns the storage paths, the in-memory graph and settings, one
 /// lock per persisted file, and the enabled/open-write counters
 /// that mirror `JsonSerializationContent`/`JsonSerializationSettings`.
@@ -128,6 +150,8 @@ pub struct ContentStore {
     enabled: AtomicBool,
     write_state: Mutex<WriteState>,
     write_done: Condvar,
+    debouncer: Mutex<Option<Debouncer>>,
+    debouncer_target: Arc<Mutex<Option<Weak<ContentStore>>>>,
 }
 
 impl ContentStore {
@@ -147,7 +171,74 @@ impl ContentStore {
             enabled: AtomicBool::new(true),
             write_state: Mutex::new(WriteState { open_writes: 0 }),
             write_done: Condvar::new(),
+            debouncer: Mutex::new(None),
+            debouncer_target: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Creates the store inside an `Arc` with the debouncer attached
+    /// (the debouncer callbacks hold only a `Weak` back-reference,
+    /// so the store can still be dropped normally).
+    ///
+    /// [`ContentStore::schedule_all_uploads`] and friends are no-ops
+    /// until a debouncer is attached, either here or via
+    /// [`attach_debouncer`](Self::attach_debouncer).
+    pub fn new_arc(paths: StoragePaths) -> Arc<Self> {
+        let store = Arc::new(Self::new(paths));
+        store.attach_debouncer();
+        store
+    }
+
+    /// Attaches the trailing debouncer (all-uploads/template-list)
+    /// whose callbacks run this store's synchronous saves. Safe to
+    /// call repeatedly; only the first call creates the debouncer.
+    pub fn attach_debouncer(self: &Arc<Self>) {
+        *lock_unpoisoned(&self.debouncer_target) = Some(Arc::downgrade(self));
+        let mut debouncer = lock_unpoisoned(&self.debouncer);
+        if debouncer.is_none() {
+            let on_all = debounce_callback(self.debouncer_target.clone(), true);
+            let on_templates = debounce_callback(self.debouncer_target.clone(), false);
+            *debouncer = Some(Debouncer::new(on_all, on_templates));
+        }
+    }
+
+    /// Schedules a trailing (250 ms) all-uploads save. No-op when
+    /// serialization is disabled or no debouncer is attached
+    /// (see [`new_arc`](Self::new_arc)).
+    pub fn schedule_all_uploads(&self) {
+        if !self.is_enabled() {
+            return;
+        }
+        let debouncer = lock_unpoisoned(&self.debouncer);
+        if let Some(debouncer) = debouncer.as_ref() {
+            debouncer.schedule_all_uploads();
+        }
+    }
+
+    /// Schedules a trailing (250 ms) template-list save. No-op when
+    /// serialization is disabled or no debouncer is attached.
+    pub fn schedule_template_list(&self) {
+        if !self.is_enabled() {
+            return;
+        }
+        let debouncer = lock_unpoisoned(&self.debouncer);
+        if let Some(debouncer) = debouncer.as_ref() {
+            debouncer.schedule_template_list();
+        }
+    }
+
+    /// Runs any pending debounced saves synchronously. Called from
+    /// [`stop`](Self::stop) so a scheduled save is never lost.
+    pub fn flush_pending(&self) {
+        let debouncer = lock_unpoisoned(&self.debouncer);
+        if let Some(debouncer) = debouncer.as_ref() {
+            debouncer.flush_pending();
+        }
+    }
+
+    /// Alias using the C# flush name.
+    pub fn flush_pending_serializations(&self) {
+        self.flush_pending();
     }
 
     pub fn paths(&self) -> &StoragePaths {
@@ -184,6 +275,15 @@ impl ContentStore {
     /// writes to finish (the `CountdownEvent` equivalent). Returns
     /// `true` when drained. Idempotent.
     pub fn stop(&self) -> bool {
+        // Flush pending debounced saves while serialization is
+        // still enabled (C# StopSerialization order): the
+        // debouncer's stop flushes, then disables its thread.
+        {
+            let debouncer = lock_unpoisoned(&self.debouncer);
+            if let Some(debouncer) = debouncer.as_ref() {
+                debouncer.stop();
+            }
+        }
         self.enabled.store(false, Ordering::SeqCst);
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut state = lock_unpoisoned(&self.write_state);
