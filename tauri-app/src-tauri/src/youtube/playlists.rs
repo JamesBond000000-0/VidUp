@@ -36,10 +36,12 @@
 //!   parity: the `NotExistsOnYoutube` flag excluded it from the result
 //!   dictionary), and processing continues with the next playlist. An
 //!   input already known to be not-found (`already_not_found`) is
-//!   seeded into `not_found` and excluded from the map without issuing
-//!   a request — a documented deviation from C#, which fetched anyway
-//!   and discarded the result; the observable map/`not_found` outcome
-//!   is identical.
+//!   seeded into `not_found` and then fetched exactly like any other
+//!   input, in input order (C# parity): on success its items are
+//!   collected but discarded and it stays out of the map; a 404 keeps
+//!   it in `not_found`; and auth/quota/non-quota failures from its
+//!   fetch short-circuit or propagate `Err` exactly as for any other
+//!   input, with the seed retained in the returned outcome.
 //! - **Items missing nested objects are skipped** (robust-reading
 //!   deviation from the C# `NullReferenceException`): a playlist item
 //!   without `snippet`/`resourceId`/`videoId`, a playlist item without
@@ -116,10 +118,12 @@ impl std::fmt::Debug for PlaylistItemsInput {
 }
 
 /// Outcome of [`get_playlist_items`]: video ids by playlist id (only
-/// playlists that exist on YouTube), the ids YouTube answered 404 for
-/// (including already-not-found inputs), and — when an auth/quota
-/// failure short-circuited the batch — its `StatusInformation`
-/// (ERR0013 auth / ERR0014 quota) with prior playlists kept.
+/// playlists that exist on YouTube and were not pre-flagged
+/// already-not-found), the ids YouTube answered 404 for (including
+/// already-not-found inputs, which are seeded there and still
+/// fetched), and — when an auth/quota failure short-circuited the
+/// batch — its `StatusInformation` (ERR0013 auth / ERR0014 quota)
+/// with prior playlists kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GetPlaylistItemsOutcome {
     pub items_by_playlist: HashMap<String, Vec<String>>,
@@ -351,13 +355,16 @@ pub(crate) async fn get_playlists_with_endpoint(
 }
 
 /// Fetches every input playlist's video ids (`part=snippet&playlistId=…&
-/// maxResults=50`, paginated per playlist). Returns the per-playlist id
-/// lists plus the set of playlist ids YouTube answered 404 for. Auth/
-/// quota failures short-circuit with ERR0013/ERR0014 in
-/// `status_information` (prior playlists kept, the playlist in flight
-/// discarded); non-quota HTTP, transport, parse, and cancellation
-/// failures propagate as `Err`. See the module docs for the full
-/// binding semantics and deviations.
+/// maxResults=50`, paginated per playlist), including inputs flagged
+/// `already_not_found` (seeded into `not_found`, fetched like any
+/// other input, and excluded from the map even on success — C#
+/// parity). Returns the per-playlist id lists plus the set of
+/// playlist ids YouTube answered 404 for. Auth/quota failures
+/// short-circuit with ERR0013/ERR0014 in `status_information`
+/// (prior playlists kept, the playlist in flight discarded, any
+/// seeded `not_found` entries retained); non-quota HTTP, transport,
+/// parse, and cancellation failures propagate as `Err`. See the
+/// module docs for the full binding semantics and deviations.
 pub async fn get_playlist_items(
     token_service: &TokenService,
     inputs: &[PlaylistItemsInput],
@@ -379,11 +386,13 @@ pub(crate) async fn get_playlist_items_with_endpoint(
     };
     for input in inputs {
         if input.already_not_found {
-            // Excluded from the map without a request (documented
-            // deviation; C# fetched and discarded).
+            // Seed `not_found` up front (C# parity), then still fetch
+            // this playlist like any other: auth/quota below return
+            // with the seed retained, non-quota errors propagate
+            // `Err`, a 404 keeps the seed, and a success discards the
+            // collected items (the flag excluded it from C#'s result
+            // dictionary).
             outcome.not_found.insert(input.playlist_id.clone());
-            outcome.items_by_playlist.remove(&input.playlist_id);
-            continue;
         }
 
         let mut collected: Vec<String> = Vec::new();
@@ -457,7 +466,9 @@ pub(crate) async fn get_playlist_items_with_endpoint(
             }
         }
 
-        if playlist_not_found {
+        if playlist_not_found || input.already_not_found {
+            // 404 this round, or pre-flagged already-not-found (seeded
+            // above): excluded from the map either way, items discarded.
             outcome.not_found.insert(input.playlist_id.clone());
             outcome.items_by_playlist.remove(&input.playlist_id);
         } else {
@@ -474,7 +485,7 @@ pub(crate) async fn get_playlist_items_with_endpoint(
 mod tests {
     use super::*;
     use crate::youtube::error::HttpStatusError;
-    use wiremock::matchers::{method, path, query_param};
+    use wiremock::matchers::{body_string_contains, method, path, query_param};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
     const ACCOUNT: &str = "8aa4ba25-5c5e-4206-86f1-9de211b34bd0";
@@ -952,8 +963,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_playlist_items_already_not_found_excluded_and_not_fetched() {
+    async fn get_playlist_items_already_not_found_fetched_but_excluded_from_map() {
+        // C# parity: a pre-flagged playlist IS fetched; on success its
+        // items are discarded (flag excluded it from the dictionary)
+        // and it stays seeded in `not_found`.
         let server = token_server().await;
+        mount_playlist_items_page(
+            &server,
+            "PL-gone",
+            None,
+            200,
+            serde_json::json!({"items":[{"snippet":{"resourceId":{"videoId":"v-gone"}}}]}),
+        )
+        .await;
         mount_playlist_items_page(
             &server,
             "PL-ok",
@@ -976,10 +998,127 @@ mod tests {
         .await
         .unwrap();
 
+        assert_eq!(outcome.status_information, None);
         assert!(outcome.not_found.contains("PL-gone"));
         assert!(!outcome.items_by_playlist.contains_key("PL-gone"));
         assert!(outcome.items_by_playlist.contains_key("PL-ok"));
-        // Documented deviation: already-notfound inputs issue no request.
+        // Both inputs were fetched, including the already-not-found one.
+        let requests = requests_to(&server, "/youtube/v3/playlistItems").await;
+        assert_eq!(requests.len(), 2);
+        let fetched_ids: Vec<Option<String>> = requests
+            .iter()
+            .map(|request| query_param_value(request, "playlistId"))
+            .collect();
+        assert_eq!(
+            fetched_ids,
+            vec![Some("PL-gone".to_string()), Some("PL-ok".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    async fn get_playlist_items_already_not_found_auth_failure_short_circuits_err0013() {
+        // C# parity pin (mixed failure): the pre-flagged playlist's
+        // token fetch fails (401 for its account's refresh token), so
+        // the whole batch short-circuits with ERR0013 — the following
+        // valid playlist is NOT processed — while the seeded
+        // `not_found` entry is retained.
+        let server = MockServer::start().await;
+        // Bad-account token mock first (earliest-mounted wins in wiremock).
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .and(body_string_contains("bad-refresh-token"))
+            .respond_with(ResponseTemplate::new(401).set_body_string("bad credentials"))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "ya29.query-token",
+                "expires_in": 3600,
+                "token_type": "Bearer"
+            })))
+            .mount(&server)
+            .await;
+        // The valid playlist WOULD succeed if it were ever fetched.
+        mount_playlist_items_page(
+            &server,
+            "PL-ok",
+            None,
+            200,
+            serde_json::json!({"items":[{"snippet":{"resourceId":{"videoId":"v1"}}}]}),
+        )
+        .await;
+        let service = token_service(&server);
+
+        let bad_account = Uuid::parse_str("99999999-8888-7777-6666-555555555555").unwrap();
+        let mut gone = input("PL-gone");
+        gone.account_id = bad_account;
+        gone.refresh_token = Some("bad-refresh-token".to_string());
+        gone.already_not_found = true;
+        let inputs = vec![gone, input("PL-ok")];
+
+        let outcome = get_playlist_items_with_endpoint(
+            &service,
+            &inputs,
+            &playlist_items_endpoint(&server),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        let status = outcome.status_information.expect("auth status");
+        assert_eq!(status.code, "ERR0013");
+        assert!(status.is_authentication_error(), "{}", status.message);
+        assert!(outcome.not_found.contains("PL-gone"));
+        assert!(!outcome.items_by_playlist.contains_key("PL-ok"));
+        assert!(!outcome.items_by_playlist.contains_key("PL-gone"));
+        // Short-circuit: neither playlist's items were ever requested.
+        assert_eq!(
+            requests_to(&server, "/youtube/v3/playlistItems")
+                .await
+                .len(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn get_playlist_items_already_not_found_500_is_err() {
+        // C# parity pin (mixed failure): a non-quota 500 on the
+        // pre-flagged playlist propagates as overall `Err`, exactly
+        // like any other input; the following playlist is not fetched.
+        let server = token_server().await;
+        Mock::given(method("GET"))
+            .and(path("/youtube/v3/playlistItems"))
+            .and(query_param("playlistId", "PL-gone"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&server)
+            .await;
+        mount_playlist_items_page(
+            &server,
+            "PL-ok",
+            None,
+            200,
+            serde_json::json!({"items":[{"snippet":{"resourceId":{"videoId":"v1"}}}]}),
+        )
+        .await;
+        let service = token_service(&server);
+        let mut gone = input("PL-gone");
+        gone.already_not_found = true;
+        let inputs = vec![gone, input("PL-ok")];
+
+        let error = get_playlist_items_with_endpoint(
+            &service,
+            &inputs,
+            &playlist_items_endpoint(&server),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            matches!(&error, YoutubeError::Http(http) if http.status == 500),
+            "{error:?}"
+        );
         assert_eq!(
             requests_to(&server, "/youtube/v3/playlistItems")
                 .await
