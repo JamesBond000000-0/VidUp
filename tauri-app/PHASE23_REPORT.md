@@ -22,13 +22,17 @@ rolled up in “Residuals”).
   in this task (before and after writing this documentation-only report; code
   tree identical). See “Fresh verification run” for the flake caveat that
   accompanies this result.
-- Coverage of the 130 recounted C# executed cases: **86 ported** (15 Phase 0 +
-  47 Phase 1 + 18 Phase 2 + 6 Phase 3), **6 superseded by design** (the C#
+- Coverage of the 130 recounted C# executed cases: **84 ported** (15 Phase 0 +
+  47 Phase 1 + 18 Phase 2 + 4 Phase 3), **6 superseded by design** (the C#
   `ThrottledBufferedStream` cases, whose producer/consumer stream was
-  deliberately not ported — see the deviation record), and **38 still deferred
-  to Phase 4**. Arithmetic: 86 + 6 + 38 = 130. Of the 68 cases deferred at the
-  end of Phase 1, this plan accounts for 30 (18 Phase 2 + 12 Phase 3) and
-  leaves the 38 Phase 4 cases untouched.
+  deliberately not ported — see the deviation record), **38 still deferred
+  to Phase 4**, and — kept in a visually distinct bucket so it cannot be
+  misread as ported — **2 pin-pending/hardening** (the `ConstantsTests` pair:
+  the implementation landed in Task 10 but no discriminating Rust test pins
+  the C# edge; see the Phase 3 matrix row and Residuals §H). Arithmetic:
+  84 + 6 + 38 + 2 = 130. Of the 68 cases deferred at the end of Phase 1, this
+  plan accounts for 30 (18 Phase 2 + 12 Phase 3) and leaves the 38 Phase 4
+  cases untouched.
 - Everything proven in this phase is proven against wiremock servers, a
   loopback listener with a fake browser opener, or pure-function unit tests.
   **No test in this phase contacts Google, needs credentials, or proves real
@@ -103,9 +107,12 @@ executed cases = 15 ported Phase 0 + 47 ported Phase 1 + 68 deferred
 (Phase 2: 18, Phase 3: 12, Phase 4: 38).
 
 Status key: **Ported** = a Rust test pins the C# case (adaptations/deviations
-noted); **Superseded** = deliberately not ported as a case because the Task 9
-design replaces the mechanism (intent coverage noted, but not counted as
-ported); **Deferred** = untouched this plan, owning phase named.
+noted); **Pin-pending** = implementation landed but no discriminating Rust
+test pins the C# case yet (counted separately from Ported — owner:
+hardening); **Superseded** = deliberately not ported as a case because the
+Task 9 design replaces the mechanism (per-case correspondence in the
+deviation record, but not counted as ported); **Deferred** = untouched this
+plan, owning phase named.
 
 ### Phase 2 deferred group (18) — all 18 ported in this plan
 
@@ -114,17 +121,17 @@ ported); **Deferred** = untouched this plan, owning phase named.
 | ApiResponseNullTests.cs (4: playlists/playlist-items/videos responses without `items`; playlists response with `items` parses) | 4 | Ported | Task 6 DTO tests (`youtube/dto.rs`): missing `items` **and** explicit `"items": null` both deserialize empty for all three responses, plus wiremock list tests; one with-items parse case. Explicit-null empty is a documented strengthening over C# (BUG-17 comment in the C# file) |
 | HttpHelperTests.cs (2: `ParallelAccess_ClearAndRemove_DoNotCorruptCache`; `RemoveAccessToken_NullAccount_DoesNotThrow`) | 2 | Ported (1 adapted) | Task 5 (`youtube/token_cache.rs`): 32-task concurrent clear/remove/ensure port (only `Auth` surfaces, zero HTTP, no panics). Null-account adapted: the Rust `remove(account_id: Uuid)` signature cannot be null, so the intent is pinned by `remove(unknown)` no-op tests (empty and populated cache) |
 | StatusInformationCreatorTests.cs (5 golden creator cases) | 5 | Ported (1 typed deviation) | Task 2 (`youtube/error.rs`): all 5 transcribed with exact-message asserts. Case 2 (`IsApiResponseError=true` with non-HTTP inner) is the documented typed deviation: unrepresentable in the Rust enum — non-HTTP inner ⇒ `Auth` without the API-response flag/text, HTTP inner ⇒ `ApiResponse` |
-| TokenResponseParserTests.cs (7: access-token parse, refresh-token retention) | 7 | Ported (documented deviations) | Task 3 (`youtube/token.rs`): all 7 transcribed (expiry via injected `Instant` instead of the C# ±10 s window). Deviations: token fields must be JSON strings (no C# dictionary stringification of scalars); `expires_in` via the brief-prescribed number→string→`i32` coercion |
+| TokenResponseParserTests.cs (7: access-token parse, refresh-token retention) | 7 | Ported (documented deviations) | Task 3 (`youtube/token.rs`): all 7 transcribed (expiry via injected `Instant` instead of the C# ±10 s window). Deviations: token fields must be JSON strings (no C# dictionary stringification of scalars); `expires_in` via the brief-prescribed number→string→`i32` coercion. Full deviation/residual list: Residuals §B2 |
 | **Subtotal Phase 2** | **18** | **18 ported, 0 deferred** | |
 
-### Phase 3 deferred group (12) — 6 ported, 6 superseded by design
+### Phase 3 deferred group (12) — 4 ported, 6 superseded by design, 2 pin-pending
 
 | C# file / group | Cases | Status | Phase 2+3 ref |
 |---|---:|---|---|
-| ConstantsTests.cs (2: `ByteMegaByteFactor` = 2^20; `CurrentFileMbLeft` uses the correct factor) | 2 | Ported (implementation-literal, test edge unpinned) | Task 10 (`youtube/stats.rs`): `BYTE_MEGA_BYTE_FACTOR = 1024 * 1024` and `current_file_mb_left`/`mb_of` arithmetic landed with the stats port and are tested at 0 and 2 MiB → 2 values. The exact C# edge (1,073,740,808 bytes → 1023 MB) is **not** pinned by a Rust test — recorded as a residual pin, not a behaviour gap |
+| ConstantsTests.cs (2: `ByteMegaByteFactor` = 2^20; `CurrentFileMbLeft` uses the correct factor) | 2 | **Pin-pending/hardening — NOT ported** | Task 10 (`youtube/stats.rs`): `BYTE_MEGA_BYTE_FACTOR = 1024 * 1024` (`stats.rs:13`, definition only — no test asserts its equality) and `current_file_mb_left`/`mb_of` arithmetic landed with the stats port, but the only Rust pins are at 0 and 2 MiB → 2, values a wrong factor (e.g. the old 1048567 typo) would also pass. The discriminating C# edge (1,073,740,808 bytes → 1023 MB, `VidUp.Test/ConstantsTests.cs:24-38`) is **not** pinned. Counted in the pin-pending bucket, not as ported; pin residual in Residuals §H |
 | UploadStatsTests.cs (4: gate release on throw; failed-upload progress 0.15; zero/NaN guards; zero-byte file = 100%) | 4 | Ported (1 adapted) | Task 10 (`youtube/stats.rs`): all 4 adapted tests present (`update_without_initialize_is_zero_and_lock_released` adapts the throw-and-release case: the Rust update is total and the lock provably stays usable; 0.15 failed-upload case; zero-state zeros; zero-byte 100%) |
 | ThrottledBufferedStreamTests.cs (6: read round-trip; read with start position; failing base stream throws instead of hanging; dispose releases file lock; dispose unblocks waiting reader; concurrent read/speed polling) | 6 | **Superseded — not ported as cases, no owning phase** | Task 9 deliberately does **not** port the producer/consumer `ThrottledBufferedStream` (task report: “producer/consumer streaming not ported; the sender reads chunks itself”). The throttle *decision/speed logic* is ported as pure functions (16 tests) and the sender is wiremock-tested, but no Rust `Stream.Read` analogue exists to pin these 6 cases against. Intent coverage and gaps are itemised in the deviation record below. Counting these as “ported” would overclaim; counting them as “deferred to Phase 4” would imply a literal stream port Phase 4 never plans to build. They are therefore retired by design, pending any future architecture change that reintroduces a buffered stream |
-| **Subtotal Phase 3** | **12** | **6 ported, 6 superseded, 0 deferred** | |
+| **Subtotal Phase 3** | **12** | **4 ported, 6 superseded, 2 pin-pending, 0 deferred** | |
 
 ### Phase 4 deferred group (38) — all 38 still deferred to Phase 4
 
@@ -144,14 +151,15 @@ matrix rule):
 ### Reconciliation to 130
 
 ```text
-Ported:        Phase 0 15 + Phase 1 47 + Phase 2 (this plan) 18 + Phase 3 (this plan) 6 = 86
+Ported:        Phase 0 15 + Phase 1 47 + Phase 2 (this plan) 18 + Phase 3 (this plan) 4 = 84
 Superseded:    Phase 3 ThrottledBufferedStream cases (Task 9 design)                    =  6
 Still deferred: Phase 4                                                                 = 38
+Pin-pending:   Phase 3 ConstantsTests cases (implementation landed, edge unpinned)     =  2
                                                                                       -----
 Total                                                                                 = 130  ✓
 
 Of the 68 deferred at end of Phase 1: 18 + 12 = 30 accounted in this plan
-(24 ported + 6 superseded); 38 remain for Phase 4. 30 + 38 = 68  ✓
+(22 ported + 6 superseded + 2 pin-pending); 38 remain for Phase 4. 30 + 38 = 68  ✓
 ```
 
 Resume-evaluator note (no double count): the 8 `ResumePositionEvaluatorTests`
@@ -169,10 +177,10 @@ crate-internal `*_with_endpoint` seams (production endpoint strings are `pub
 const`s but are never contacted by tests). Pure-logic tests (error creators,
 token parser, DTO null handling, throttle formulas, stats arithmetic,
 `evaluate_resume`, slug/`publishAt` formatting, `get_result`) use no network
-at all. Per-module lib test counts (from `cargo test --lib -- --list` at this
-report): auth 16, credentials 5, client 3, dto 6, error 10, playlists 25,
-videos 9, thumbnail 10, token 16, token_cache 13, upload 38, throttle 16,
-queue 13, stats 8.
+at all. Per-module **YouTube-subset** lib test counts (188 of the 435 lib
+tests; from `cargo test --lib -- --list` at this report): auth 16, credentials
+5, client 3, dto 6, error 10, playlists 25, videos 9, thumbnail 10, token 16,
+token_cache 13, upload 38, throttle 16, queue 13, stats 8.
 
 ### Proven without network or credentials
 
@@ -316,6 +324,19 @@ mid-transfer stream positions.
    on the first chunk, and a finalizing empty PUT are accepted exactly as
    our wiremock assumes. This is the single largest real-service risk in
    the chunked design and is gated by E2E step 6 below.
+
+**Per-case correspondence for the 6 superseded
+`ThrottledBufferedStreamTests` cases** (`VidUp.Test/ThrottledBufferedStreamTests.cs`;
+classification above is unchanged — none of these rows counts as ported):
+
+| C# case | Rust alternative / disposition |
+|---|---|
+| `ReadAllData_RoundTripsContent` (:92) | **Partial — weakened.** Sender/queue wiremock tests (`send_happy_path_three_chunks_308s_then_complete`, queue e2e) assert chunk count, ranges, and request sequence, but the uniform test payload means byte-content identity at each offset is only weakly verified (see Residuals §G). No stream round-trip exists to pin content equality |
+| `Read_WithStartPosition_SkipsPrefix` (:115) | **Substantively covered at sender/queue level.** `stop_mid_send_then_resume_continues_from_server_range` (queue) stops after 1 MiB confirmed, re-runs, queries the server `Range`, and continues from that offset with no new initiation; `send_partial_chunk_resync_next_put_starts_at_range_end_plus_one` pins the same skip behaviour after a partial 308. The skip-prefix intent is covered, though not via a stream `Read` |
+| `Read_WhenBaseStreamFails_ThrowsInsteadOfHanging` (:136) | **Unpinned — lost.** The design fails fast with ERR0027 on local open/read failure (deviation 5 above), but no Rust test forces a mid-read failure and pins prompt failure instead of a hang. Residual gap in §G |
+| `Dispose_ReleasesFileLock` (:167) | **Obviated by design — unpinned.** There is no producer stream to dispose/replace mid-upload: the sender holds one file handle for the duration of `send_chunks` and drops it on return. No test pins lock-release timing for a replaced/finished upload, because the replaced-stream scenario itself does not exist in this design. Residual note in §G |
+| `Dispose_UnblocksWaitingReader` (:190) | **Obviated by design — closest alternative exists.** No blocking reader thread exists to unblock; the nearest analogue is cancellation: `send_cancel_during_throttle_wait_stopped_no_further_requests` pins that cancelling during a throttle wait stops promptly with no further session requests. The dispose-unblocks-a-blocked-reader scenario itself has no counterpart |
+| `ConcurrentReadAndSpeedPolling_DoesNotThrow` (:222) | **Obviated by design — combined scenario unpinned.** Speed is now a pure function (`speed_at`, value-tested in `throttle.rs`) polled by the queue stats task, and `concurrent_update_and_new_upload_never_deadlock` (stats) pins concurrent stats access — but there is no combined read-while-polling-the-same-stream scenario, because there is no shared stream. Residual note in §G |
 
 The Phase 0 `upload_spike` chunked-send test was a design seed only; Task 9
 deleted the spike (after the migrated `evaluate_resume` tests and the new
@@ -488,6 +509,22 @@ and listed as such (Task 6 `kind` privatization, done in Task 7).
   cancellation is not raced during the token-response body read (100 s client
   timeout bounds it). Owner: hardening / accept-as-deviation.
 
+### B2. Token parser (Task 3)
+
+Ledger Task 3 deferred minors (`progress.md:49-51`; the coverage matrix row
+for `TokenResponseParserTests.cs` points here instead of duplicating them):
+
+- Token fields (`access_token`, `refresh_token`) reject non-string scalars
+  where C#’s `Dictionary<string,string>` stringifies them (documented in the
+  module doc; Google always sends strings). Owner: hardening.
+- `expires_in` trimming uses Unicode `trim()` vs C#’s ASCII-only `TryParse`
+  whitespace; an `Instant` overflow reuses the valid-`expires_in` parse
+  message. Owner: hardening.
+- Non-object/invalid JSON messages differ from C# exception propagation (the
+  refresh-side fallback shape is brief-signature-bound); the error-message
+  tests compare against same-file constants — pin the literal messages.
+  Owner: hardening.
+
 ### C. Token cache & clients (Task 5)
 
 - `build_authenticated_request` is standard-client-bound: misuse for upload
@@ -562,9 +599,24 @@ and listed as such (Task 6 `kind` privatization, done in Task 7).
   offset; the throttle-cancel test primes a future slot; there is no pre-open
   cancel check (cancelled + missing file yields `Failed`, not `Stopped`).
   Owner: hardening.
+- Superseded-stream intent gaps (per-case table in the deviation record):
+  `Read_WhenBaseStreamFails_ThrowsInsteadOfHanging` is unpinned-lost (no test
+  forces a mid-read failure and pins prompt ERR0027 instead of a hang);
+  `ReadAllData_RoundTripsContent` content identity is only weakly verified
+  (uniform payload); `Dispose_ReleasesFileLock` and the combined
+  `ConcurrentReadAndSpeedPolling_DoesNotThrow` scenario are obviated by the
+  no-stream design but unpinned in combined form; `Dispose_UnblocksWaitingReader`’s
+  nearest analogue is the cancel-during-throttle test. Owner: hardening
+  (test pins only — no stream port is implied).
 
 ### H. Queue orchestration (Task 10)
 
+- **ConstantsTests pin-pending (2 cases, not ported):** `BYTE_MEGA_BYTE_FACTOR`
+  (`youtube/stats.rs:13`) has no equality-asserting test, and
+  `current_file_mb_left` is tested only at 0 and 2 MiB → 2 — values the old
+  wrong factor would also pass. Add discriminating pins: the factor equals
+  1024 × 1024, and the C# edge 1,073,740,808 bytes remaining → `current_file_mb_left`
+  = 1023 (`VidUp.Test/ConstantsTests.cs:24-38`). Owner: hardening.
 - Completed-resume save failure and runtime `ScheduleFailed` have no
   dedicated tests (propagation is code-inspected only). Owner: hardening.
 - `SessionGuard::set_stats_handle` overwriting an existing handle would
@@ -678,8 +730,10 @@ with loopback redirect and PKCE, token cache with refresh, playlist/video
 queries, playlist/thumbnail post-processing, resumable-session
 initiation/query, a chunked 1 MiB sender with a pre-send throttle, and queue
 orchestration with stats/events — with every behaviour pinned against local
-mocks and no credential or network required. Of 130 recounted C# cases, 86
-are now ported, 6 retired by the chunked-sender design, and 38 await Phase 4.
+mocks and no credential or network required. Of 130 recounted C# cases, 84
+are now ported, 6 retired by the chunked-sender design, 38 await Phase 4, and
+2 (`ConstantsTests`) are pin-pending/hardening — implementation landed, no
+discriminating test yet.
 The two largest open risks are unchanged in kind and stated plainly: **no
 byte of this layer has yet been accepted by real Google** (the E2E checklist
 — gated on Phase 4 wiring — is the proof, starting with `scope=""` and the
