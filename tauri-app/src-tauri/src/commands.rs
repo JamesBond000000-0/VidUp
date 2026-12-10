@@ -7,8 +7,9 @@
 use crate::AppState;
 use crate::domain::enums::TraceLevel;
 use crate::dto::{
-    AccountView, CategoryView, CultureView, InitialState, PlaylistView, SettingsView, TemplateView,
-    UploadView,
+    AccountView, AddFilesOutput, AddFilesResultView, CategoryView, CultureView,
+    FetchYoutubePlaylistsView, InitialState, PlaylistView, SettingsView,
+    TemplateFinishedUploadView, TemplateView, UploadView,
 };
 use chrono::NaiveDateTime;
 use serde::Deserialize;
@@ -316,6 +317,2098 @@ pub fn get_cultures_impl(state: &AppState, filter: Option<String>) -> Vec<Cultur
 #[tauri::command]
 pub fn get_cultures(state: tauri::State<AppState>, filter: Option<String>) -> Vec<CultureView> {
     get_cultures_impl(state.inner(), filter)
+}
+
+// ---------------------------------------------------------------------------
+// Upload / template / playlist commands (Task 3)
+// ---------------------------------------------------------------------------
+
+/// Partial upload edit. Absent fields keep current values; explicit `null`
+/// clears nullable fields. `*_with_length` verification receives the upload
+/// file's current metadata length (0 for a missing file), matching C#.
+#[derive(Clone, Default, Deserialize)]
+pub struct UploadPatch {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub description: Option<Option<String>>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub visibility: Option<crate::domain::enums::Visibility>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub publish_at: Option<Option<NaiveDateTime>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub video_language: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub description_language: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub category_id: Option<Option<i32>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub playlist_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub thumbnail_file_path: Option<Option<String>>,
+    /// `Some(None)` removes the template; `Some(Some(guid))` applies that
+    /// template (same domain composition as `apply_template_to_upload`).
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub template_id: Option<Option<uuid::Uuid>>,
+    /// C# `Upload.YoutubeAccount` change; clears playlist + template.
+    #[serde(default)]
+    pub youtube_account_id: Option<uuid::Uuid>,
+}
+
+/// Partial template edit. Absent fields keep current values; explicit `null`
+/// clears nullable fields. Image and YouTube-account changes use dedicated
+/// commands (`set_template_image`, `set_template_account`).
+#[derive(Clone, Default, Deserialize)]
+pub struct TemplatePatch {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub title: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub description: Option<Option<String>>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub visibility: Option<crate::domain::enums::Visibility>,
+    #[serde(default)]
+    pub template_mode: Option<crate::domain::enums::TemplateMode>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub root_folder_path: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub part_of_file_name: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub thumbnail_folder_path: Option<Option<String>>,
+    #[serde(default)]
+    pub is_default: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub placeholder_folder_path: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub playlist_id: Option<Option<String>>,
+    #[serde(default)]
+    pub use_publish_at_schedule: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub publish_at_schedule: Option<Option<crate::domain::schedule::Schedule>>,
+    #[serde(default)]
+    pub set_playlist_after_publication: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub video_language: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub description_language: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub category_id: Option<Option<i32>>,
+    #[serde(default)]
+    pub enable_automation: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub automation_settings: Option<Option<crate::dto::AutomationSettingsView>>,
+}
+
+/// Input for `create_template`, mirroring C# `NewTemplateViewModel`'s
+/// name/image/mode/folder/filename/account fields; all template editable
+/// fields can be adjusted afterwards with `update_template`. Defaults match
+/// the C# template constructor: FolderBased, no image, no folders, Private
+/// visibility, no schedule, no playlist, empty tags, disabled automation.
+#[derive(Clone, Deserialize)]
+pub struct CreateTemplateInput {
+    pub name: String,
+    #[serde(default)]
+    pub image_file_path: Option<String>,
+    #[serde(default = "default_template_mode")]
+    pub template_mode: crate::domain::enums::TemplateMode,
+    #[serde(default)]
+    pub root_folder_path: Option<String>,
+    #[serde(default)]
+    pub part_of_file_name: Option<String>,
+    pub youtube_account_id: uuid::Uuid,
+}
+
+fn default_template_mode() -> crate::domain::enums::TemplateMode {
+    crate::domain::enums::TemplateMode::FolderBased
+}
+
+/// C# `UploadTemplateAttribute` member names, used by
+/// `reset_upload_to_template`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize)]
+pub enum UploadTemplateAttribute {
+    All,
+    Title,
+    Description,
+    Tags,
+    Visibility,
+    VideoLanguage,
+    DescriptionLanguage,
+    PublishAt,
+    Playlist,
+    Category,
+}
+
+/// Template selector shared by bulk commands: C# dummy `All`, dummy `None`,
+/// or a concrete template GUID. `account_filter` applies to dummy selections
+/// exactly as in C#; concrete template selection ignores it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize)]
+pub enum BulkTemplateSelector {
+    All,
+    None,
+    Guid(uuid::Uuid),
+}
+
+/// Status filter shared by bulk commands: `All` or one `UplStatus`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum BulkStatusFilter {
+    All,
+    UplStatus(crate::domain::enums::UplStatus),
+}
+
+/// `bulk_delete_uploads` input, transcribing `deleteUploadsCore` /
+/// `DeleteUploads(quick=false)`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize)]
+pub struct BulkDeleteSpec {
+    pub template: BulkTemplateSelector,
+    pub status: BulkStatusFilter,
+    pub keep_last: bool,
+    pub account_filter: Option<uuid::Uuid>,
+}
+
+/// `bulk_reset_status` input, transcribing C# `resetUploadStatus`. The
+/// `status` filter selects currently matching uploads; `reset_to_status`
+/// is C# `resetToSelectedUploadStatus`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize)]
+pub struct BulkResetStatusSpec {
+    pub template: BulkTemplateSelector,
+    pub status: BulkStatusFilter,
+    pub account_filter: Option<uuid::Uuid>,
+    pub reset_to_status: crate::domain::enums::UplStatus,
+}
+
+/// `bulk_reset_attributes` input, transcribing C# `resetAttributes`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize)]
+pub struct BulkResetAttributesSpec {
+    pub template: BulkTemplateSelector,
+    pub attribute: UploadTemplateAttribute,
+    pub account_filter: Option<uuid::Uuid>,
+}
+
+/// Which template image `set_template_image` replaces.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize)]
+pub enum TemplateImageKind {
+    Banner,
+    FallbackThumbnail,
+}
+
+fn now_wall_clock() -> NaiveDateTime {
+    chrono::Local::now().naive_local()
+}
+
+fn file_length(path: &std::path::Path) -> u64 {
+    std::fs::metadata(path)
+        .map(|metadata| metadata.len())
+        .unwrap_or(0)
+}
+
+fn upload_file_length(upload: &crate::domain::upload::Upload) -> u64 {
+    file_length(std::path::Path::new(&upload.file_path))
+}
+
+fn persistence_error(error: crate::persistence::PersistenceError) -> String {
+    error.to_string()
+}
+
+fn serialize_all_uploads(state: &AppState) -> Result<(), String> {
+    state
+        .store
+        .serialize_all_uploads()
+        .map_err(persistence_error)
+}
+
+fn serialize_upload_list(state: &AppState) -> Result<(), String> {
+    state
+        .store
+        .serialize_upload_list()
+        .map_err(persistence_error)
+}
+
+fn serialize_template_list(state: &AppState) -> Result<(), String> {
+    state
+        .store
+        .serialize_template_list()
+        .map_err(persistence_error)
+}
+
+fn serialize_playlist_list(state: &AppState) -> Result<(), String> {
+    state
+        .store
+        .serialize_playlist_list()
+        .map_err(persistence_error)
+}
+
+fn schedule_all_uploads(state: &AppState) {
+    state.store.schedule_all_uploads();
+}
+
+fn schedule_template_list(state: &AppState) {
+    state.store.schedule_template_list();
+}
+
+fn with_graph_transaction<R>(
+    state: &AppState,
+    edit: impl FnOnce(&mut crate::persistence::save::ContentGraph) -> Result<R, String>,
+) -> Result<R, String> {
+    state.store.with_graph_mut(|graph| {
+        let original = graph.clone();
+        match edit(graph) {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                *graph = original;
+                Err(error)
+            }
+        }
+    })
+}
+
+fn upload_index(
+    graph: &crate::persistence::save::ContentGraph,
+    guid: uuid::Uuid,
+) -> Result<usize, String> {
+    graph
+        .uploads_all
+        .iter()
+        .position(|upload| upload.guid == guid)
+        .ok_or_else(|| format!("upload {guid} not found"))
+}
+
+fn template_index(
+    graph: &crate::persistence::save::ContentGraph,
+    guid: uuid::Uuid,
+) -> Result<usize, String> {
+    graph
+        .templates
+        .iter()
+        .position(|template| template.guid == guid)
+        .ok_or_else(|| format!("template {guid} not found"))
+}
+
+fn remove_template_ref(
+    graph: &mut crate::persistence::save::ContentGraph,
+    upload_guid: uuid::Uuid,
+) {
+    for template in graph.templates.iter_mut() {
+        template.upload_ids.retain(|id| *id != upload_guid);
+    }
+}
+
+fn validate_playlist_for_upload(
+    graph: &crate::persistence::save::ContentGraph,
+    upload: &crate::domain::upload::Upload,
+    playlist_id: Option<&str>,
+) -> Result<(), String> {
+    let Some(playlist_id) = playlist_id.filter(|id| !id.trim().is_empty()) else {
+        return Ok(());
+    };
+    let playlist = graph
+        .playlist_by_id(playlist_id)
+        .ok_or_else(|| format!("playlist {playlist_id} not found"))?;
+    if playlist.youtube_account_id != upload.youtube_account_id {
+        return Err(
+            "Playlist's YouTube account must be the same as the upload's account.".to_string(),
+        );
+    }
+    Ok(())
+}
+
+pub fn update_upload_impl(
+    state: &AppState,
+    guid: uuid::Uuid,
+    patch: UploadPatch,
+) -> Result<UploadView, String> {
+    let now = now_wall_clock();
+    let thumbnail_patch_present = patch.thumbnail_file_path.is_some();
+    let old_thumbnail = if thumbnail_patch_present {
+        state
+            .store
+            .graph_snapshot()
+            .upload_by_id(&guid)
+            .and_then(|upload| upload.thumbnail_file_path.clone())
+    } else {
+        None
+    };
+    let (view, template_changed) = with_graph_transaction(state, |graph| {
+        let mut template_changed = false;
+
+        // C# `Upload.YoutubeAccount`: changing account clears playlist +
+        // template references. Template `upload_ids` back-references are
+        // removed from the old template.
+        if let Some(new_account_id) = patch.youtube_account_id {
+            if graph.account_by_id(&new_account_id).is_none() {
+                return Err(format!("YouTube account {new_account_id} not found"));
+            }
+            let index = upload_index(graph, guid)?;
+            let account_changed = graph.uploads_all[index].youtube_account_id != new_account_id;
+            if account_changed {
+                remove_template_ref(graph, guid);
+                let mut upload = graph.uploads_all[upload_index(graph, guid)?].clone();
+                upload.template_id = None;
+                upload.playlist_id = None;
+                upload.youtube_account_id = new_account_id;
+                upload.last_modified = now;
+                let index = upload_index(graph, guid)?;
+                graph.uploads_all[index] = upload;
+                template_changed = true;
+            }
+        }
+
+        // C# `Upload.Template`: setting/removing template changes
+        // back-references; setting a template applies template values,
+        // thumbnail auto-detection, and publish-at.
+        if let Some(template_patch) = patch.template_id {
+            match template_patch {
+                None => {
+                    let index = upload_index(graph, guid)?;
+                    if graph.uploads_all[index].template_id.is_some() {
+                        remove_template_ref(graph, guid);
+                        let mut upload = graph.uploads_all[upload_index(graph, guid)?].clone();
+                        upload.template_id = None;
+                        upload.last_modified = now;
+                        let index = upload_index(graph, guid)?;
+                        graph.uploads_all[index] = upload;
+                        template_changed = true;
+                    }
+                }
+                Some(template_guid) => {
+                    let index = upload_index(graph, guid)?;
+                    let upload = graph.uploads_all[index].clone();
+                    let template = graph
+                        .template_by_id(&template_guid)
+                        .cloned()
+                        .ok_or_else(|| format!("template {template_guid} not found"))?;
+                    let placeholder_content = read_template_placeholder(&upload, &template);
+                    apply_template_inner(graph, guid, template_guid, &placeholder_content, now)?;
+                    template_changed = true;
+                }
+            }
+        }
+
+        let index = upload_index(graph, guid)?;
+        let mut upload = graph.uploads_all[index].clone();
+        let length = upload_file_length(&upload);
+
+        if let Some(title) = patch.title {
+            upload.set_title_with_length(&title, now, length);
+        }
+        if let Some(description) = patch.description {
+            upload.set_description_with_length(description, now, length);
+        }
+        if let Some(tags) = patch.tags {
+            upload.set_tags_with_length(tags, now, length);
+        }
+        if let Some(visibility) = patch.visibility {
+            upload.set_visibility(visibility);
+        }
+        if let Some(publish_at) = patch.publish_at {
+            upload.set_publish_at(publish_at);
+        }
+        if let Some(video_language) = patch.video_language {
+            upload.video_language = video_language;
+        }
+        if let Some(description_language) = patch.description_language {
+            upload.description_language = description_language;
+        }
+        if let Some(category_id) = patch.category_id {
+            upload.category_id = category_id;
+        }
+        if let Some(playlist_id) = patch.playlist_id {
+            if let Some(playlist_id_value) = playlist_id.as_deref() {
+                if playlist_id_value.trim().is_empty() {
+                    return Err("Playlist must not be blank; use null to clear.".to_string());
+                }
+                validate_playlist_for_upload(graph, &upload, Some(playlist_id_value))?;
+            }
+            upload.playlist_id = playlist_id;
+        }
+        if let Some(thumbnail_file_path) = patch.thumbnail_file_path {
+            upload.thumbnail_file_path = thumbnail_file_path;
+        }
+        upload.last_modified = now;
+
+        let index = upload_index(graph, guid)?;
+        graph.uploads_all[index] = upload.clone();
+        Ok((UploadView::from_upload(&upload), template_changed))
+    })?;
+
+    schedule_all_uploads(state);
+    if template_changed {
+        schedule_template_list(state);
+    }
+    if thumbnail_patch_present {
+        // C# `Upload.ThumbnailFilePath` raises `ThumbnailChanged`;
+        // `UploadList` then calls `DeleteThumbnailFallbackIfPossible(old)`.
+        delete_image_if_possible(
+            state,
+            old_thumbnail.as_deref(),
+            TemplateImageKind::FallbackThumbnail,
+        )?;
+    }
+    Ok(view)
+}
+
+#[tauri::command]
+pub fn update_upload(
+    state: tauri::State<AppState>,
+    guid: uuid::Uuid,
+    patch: UploadPatch,
+) -> Result<UploadView, String> {
+    update_upload_impl(state.inner(), guid, patch)
+}
+
+fn read_placeholder_file(path: &str) -> String {
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+fn find_sibling_placeholder_txt(video_path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let parent = video_path.parent()?;
+    let stem = video_path.file_stem()?.to_string_lossy().to_lowercase();
+    let entries = std::fs::read_dir(parent).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(candidate_stem) = path.file_stem() else {
+            continue;
+        };
+        let candidate_stem = candidate_stem.to_string_lossy().to_lowercase();
+        if candidate_stem != stem {
+            continue;
+        }
+        let extension = path
+            .extension()
+            .map(|extension| extension.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if extension == "txt" {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn read_sibling_placeholder_txt(video_path: &std::path::Path) -> String {
+    find_sibling_placeholder_txt(video_path)
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .unwrap_or_default()
+}
+
+fn read_template_placeholder(
+    upload: &crate::domain::upload::Upload,
+    template: &crate::domain::template::Template,
+) -> String {
+    // C# `getPlaceholderContents`: template placeholder folder when set,
+    // otherwise sibling directory; matching stem is case-insensitive, the
+    // `.txt` extension check itself is case-sensitive.
+    let video_path = std::path::Path::new(&upload.file_path);
+    let stem = match video_path.file_stem() {
+        Some(stem) => stem.to_string_lossy().to_lowercase(),
+        None => return String::new(),
+    };
+    let placeholder_folder = template
+        .placeholder_folder_path
+        .as_deref()
+        .filter(|folder| !folder.trim().is_empty());
+    let folder = match placeholder_folder {
+        Some(folder) => std::path::PathBuf::from(folder),
+        None => match video_path.parent().map(|parent| parent.to_path_buf()) {
+            Some(parent) => parent,
+            None => return String::new(),
+        },
+    };
+    if !folder.is_dir() {
+        // C# returns just the file name (no placeholder body); either way no
+        // `#n#` matches are contributed.
+        return String::new();
+    }
+    if let Ok(entries) = std::fs::read_dir(folder) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let candidate_stem = match path.file_stem() {
+                Some(candidate_stem) => candidate_stem.to_string_lossy().to_lowercase(),
+                None => continue,
+            };
+            if candidate_stem != stem {
+                continue;
+            }
+            let extension = path
+                .extension()
+                .map(|extension| extension.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if extension == "txt" {
+                if let Ok(contents) = std::fs::read_to_string(path) {
+                    return contents;
+                }
+            }
+        }
+    }
+    // C# only returns file name when no `.txt` match; it adds no placeholder
+    // body. The domain substitution source supplies the file name itself.
+    String::new()
+}
+
+fn existing_publish_ats(
+    graph: &crate::persistence::save::ContentGraph,
+    template_id: uuid::Uuid,
+    exclude_upload: uuid::Uuid,
+    template: &crate::domain::template::Template,
+) -> Vec<NaiveDateTime> {
+    let Some(template) = graph.template_by_id(&template_id).or(Some(template)) else {
+        return Vec::new();
+    };
+    let ignore_uploads_before = template
+        .publish_at_schedule
+        .as_ref()
+        .and_then(|schedule| schedule.ignore_uploads_before);
+    let mut result = Vec::new();
+    for upload_guid in &template.upload_ids {
+        if *upload_guid == exclude_upload {
+            continue;
+        }
+        let Some(upload) = graph.upload_by_id(upload_guid) else {
+            continue;
+        };
+        if let Some(ignore_uploads_before) = ignore_uploads_before {
+            let relevant = match upload.upload_start {
+                None => true,
+                Some(upload_start) => upload_start > ignore_uploads_before,
+            };
+            if !relevant {
+                continue;
+            }
+        }
+        if let Some(publish_at) = upload.publish_at {
+            result.push(publish_at);
+        }
+    }
+    result
+}
+
+fn apply_template_inner(
+    graph: &mut crate::persistence::save::ContentGraph,
+    upload_guid: uuid::Uuid,
+    template_guid: uuid::Uuid,
+    placeholder_content: &str,
+    now: NaiveDateTime,
+) -> Result<crate::domain::upload::Upload, String> {
+    let upload_pos = upload_index(graph, upload_guid)?;
+    let template_pos = template_index(graph, template_guid)?;
+    let mut upload = graph.uploads_all[upload_pos].clone();
+    let template = graph.templates[template_pos].clone();
+
+    if template.youtube_account_id != upload.youtube_account_id {
+        return Err(crate::domain::upload::DomainError::AccountMismatch.to_string());
+    }
+    let length = upload_file_length(&upload);
+
+    // C# `Upload.Template` removes from the old template and adds to the
+    // new one, then runs template copy + thumbnail + publish-at.
+    remove_template_ref(graph, upload_guid);
+    let template_pos = template_index(graph, template_guid)?;
+    if !graph.templates[template_pos]
+        .upload_ids
+        .contains(&upload_guid)
+    {
+        graph.templates[template_pos].upload_ids.push(upload_guid);
+    }
+
+    template
+        .apply_to_upload(&mut upload, now, placeholder_content)
+        .map_err(|error| error.to_string())?;
+    template.auto_set_thumbnail(&mut upload, now, |path| path.is_file());
+    let existing = existing_publish_ats(graph, template_guid, upload_guid, &template);
+    template
+        .apply_publish_at(&mut upload, &existing, now)
+        .map_err(|error| error.to_string())?;
+    upload.verify_and_set_upload_status_with_length(length);
+    upload.last_modified = now;
+
+    let upload_pos = upload_index(graph, upload_guid)?;
+    graph.uploads_all[upload_pos] = upload.clone();
+    Ok(upload)
+}
+
+pub fn apply_template_to_upload_impl(
+    state: &AppState,
+    upload_guid: uuid::Uuid,
+    template_guid: uuid::Uuid,
+    placeholder_txt_path: Option<String>,
+) -> Result<UploadView, String> {
+    let now = now_wall_clock();
+    let view = with_graph_transaction(state, |graph| {
+        let upload_pos = upload_index(graph, upload_guid)?;
+        let template_pos = template_index(graph, template_guid)?;
+        let upload = graph.uploads_all[upload_pos].clone();
+        let template = graph.templates[template_pos].clone();
+        let placeholder_content = match placeholder_txt_path {
+            Some(path) => read_placeholder_file(&path),
+            None => read_template_placeholder(&upload, &template),
+        };
+        let upload =
+            apply_template_inner(graph, upload_guid, template_guid, &placeholder_content, now)?;
+        Ok(UploadView::from_upload(&upload))
+    })?;
+
+    schedule_all_uploads(state);
+    schedule_template_list(state);
+    Ok(view)
+}
+
+#[tauri::command]
+pub fn apply_template_to_upload(
+    state: tauri::State<AppState>,
+    upload_guid: uuid::Uuid,
+    template_guid: uuid::Uuid,
+    placeholder_txt_path: Option<String>,
+) -> Result<UploadView, String> {
+    apply_template_to_upload_impl(
+        state.inner(),
+        upload_guid,
+        template_guid,
+        placeholder_txt_path,
+    )
+}
+
+fn apply_single_template_attribute(
+    graph: &mut crate::persistence::save::ContentGraph,
+    upload_guid: uuid::Uuid,
+    attribute: UploadTemplateAttribute,
+    now: NaiveDateTime,
+) -> Result<crate::domain::upload::Upload, String> {
+    let upload_pos = upload_index(graph, upload_guid)?;
+    let original = graph.uploads_all[upload_pos].clone();
+    let template_id = original
+        .template_id
+        .ok_or_else(|| format!("upload {upload_guid} has no template"))?;
+    let template = graph
+        .template_by_id(&template_id)
+        .cloned()
+        .ok_or_else(|| format!("template {template_id} not found"))?;
+    if template.youtube_account_id != original.youtube_account_id {
+        return Err(crate::domain::upload::DomainError::AccountMismatch.to_string());
+    }
+
+    let placeholder_content = read_template_placeholder(&original, &template);
+    let mut full = original.clone();
+    template
+        .apply_to_upload(&mut full, now, &placeholder_content)
+        .map_err(|error| error.to_string())?;
+
+    let mut updated = original.clone();
+    match attribute {
+        UploadTemplateAttribute::All => {
+            updated = full;
+            let existing = existing_publish_ats(graph, template_id, upload_guid, &template);
+            template
+                .apply_publish_at(&mut updated, &existing, now)
+                .map_err(|error| error.to_string())?;
+        }
+        UploadTemplateAttribute::Title => updated.title = full.title,
+        UploadTemplateAttribute::Description => {
+            if template
+                .description
+                .as_deref()
+                .map(|description| !description.trim().is_empty())
+                .unwrap_or(false)
+            {
+                updated.description = full.description;
+            }
+        }
+        UploadTemplateAttribute::Tags => {
+            if !template.tags.is_empty() {
+                updated.tags = full.tags;
+            }
+        }
+        UploadTemplateAttribute::Visibility => updated.visibility = template.visibility,
+        UploadTemplateAttribute::VideoLanguage => {
+            updated.video_language = template.video_language.clone()
+        }
+        UploadTemplateAttribute::DescriptionLanguage => {
+            updated.description_language = template.description_language.clone();
+        }
+        UploadTemplateAttribute::PublishAt => {
+            updated.publish_at = None;
+            let existing = existing_publish_ats(graph, template_id, upload_guid, &template);
+            template
+                .apply_publish_at(&mut updated, &existing, now)
+                .map_err(|error| error.to_string())?;
+        }
+        UploadTemplateAttribute::Playlist => {
+            updated.playlist_id = if template.set_playlist_after_publication {
+                None
+            } else {
+                template.playlist_id.clone()
+            };
+        }
+        UploadTemplateAttribute::Category => updated.category_id = template.category_id,
+    }
+    updated.last_modified = now;
+    graph.uploads_all[upload_pos] = updated.clone();
+    Ok(updated)
+}
+
+pub fn reset_upload_to_template_impl(
+    state: &AppState,
+    guid: uuid::Uuid,
+    attribute: UploadTemplateAttribute,
+) -> Result<UploadView, String> {
+    let now = now_wall_clock();
+    let view = with_graph_transaction(state, |graph| {
+        let upload = apply_single_template_attribute(graph, guid, attribute, now)?;
+        Ok(UploadView::from_upload(&upload))
+    })?;
+    schedule_all_uploads(state);
+    Ok(view)
+}
+
+#[tauri::command]
+pub fn reset_upload_to_template(
+    state: tauri::State<AppState>,
+    guid: uuid::Uuid,
+    attribute: UploadTemplateAttribute,
+) -> Result<UploadView, String> {
+    reset_upload_to_template_impl(state.inner(), guid, attribute)
+}
+
+/// C# `resetUploadStatus` target selection (UploadViewModel:1014-1045):
+/// verify first; `Stopped` only when bytes were sent and current status is
+/// neither `Stopped` nor `Finished`; otherwise `ReadyForUpload`.
+fn reset_upload_status_target(
+    upload: &crate::domain::upload::Upload,
+    file_length: u64,
+) -> Option<crate::domain::enums::UplStatus> {
+    use crate::domain::enums::UplStatus;
+    if upload.verify_for_upload(file_length).is_err() {
+        return None;
+    }
+    if upload.bytes_sent > 0
+        && upload.status != UplStatus::Stopped
+        && upload.status != UplStatus::Finished
+    {
+        Some(UplStatus::Stopped)
+    } else {
+        Some(UplStatus::ReadyForUpload)
+    }
+}
+
+/// C# `resetUploadStatus` command body (UploadViewModel:1014-1045), retained
+/// separately from direct `set_upload_status`, which corresponds to
+/// `setPausedUploadStatus` / the `UploadStatus` setter for an explicit target.
+pub fn reset_upload_status_impl(state: &AppState, guid: uuid::Uuid) -> Result<UploadView, String> {
+    let now = now_wall_clock();
+    let view = with_graph_transaction(state, |graph| {
+        let index = upload_index(graph, guid)?;
+        let mut upload = graph.uploads_all[index].clone();
+        let length = upload_file_length(&upload);
+        let target = reset_upload_status_target(&upload, length).ok_or_else(|| {
+            "Upload can only be in paused state due to Youtube limitations.".to_string()
+        })?;
+        upload
+            .set_status_with_length(target, now, length)
+            .map_err(|error| error.to_string())?;
+        graph.uploads_all[index] = upload.clone();
+        Ok(UploadView::from_upload(&upload))
+    })?;
+    schedule_all_uploads(state);
+    Ok(view)
+}
+
+pub fn set_upload_status_impl(
+    state: &AppState,
+    guid: uuid::Uuid,
+    status: crate::domain::enums::UplStatus,
+) -> Result<UploadView, String> {
+    let now = now_wall_clock();
+    let view = with_graph_transaction(state, |graph| {
+        let index = upload_index(graph, guid)?;
+        let mut upload = graph.uploads_all[index].clone();
+        let length = upload_file_length(&upload);
+        upload
+            .set_status_with_length(status, now, length)
+            .map_err(|error| error.to_string())?;
+        graph.uploads_all[index] = upload.clone();
+        Ok(UploadView::from_upload(&upload))
+    })?;
+    schedule_all_uploads(state);
+    Ok(view)
+}
+
+#[tauri::command]
+pub fn set_upload_status(
+    state: tauri::State<AppState>,
+    guid: uuid::Uuid,
+    status: crate::domain::enums::UplStatus,
+) -> Result<UploadView, String> {
+    set_upload_status_impl(state.inner(), guid, status)
+}
+
+pub fn delete_upload_impl(state: &AppState, guid: uuid::Uuid) -> Result<(), String> {
+    let removed = with_graph_transaction(state, |graph| {
+        let had_template = graph
+            .upload_by_id(&guid)
+            .map(|upload| upload.template_id.is_some())
+            .unwrap_or(false);
+        let removed = graph.delete_uploads(|upload| upload.guid == guid, false);
+        if removed.is_empty() {
+            return Err(format!("upload {guid} not found"));
+        }
+        Ok((removed, had_template))
+    })?;
+
+    serialize_all_uploads(state)?;
+    serialize_upload_list(state)?;
+    if removed.1 {
+        serialize_template_list(state)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn delete_upload(state: tauri::State<AppState>, guid: uuid::Uuid) -> Result<(), String> {
+    delete_upload_impl(state.inner(), guid)
+}
+
+pub fn reorder_uploads_impl(
+    state: &AppState,
+    ordered_guids: Vec<uuid::Uuid>,
+) -> Result<(), String> {
+    with_graph_transaction(state, |graph| {
+        let current: std::collections::HashSet<uuid::Uuid> =
+            graph.upload_list_order.iter().copied().collect();
+        let requested: std::collections::HashSet<uuid::Uuid> =
+            ordered_guids.iter().copied().collect();
+        if ordered_guids.len() != graph.upload_list_order.len()
+            || requested.len() != ordered_guids.len()
+            || current != requested
+        {
+            return Err(
+                "ordered_guids must contain every current upload GUID exactly once".to_string(),
+            );
+        }
+        graph.upload_list_order = ordered_guids;
+        Ok(())
+    })?;
+    serialize_upload_list(state)
+}
+
+#[tauri::command]
+pub fn reorder_uploads(
+    state: tauri::State<AppState>,
+    ordered_guids: Vec<uuid::Uuid>,
+) -> Result<(), String> {
+    reorder_uploads_impl(state.inner(), ordered_guids)
+}
+
+fn absolute_path_string(path: &std::path::Path) -> String {
+    std::path::absolute(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+pub fn add_files_impl(
+    state: &AppState,
+    paths: Vec<String>,
+    fallback_account_id: uuid::Uuid,
+    consider_automation_dir: Option<bool>,
+) -> Result<AddFilesOutput, String> {
+    let consider_automation_dir = consider_automation_dir.unwrap_or(false);
+    let now = now_wall_clock();
+
+    let mut full_paths: Vec<std::path::PathBuf> =
+        paths.into_iter().map(std::path::PathBuf::from).collect();
+    full_paths.sort_by(|left, right| {
+        absolute_path_string(left)
+            .as_bytes()
+            .cmp(absolute_path_string(right).as_bytes())
+    });
+
+    let (added, result) = with_graph_transaction(state, |graph| {
+        let before_order: std::collections::HashSet<uuid::Uuid> =
+            graph.upload_list_order.iter().copied().collect();
+        let list_len_before = graph.upload_list_order.len();
+        let add_result = graph.add_files(
+            &full_paths,
+            fallback_account_id,
+            &|path| std::fs::metadata(path).ok().map(|metadata| metadata.len()),
+            consider_automation_dir,
+            now,
+        );
+        let _ = list_len_before;
+
+        let new_guids: Vec<uuid::Uuid> = graph
+            .upload_list_order
+            .iter()
+            .filter(|guid| !before_order.contains(guid))
+            .copied()
+            .collect();
+
+        for upload_guid in &new_guids {
+            let upload_pos = upload_index(graph, *upload_guid)?;
+            let upload = graph.uploads_all[upload_pos].clone();
+            let Some(template_id) = upload.template_id else {
+                continue;
+            };
+            let Some(template) = graph.template_by_id(&template_id).cloned() else {
+                continue;
+            };
+            let placeholder_content =
+                read_sibling_placeholder_txt(std::path::Path::new(&upload.file_path));
+            let mut updated = upload.clone();
+            template
+                .apply_to_upload(&mut updated, now, &placeholder_content)
+                .map_err(|error| error.to_string())?;
+            template.auto_set_thumbnail(&mut updated, now, |path| path.is_file());
+            let existing = existing_publish_ats(graph, template_id, *upload_guid, &template);
+            template
+                .apply_publish_at(&mut updated, &existing, now)
+                .map_err(|error| error.to_string())?;
+            updated.verify_and_set_upload_status_with_length(upload_file_length(&upload));
+            updated.last_modified = now;
+            let upload_pos = upload_index(graph, *upload_guid)?;
+            graph.uploads_all[upload_pos] = updated;
+        }
+
+        let added = new_guids
+            .iter()
+            .filter_map(|guid| graph.upload_by_id(guid))
+            .map(UploadView::from_upload)
+            .collect();
+        Ok((added, add_result))
+    })?;
+
+    serialize_all_uploads(state)?;
+    serialize_upload_list(state)?;
+    if result.template_auto_added {
+        serialize_template_list(state)?;
+    }
+
+    Ok(AddFilesOutput {
+        added,
+        result: AddFilesResultView::from(result),
+    })
+}
+
+#[tauri::command]
+pub fn add_files(
+    state: tauri::State<AppState>,
+    paths: Vec<String>,
+    fallback_account_id: uuid::Uuid,
+    consider_automation_dir: Option<bool>,
+) -> Result<AddFilesOutput, String> {
+    add_files_impl(
+        state.inner(),
+        paths,
+        fallback_account_id,
+        consider_automation_dir,
+    )
+}
+
+fn bulk_account_match(
+    upload: &crate::domain::upload::Upload,
+    account_filter: Option<uuid::Uuid>,
+) -> bool {
+    match account_filter {
+        None => true,
+        Some(account_id) => upload.youtube_account_id == account_id,
+    }
+}
+
+fn bulk_template_match(
+    upload: &crate::domain::upload::Upload,
+    template: BulkTemplateSelector,
+    account_filter: Option<uuid::Uuid>,
+) -> bool {
+    match template {
+        BulkTemplateSelector::All => bulk_account_match(upload, account_filter),
+        BulkTemplateSelector::None => {
+            upload.template_id.is_none() && bulk_account_match(upload, account_filter)
+        }
+        BulkTemplateSelector::Guid(template_id) => upload.template_id == Some(template_id),
+    }
+}
+
+fn bulk_status_match(upload: &crate::domain::upload::Upload, status: BulkStatusFilter) -> bool {
+    match status {
+        BulkStatusFilter::All => true,
+        BulkStatusFilter::UplStatus(status) => upload.status == status,
+    }
+}
+
+fn bulk_filter(
+    upload: &crate::domain::upload::Upload,
+    template: BulkTemplateSelector,
+    status: BulkStatusFilter,
+    account_filter: Option<uuid::Uuid>,
+) -> bool {
+    bulk_status_match(upload, status) && bulk_template_match(upload, template, account_filter)
+}
+
+pub fn bulk_delete_uploads_impl(
+    state: &AppState,
+    spec: BulkDeleteSpec,
+) -> Result<Vec<uuid::Uuid>, String> {
+    let removed = with_graph_transaction(state, |graph| {
+        Ok(graph.delete_uploads(
+            |upload| bulk_filter(upload, spec.template, spec.status, spec.account_filter),
+            spec.keep_last,
+        ))
+    })?;
+
+    serialize_all_uploads(state)?;
+    serialize_upload_list(state)?;
+    serialize_template_list(state)?;
+    Ok(removed)
+}
+
+#[tauri::command]
+pub fn bulk_delete_uploads(
+    state: tauri::State<AppState>,
+    spec: BulkDeleteSpec,
+) -> Result<Vec<uuid::Uuid>, String> {
+    bulk_delete_uploads_impl(state.inner(), spec)
+}
+
+pub fn bulk_reset_status_impl(
+    state: &AppState,
+    spec: BulkResetStatusSpec,
+) -> Result<Vec<uuid::Uuid>, String> {
+    let reset = with_graph_transaction(state, |graph| {
+        let mut matching: Vec<uuid::Uuid> = graph
+            .upload_list_uploads()
+            .iter()
+            .filter(|upload| bulk_filter(upload, spec.template, spec.status, spec.account_filter))
+            .map(|upload| upload.guid)
+            .collect();
+        matching.shrink_to_fit();
+        let reset_to_status = spec.reset_to_status;
+        let mut changed = Vec::new();
+        for upload_guid in matching {
+            let Some(index) = graph
+                .uploads_all
+                .iter()
+                .position(|upload| upload.guid == upload_guid)
+            else {
+                continue;
+            };
+            let mut upload = graph.uploads_all[index].clone();
+            let length = upload_file_length(&upload);
+            if upload.verify_for_upload(length).is_err() {
+                continue;
+            }
+            if reset_to_status == crate::domain::enums::UplStatus::Stopped
+                && !upload
+                    .resumable_session_uri
+                    .as_deref()
+                    .map(|uri| !uri.trim().is_empty())
+                    .unwrap_or(false)
+            {
+                continue; // upload cannot be stopped if it hasn't been started
+            }
+            let now = now_wall_clock();
+            upload
+                .set_status_with_length(reset_to_status, now, length)
+                .map_err(|error| error.to_string())?;
+            graph.uploads_all[index] = upload;
+            changed.push(upload_guid);
+        }
+        Ok(changed)
+    })?;
+
+    serialize_all_uploads(state)?;
+    Ok(reset)
+}
+
+#[tauri::command]
+pub fn bulk_reset_status(
+    state: tauri::State<AppState>,
+    spec: BulkResetStatusSpec,
+) -> Result<Vec<uuid::Uuid>, String> {
+    bulk_reset_status_impl(state.inner(), spec)
+}
+
+fn upload_has_no_resumable_session(upload: &crate::domain::upload::Upload) -> bool {
+    upload
+        .resumable_session_uri
+        .as_deref()
+        .map(|uri| uri.trim().is_empty())
+        .unwrap_or(true)
+}
+
+pub fn bulk_reset_attributes_impl(
+    state: &AppState,
+    spec: BulkResetAttributesSpec,
+) -> Result<Vec<uuid::Uuid>, String> {
+    let reset = with_graph_transaction(state, |graph| {
+        let matching: Vec<uuid::Uuid> = graph
+            .upload_list_uploads()
+            .iter()
+            .filter(|upload| upload_has_no_resumable_session(upload))
+            .filter(|upload| bulk_template_match(upload, spec.template, spec.account_filter))
+            .map(|upload| upload.guid)
+            .collect();
+        let mut changed = Vec::new();
+
+        // C# resetAttributes clears PublishAt for All/PublishAt first, so
+        // earlier rescheduling does not block potential slots.
+        if spec.attribute == UploadTemplateAttribute::All
+            || spec.attribute == UploadTemplateAttribute::PublishAt
+        {
+            for upload_guid in &matching {
+                if let Some(upload) = graph
+                    .uploads_all
+                    .iter_mut()
+                    .find(|upload| upload.guid == *upload_guid)
+                {
+                    upload.publish_at = None;
+                }
+            }
+        }
+
+        let now = now_wall_clock();
+        for upload_guid in matching {
+            apply_single_template_attribute(graph, upload_guid, spec.attribute, now)?;
+            changed.push(upload_guid);
+        }
+        Ok(changed)
+    })?;
+
+    serialize_all_uploads(state)?;
+    Ok(reset)
+}
+
+#[tauri::command]
+pub fn bulk_reset_attributes(
+    state: tauri::State<AppState>,
+    spec: BulkResetAttributesSpec,
+) -> Result<Vec<uuid::Uuid>, String> {
+    bulk_reset_attributes_impl(state.inner(), spec)
+}
+
+fn template_account_filter_match(
+    template: &crate::domain::template::Template,
+    account_filter: Option<uuid::Uuid>,
+) -> bool {
+    match account_filter {
+        None => true,
+        Some(account_id) => template.youtube_account_id == account_id,
+    }
+}
+
+fn set_start_date_on_schedule(
+    schedule: &mut crate::domain::schedule::Schedule,
+    start_date: NaiveDateTime,
+    now: NaiveDateTime,
+) {
+    schedule.ignore_uploads_before = Some(now);
+    schedule.start_date = start_date;
+}
+
+pub fn recalculate_publish_at_impl(
+    state: &AppState,
+    template_selector: BulkTemplateSelector,
+    start_date: Option<NaiveDateTime>,
+    account_filter: Option<uuid::Uuid>,
+) -> Result<Vec<uuid::Uuid>, String> {
+    let now = now_wall_clock();
+    let changed = with_graph_transaction(state, |graph| match template_selector {
+        BulkTemplateSelector::All => {
+            if let Some(start_date) = start_date {
+                for template in graph.templates.iter_mut() {
+                    if !template_account_filter_match(template, account_filter) {
+                        continue;
+                    }
+                    if let Some(schedule) = template.publish_at_schedule.as_mut() {
+                        set_start_date_on_schedule(schedule, start_date, now);
+                    }
+                }
+            }
+
+            let matching_templates: Vec<uuid::Uuid> = graph
+                .templates
+                .iter()
+                .map(|template| template.guid)
+                .collect();
+            let mut matching_uploads = Vec::new();
+            for upload in graph.upload_list_uploads() {
+                let Some(template_id) = upload.template_id else {
+                    continue;
+                };
+                if !matching_templates.contains(&template_id) {
+                    continue;
+                }
+                let Some(template) = graph.template_by_id(&template_id) else {
+                    continue;
+                };
+                if !template.use_publish_at_schedule
+                    || upload.status != crate::domain::enums::UplStatus::ReadyForUpload
+                {
+                    continue;
+                }
+                if !template_account_filter_match(template, account_filter) {
+                    continue;
+                }
+                matching_uploads.push(upload.guid);
+            }
+
+            for upload_guid in &matching_uploads {
+                if let Some(upload) = graph
+                    .uploads_all
+                    .iter_mut()
+                    .find(|upload| upload.guid == *upload_guid)
+                {
+                    upload.publish_at = None;
+                }
+            }
+            for upload_guid in matching_uploads.iter().copied() {
+                apply_single_template_attribute(
+                    graph,
+                    upload_guid,
+                    UploadTemplateAttribute::PublishAt,
+                    now,
+                )?;
+            }
+            Ok(matching_uploads)
+        }
+        BulkTemplateSelector::Guid(template_id) => {
+            let template_pos = template_index(graph, template_id)?;
+            if let Some(start_date) = start_date {
+                if let Some(schedule) = graph.templates[template_pos].publish_at_schedule.as_mut() {
+                    set_start_date_on_schedule(schedule, start_date, now);
+                }
+            }
+            let matching_uploads: Vec<uuid::Uuid> =
+                if graph.templates[template_pos].use_publish_at_schedule {
+                    graph
+                        .upload_list_uploads()
+                        .iter()
+                        .filter(|upload| upload.template_id == Some(template_id))
+                        .filter(|upload| {
+                            upload.status == crate::domain::enums::UplStatus::ReadyForUpload
+                        })
+                        .map(|upload| upload.guid)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+            for upload_guid in &matching_uploads {
+                if let Some(upload) = graph
+                    .uploads_all
+                    .iter_mut()
+                    .find(|upload| upload.guid == *upload_guid)
+                {
+                    upload.publish_at = None;
+                }
+            }
+            for upload_guid in matching_uploads.iter().copied() {
+                apply_single_template_attribute(
+                    graph,
+                    upload_guid,
+                    UploadTemplateAttribute::PublishAt,
+                    now,
+                )?;
+            }
+            Ok(matching_uploads)
+        }
+        BulkTemplateSelector::None => Ok(Vec::new()),
+    })?;
+
+    serialize_all_uploads(state)?;
+    serialize_template_list(state)?;
+    Ok(changed)
+}
+
+/// Tauri `recalculate_publish_at`. `account_filter` mirrors C#
+/// `youtubeAccountForFiltering`; `None` = dummy `All`. (The printed Task
+/// 3 signature names `template_selector` + `start_date`; this command
+/// preserves those two required parameters and exposes C#'s account filter
+/// as an optional third parameter.)
+#[tauri::command]
+pub fn recalculate_publish_at(
+    state: tauri::State<AppState>,
+    template_selector: BulkTemplateSelector,
+    start_date: Option<NaiveDateTime>,
+    account_filter: Option<uuid::Uuid>,
+) -> Result<Vec<uuid::Uuid>, String> {
+    recalculate_publish_at_impl(state.inner(), template_selector, start_date, account_filter)
+}
+
+fn copy_image_to_storage_folder(
+    image_file_path: Option<&str>,
+    storage_folder: &std::path::Path,
+) -> Result<Option<String>, String> {
+    let Some(image_file_path) = image_file_path.filter(|path| !path.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let source_path = std::path::PathBuf::from(image_file_path);
+    let source_folder = source_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new(""));
+    let source_folder_full =
+        std::path::absolute(source_folder).unwrap_or_else(|_| source_folder.to_path_buf());
+    let storage_full =
+        std::path::absolute(storage_folder).unwrap_or_else(|_| storage_folder.to_path_buf());
+    if full_path_lower(&source_folder_full) == full_path_lower(&storage_full) {
+        return Ok(Some(image_file_path.to_string()));
+    }
+
+    let file_name = source_path
+        .file_name()
+        .ok_or_else(|| format!("image path {image_file_path:?} has no file name"))?
+        .to_os_string();
+    let source_extension = source_path
+        .extension()
+        .map(|extension| extension.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let source_stem = source_path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    std::fs::create_dir_all(storage_folder).map_err(|error| error.to_string())?;
+    let target_file_path = storage_folder.join(&file_name);
+    let target_file_path = if target_file_path.exists() {
+        find_file_name_appendix(storage_folder, &source_stem, &source_extension, 2)
+    } else {
+        target_file_path
+    };
+    std::fs::copy(&source_path, &target_file_path).map_err(|error| error.to_string())?;
+    Ok(Some(target_file_path.to_string_lossy().into_owned()))
+}
+
+fn find_file_name_appendix(
+    storage_folder: &std::path::Path,
+    file_stem: &str,
+    extension: &str,
+    appendix: u32,
+) -> std::path::PathBuf {
+    let extension_with_dot = if extension.is_empty() {
+        String::new()
+    } else {
+        format!(".{extension}")
+    };
+    let candidate = storage_folder.join(format!("{file_stem}{appendix}{extension_with_dot}"));
+    if candidate.exists() {
+        find_file_name_appendix(storage_folder, file_stem, extension, appendix + 1)
+    } else {
+        candidate
+    }
+}
+
+fn full_path_lower(path: &std::path::Path) -> String {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut text = absolute.to_string_lossy().to_lowercase();
+    while text.ends_with('\\') || text.ends_with('/') {
+        text.pop();
+    }
+    text
+}
+
+fn same_file_path(left: &std::path::Path, right: &std::path::Path) -> bool {
+    full_path_lower(left) == full_path_lower(right)
+}
+
+fn template_image_storage_dir(state: &AppState, kind: TemplateImageKind) -> std::path::PathBuf {
+    let folder = match kind {
+        TemplateImageKind::Banner => "TemplateImages",
+        TemplateImageKind::FallbackThumbnail => "FallbackThumbnailImages",
+    };
+    state.store.paths().dir.join(folder)
+}
+
+fn image_kind_field(
+    template: &crate::domain::template::Template,
+    kind: TemplateImageKind,
+) -> Option<&String> {
+    match kind {
+        TemplateImageKind::Banner => template.image_file_path.as_ref(),
+        TemplateImageKind::FallbackThumbnail => template.thumbnail_fallback_file_path.as_ref(),
+    }
+}
+
+fn image_kind_field_mut(
+    template: &mut crate::domain::template::Template,
+    kind: TemplateImageKind,
+) -> &mut Option<String> {
+    match kind {
+        TemplateImageKind::Banner => &mut template.image_file_path,
+        TemplateImageKind::FallbackThumbnail => &mut template.thumbnail_fallback_file_path,
+    }
+}
+
+fn delete_image_if_possible(
+    state: &AppState,
+    image_file_path: Option<&str>,
+    kind: TemplateImageKind,
+) -> Result<(), String> {
+    let Some(image_file_path) = image_file_path.filter(|path| !path.trim().is_empty()) else {
+        return Ok(());
+    };
+    let image_path = std::path::PathBuf::from(image_file_path);
+    let Some(image_folder) = image_path.parent() else {
+        return Ok(());
+    };
+    let storage_folder = template_image_storage_dir(state, kind);
+    if full_path_lower(image_folder) != full_path_lower(&storage_folder) {
+        return Ok(());
+    }
+
+    let graph = state.store.graph_snapshot();
+    let template_references = graph.templates.iter().any(|template| {
+        image_kind_field(template, kind)
+            .map(|candidate| same_file_path(std::path::Path::new(candidate), &image_path))
+            .unwrap_or(false)
+    });
+    let upload_references = graph.uploads_all.iter().any(|upload| {
+        upload
+            .thumbnail_file_path
+            .as_deref()
+            .map(|candidate| same_file_path(std::path::Path::new(candidate), &image_path))
+            .unwrap_or(false)
+    });
+    if !template_references && !upload_references && image_path.is_file() {
+        std::fs::remove_file(&image_path).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+pub fn set_template_image_impl(
+    state: &AppState,
+    guid: uuid::Uuid,
+    path: Option<String>,
+    kind: TemplateImageKind,
+) -> Result<TemplateView, String> {
+    let now = now_wall_clock();
+    let storage_folder = template_image_storage_dir(state, kind);
+    let old_path = {
+        let graph = state.store.graph_snapshot();
+        let template_pos = template_index(&graph, guid)?;
+        image_kind_field(&graph.templates[template_pos], kind).cloned()
+    };
+
+    let new_path = match path.as_deref().filter(|path| !path.trim().is_empty()) {
+        Some(path) => copy_image_to_storage_folder(Some(path), &storage_folder)?,
+        None => None,
+    };
+
+    let view = with_graph_transaction(state, |graph| {
+        let template_pos = template_index(graph, guid)?;
+        *image_kind_field_mut(&mut graph.templates[template_pos], kind) = new_path.clone();
+        graph.templates[template_pos].last_modified = now;
+        Ok(TemplateView::from_template(&graph.templates[template_pos]))
+    })?;
+
+    schedule_template_list(state);
+    delete_image_if_possible(state, old_path.as_deref(), kind)?;
+    Ok(view)
+}
+
+#[tauri::command]
+pub fn set_template_image(
+    state: tauri::State<AppState>,
+    guid: uuid::Uuid,
+    path: Option<String>,
+    kind: TemplateImageKind,
+) -> Result<TemplateView, String> {
+    set_template_image_impl(state.inner(), guid, path, kind)
+}
+
+fn automation_settings_from_view(
+    view: &crate::dto::AutomationSettingsView,
+) -> crate::domain::automation_settings::AutomationSettings {
+    crate::domain::automation_settings::AutomationSettings {
+        add_new_files_automatically: view.add_new_files_automatically,
+        file_filter: view.file_filter.clone(),
+        deviating_folder_path: view.deviating_folder_path.clone(),
+        add_with_status: view.add_with_status,
+        start_uploading_after_add: view.start_uploading_after_add,
+        execute_after_each_path: view.execute_after_each_path.clone(),
+        execute_after_template_path: view.execute_after_template_path.clone(),
+        execute_after_all_path: view.execute_after_all_path.clone(),
+    }
+}
+
+pub fn create_template_impl(
+    state: &AppState,
+    input: CreateTemplateInput,
+) -> Result<TemplateView, String> {
+    if input.name.trim().is_empty() {
+        return Err("Template name must not be null or empty.".to_string());
+    }
+    let graph = state.store.graph_snapshot();
+    if graph.account_by_id(&input.youtube_account_id).is_none() {
+        return Err(format!(
+            "YouTube account {} not found",
+            input.youtube_account_id
+        ));
+    }
+
+    let now = now_wall_clock();
+    let template_image_dir = state.store.paths().dir.join("TemplateImages");
+    let image_file_path =
+        copy_image_to_storage_folder(input.image_file_path.as_deref(), &template_image_dir)?;
+
+    let template = crate::domain::template::Template {
+        guid: uuid::Uuid::new_v4(),
+        created: now,
+        last_modified: now,
+        name: input.name,
+        title: None,
+        description: None,
+        tags: Vec::new(),
+        visibility: crate::domain::enums::Visibility::Private,
+        upload_ids: Vec::new(),
+        image_file_path,
+        template_mode: input.template_mode,
+        root_folder_path: input.root_folder_path,
+        part_of_file_name: input.part_of_file_name,
+        thumbnail_folder_path: None,
+        thumbnail_fallback_file_path: None,
+        is_default: false,
+        placeholder_folder_path: None,
+        playlist_id: None,
+        use_publish_at_schedule: false,
+        publish_at_schedule: None,
+        set_playlist_after_publication: false,
+        video_language: None,
+        description_language: None,
+        category_id: None,
+        youtube_account_id: input.youtube_account_id,
+        enable_automation: false,
+        automation_settings: None,
+    };
+    let view = TemplateView::from_template(&template);
+    let result_view = with_graph_transaction(state, |graph| {
+        graph.templates.push(template);
+        Ok(view.clone())
+    })?;
+    serialize_template_list(state)?;
+    Ok(result_view)
+}
+
+#[tauri::command]
+pub fn create_template(
+    state: tauri::State<AppState>,
+    input: CreateTemplateInput,
+) -> Result<TemplateView, String> {
+    create_template_impl(state.inner(), input)
+}
+
+pub fn update_template_impl(
+    state: &AppState,
+    guid: uuid::Uuid,
+    patch: TemplatePatch,
+) -> Result<TemplateView, String> {
+    let now = now_wall_clock();
+    let view = with_graph_transaction(state, |graph| {
+        let template_pos = template_index(graph, guid)?;
+        let mut template = graph.templates[template_pos].clone();
+
+        if let Some(name) = patch.name {
+            if name.trim().is_empty() {
+                return Err("Template name must not be null or empty.".to_string());
+            }
+            template.name = name;
+        }
+        if let Some(title) = patch.title {
+            template.title = title;
+        }
+        if let Some(description) = patch.description {
+            template.description = description;
+        }
+        if let Some(tags) = patch.tags {
+            template.tags = tags;
+        }
+        if let Some(template_mode) = patch.template_mode {
+            template.template_mode = template_mode;
+        }
+        if let Some(root_folder_path) = patch.root_folder_path {
+            template.root_folder_path = root_folder_path;
+        }
+        if let Some(part_of_file_name) = patch.part_of_file_name {
+            template.part_of_file_name = part_of_file_name;
+        }
+        if let Some(thumbnail_folder_path) = patch.thumbnail_folder_path {
+            template.thumbnail_folder_path = thumbnail_folder_path;
+        }
+        if let Some(placeholder_folder_path) = patch.placeholder_folder_path {
+            template.placeholder_folder_path = placeholder_folder_path;
+        }
+        if let Some(playlist_id) = patch.playlist_id {
+            template.playlist_id = playlist_id;
+        }
+        if let Some(set_playlist_after_publication) = patch.set_playlist_after_publication {
+            template.set_playlist_after_publication = set_playlist_after_publication;
+        }
+        if let Some(video_language) = patch.video_language {
+            template.video_language = video_language;
+        }
+        if let Some(description_language) = patch.description_language {
+            template.description_language = description_language;
+        }
+        if let Some(category_id) = patch.category_id {
+            template.category_id = category_id;
+        }
+        if let Some(schedule) = patch.publish_at_schedule {
+            template.publish_at_schedule = schedule;
+        }
+        if let Some(enable_automation) = patch.enable_automation {
+            template.enable_automation = enable_automation;
+        }
+        if let Some(automation_settings) = patch.automation_settings {
+            template.automation_settings = automation_settings
+                .as_ref()
+                .map(automation_settings_from_view);
+        }
+        if template.enable_automation && template.automation_settings.is_none() {
+            template.automation_settings =
+                Some(crate::domain::automation_settings::AutomationSettings::default());
+        }
+
+        // C# `SelectedVisibility`: leaving Private with a schedule active
+        // disables `UsePublishAtSchedule`; the schedule value itself is kept.
+        if let Some(visibility) = patch.visibility {
+            if visibility != crate::domain::enums::Visibility::Private
+                && template.visibility == crate::domain::enums::Visibility::Private
+                && template.use_publish_at_schedule
+            {
+                template.use_publish_at_schedule = false;
+            }
+            template.visibility = visibility;
+        }
+        // C# `UsePublishAtSchedule`: enabling forces Private, creates a
+        // schedule when absent; `PublishAtSchedule` presence is the interlock.
+        if let Some(use_publish_at_schedule) = patch.use_publish_at_schedule {
+            if use_publish_at_schedule && !template.use_publish_at_schedule {
+                if template.visibility != crate::domain::enums::Visibility::Private {
+                    template.visibility = crate::domain::enums::Visibility::Private;
+                }
+                if template.publish_at_schedule.is_none() {
+                    template.publish_at_schedule =
+                        Some(crate::domain::schedule::Schedule::new(now));
+                }
+            }
+            template.use_publish_at_schedule = use_publish_at_schedule;
+        }
+        if template.use_publish_at_schedule && template.publish_at_schedule.is_none() {
+            template.publish_at_schedule = Some(crate::domain::schedule::Schedule::new(now));
+        }
+
+        if patch.is_default == Some(true) {
+            for other in graph.templates.iter_mut() {
+                if other.guid != guid {
+                    other.is_default = false;
+                }
+            }
+        }
+        // We cloned `template`; apply scalar `is_default`, then write back.
+        let template_pos = template_index(graph, guid)?;
+        let mut write_back = template;
+        if let Some(is_default) = patch.is_default {
+            write_back.is_default = is_default;
+        }
+        write_back.last_modified = now;
+        graph.templates[template_pos] = write_back.clone();
+        Ok(TemplateView::from_template(&write_back))
+    })?;
+
+    schedule_template_list(state);
+    Ok(view)
+}
+
+#[tauri::command]
+pub fn update_template(
+    state: tauri::State<AppState>,
+    guid: uuid::Uuid,
+    patch: TemplatePatch,
+) -> Result<TemplateView, String> {
+    update_template_impl(state.inner(), guid, patch)
+}
+
+pub fn copy_template_impl(state: &AppState, guid: uuid::Uuid) -> Result<TemplateView, String> {
+    let now = now_wall_clock();
+    let original = {
+        let graph = state.store.graph_snapshot();
+        let template_pos = template_index(&graph, guid)?;
+        graph.templates[template_pos].clone()
+    };
+    let name = format!("Copy of {}", original.name);
+    let template_image_dir = state.store.paths().dir.join("TemplateImages");
+    let image_file_path =
+        copy_image_to_storage_folder(original.image_file_path.as_deref(), &template_image_dir)?;
+
+    let copied = crate::domain::template::Template {
+        guid: uuid::Uuid::new_v4(),
+        created: now,
+        last_modified: now,
+        name,
+        title: original.title.clone(),
+        description: original.description.clone(),
+        tags: original.tags.clone(),
+        visibility: original.visibility,
+        upload_ids: Vec::new(),
+        image_file_path,
+        template_mode: original.template_mode,
+        root_folder_path: original.root_folder_path.clone(),
+        part_of_file_name: original.part_of_file_name.clone(),
+        thumbnail_folder_path: original.thumbnail_folder_path.clone(),
+        thumbnail_fallback_file_path: original.thumbnail_fallback_file_path.clone(),
+        is_default: false,
+        placeholder_folder_path: original.placeholder_folder_path.clone(),
+        playlist_id: original.playlist_id.clone(),
+        use_publish_at_schedule: original.use_publish_at_schedule,
+        publish_at_schedule: original.publish_at_schedule.clone(),
+        set_playlist_after_publication: original.set_playlist_after_publication,
+        video_language: original.video_language.clone(),
+        description_language: original.description_language.clone(),
+        category_id: original.category_id,
+        youtube_account_id: original.youtube_account_id,
+        enable_automation: original.enable_automation,
+        automation_settings: original.automation_settings.clone(),
+    };
+    let view = TemplateView::from_template(&copied);
+    let result = with_graph_transaction(state, |graph| {
+        graph.templates.push(copied);
+        Ok(view.clone())
+    })?;
+    serialize_template_list(state)?;
+    Ok(result)
+}
+
+#[tauri::command]
+pub fn copy_template(
+    state: tauri::State<AppState>,
+    guid: uuid::Uuid,
+) -> Result<TemplateView, String> {
+    copy_template_impl(state.inner(), guid)
+}
+
+pub fn delete_template_impl(state: &AppState, guid: uuid::Uuid) -> Result<(), String> {
+    let (old_banner, old_fallback) = with_graph_transaction(state, |graph| {
+        let template_pos = template_index(graph, guid)?;
+        let old_banner = graph.templates[template_pos].image_file_path.clone();
+        let old_fallback = graph.templates[template_pos]
+            .thumbnail_fallback_file_path
+            .clone();
+        graph.templates.remove(template_pos);
+        for upload in graph.uploads_all.iter_mut() {
+            if upload.template_id == Some(guid) {
+                upload.template_id = None;
+                upload.last_modified = now_wall_clock();
+            }
+        }
+
+        // Rebuild pool invariants as `ContentStore::resync_upload_pool`
+        // would: keep upload-list entries + uploads referenced by any
+        // remaining template; drop template-only unreferenced uploads.
+        let list_guids: std::collections::HashSet<uuid::Uuid> =
+            graph.upload_list_order.iter().copied().collect();
+        let referenced: std::collections::HashSet<uuid::Uuid> = graph
+            .templates
+            .iter()
+            .flat_map(|template| template.upload_ids.iter().copied())
+            .collect();
+        graph.uploads_all.retain(|upload| {
+            list_guids.contains(&upload.guid) || referenced.contains(&upload.guid)
+        });
+
+        Ok((old_banner, old_fallback))
+    })?;
+
+    serialize_all_uploads(state)?;
+    serialize_template_list(state)?;
+    delete_image_if_possible(state, old_banner.as_deref(), TemplateImageKind::Banner)?;
+    delete_image_if_possible(
+        state,
+        old_fallback.as_deref(),
+        TemplateImageKind::FallbackThumbnail,
+    )?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn delete_template(state: tauri::State<AppState>, guid: uuid::Uuid) -> Result<(), String> {
+    delete_template_impl(state.inner(), guid)
+}
+
+pub fn set_template_account_impl(
+    state: &AppState,
+    guid: uuid::Uuid,
+    account_id: uuid::Uuid,
+) -> Result<TemplateView, String> {
+    let now = now_wall_clock();
+    let view = with_graph_transaction(state, |graph| {
+        if graph.account_by_id(&account_id).is_none() {
+            return Err(format!("YouTube account {account_id} not found"));
+        }
+        let template_pos = template_index(graph, guid)?;
+        let account_changed = graph.templates[template_pos].youtube_account_id != account_id;
+        if account_changed {
+            let referenced: Vec<uuid::Uuid> = graph.templates[template_pos].upload_ids.clone();
+            for upload in graph.uploads_all.iter_mut() {
+                if upload.template_id == Some(guid) || referenced.contains(&upload.guid) {
+                    upload.template_id = None;
+                    upload.last_modified = now;
+                }
+            }
+            graph.templates[template_pos].upload_ids.clear();
+        }
+        graph.templates[template_pos].youtube_account_id = account_id;
+        graph.templates[template_pos].last_modified = now;
+        Ok(TemplateView::from_template(&graph.templates[template_pos]))
+    })?;
+
+    serialize_template_list(state)?;
+    serialize_all_uploads(state)?;
+    Ok(view)
+}
+
+#[tauri::command]
+pub fn set_template_account(
+    state: tauri::State<AppState>,
+    guid: uuid::Uuid,
+    account_id: uuid::Uuid,
+) -> Result<TemplateView, String> {
+    set_template_account_impl(state.inner(), guid, account_id)
+}
+
+pub fn get_template_finished_uploads_impl(
+    state: &AppState,
+    guid: uuid::Uuid,
+) -> Result<Vec<TemplateFinishedUploadView>, String> {
+    let graph = state.store.graph_snapshot();
+    let template_pos = template_index(&graph, guid)?;
+    let template = &graph.templates[template_pos];
+    Ok(template
+        .upload_ids
+        .iter()
+        .filter_map(|upload_id| graph.upload_by_id(upload_id))
+        .filter(|upload| upload.status == crate::domain::enums::UplStatus::Finished)
+        .map(|upload| TemplateFinishedUploadView {
+            video_id: upload.video_id.clone(),
+            title: upload.title.clone(),
+            exists_on_youtube: !upload.not_exists_on_youtube,
+        })
+        .collect())
+}
+
+#[tauri::command]
+pub fn get_template_finished_uploads(
+    state: tauri::State<AppState>,
+    guid: uuid::Uuid,
+) -> Result<Vec<TemplateFinishedUploadView>, String> {
+    get_template_finished_uploads_impl(state.inner(), guid)
+}
+
+pub fn update_playlist_title_impl(
+    state: &AppState,
+    id: String,
+    title: String,
+) -> Result<PlaylistView, String> {
+    let now = now_wall_clock();
+    let view = with_graph_transaction(state, |graph| {
+        let playlist = graph
+            .playlists
+            .iter_mut()
+            .find(|playlist| playlist.playlist_id == id)
+            .ok_or_else(|| format!("playlist {id} not found"))?;
+        playlist.title = title;
+        playlist.last_modified = now;
+        Ok(PlaylistView::from_playlist(playlist))
+    })?;
+    serialize_playlist_list(state)?;
+    Ok(view)
+}
+
+#[tauri::command]
+pub fn update_playlist_title(
+    state: tauri::State<AppState>,
+    id: String,
+    title: String,
+) -> Result<PlaylistView, String> {
+    update_playlist_title_impl(state.inner(), id, title)
+}
+
+pub fn delete_playlist_impl(state: &AppState, id: String) -> Result<(), String> {
+    let now = now_wall_clock();
+    let removed = with_graph_transaction(state, |graph| {
+        let before = graph.playlists.len();
+        graph
+            .playlists
+            .retain(|playlist| playlist.playlist_id != id);
+        if graph.playlists.len() == before {
+            return Err(format!("playlist {id} not found"));
+        }
+        for upload in graph.uploads_all.iter_mut() {
+            if upload.playlist_id.as_deref() == Some(id.as_str()) {
+                upload.playlist_id = None;
+                upload.last_modified = now;
+            }
+        }
+        for template in graph.templates.iter_mut() {
+            if template.playlist_id.as_deref() == Some(id.as_str()) {
+                template.playlist_id = None;
+                template.last_modified = now;
+            }
+        }
+        Ok(())
+    })?;
+    let _ = removed;
+    serialize_all_uploads(state)?;
+    serialize_template_list(state)?;
+    serialize_playlist_list(state)?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn delete_playlist(state: tauri::State<AppState>, id: String) -> Result<(), String> {
+    delete_playlist_impl(state.inner(), id)
+}
+
+pub async fn fetch_youtube_playlists_impl(
+    state: &AppState,
+    account_id: uuid::Uuid,
+) -> Result<FetchYoutubePlaylistsView, String> {
+    let (refresh_token, credentials, use_custom_youtube_api_credentials) = {
+        let graph = state.store.graph_snapshot();
+        let account = graph
+            .account_by_id(&account_id)
+            .ok_or_else(|| format!("YouTube account {account_id} not found"))?
+            .clone();
+        let settings = state.store.settings_snapshot();
+        let snapshot = crate::youtube::credentials::CredentialSnapshot::from_settings(&settings);
+        let credentials = crate::youtube::credentials::resolve_credentials(&snapshot);
+        let refresh_token = account
+            .active_refresh_token(use_custom_youtube_api_credentials(
+                settings.use_custom_youtube_api_credentials,
+            ))
+            .map(str::to_string);
+        (
+            refresh_token,
+            credentials,
+            settings.use_custom_youtube_api_credentials,
+        )
+    };
+    let _ = use_custom_youtube_api_credentials;
+
+    let outcome = crate::youtube::playlists::get_playlists(
+        state.token_service.as_ref(),
+        account_id,
+        refresh_token.as_deref(),
+        (credentials.0.as_str(), credentials.1.as_str()),
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+
+    Ok(FetchYoutubePlaylistsView {
+        playlists: outcome
+            .playlists
+            .into_iter()
+            .map(|playlist| PlaylistView {
+                id: playlist.id,
+                title: playlist.title,
+                account_id,
+            })
+            .collect(),
+        status_information: outcome
+            .status_information
+            .as_ref()
+            .map(crate::dto::StatusInformationView::from_status_information),
+    })
+}
+
+fn use_custom_youtube_api_credentials(value: bool) -> bool {
+    value
+}
+
+#[tauri::command]
+pub async fn fetch_youtube_playlists(
+    state: tauri::State<'_, AppState>,
+    account_id: uuid::Uuid,
+) -> Result<FetchYoutubePlaylistsView, String> {
+    fetch_youtube_playlists_impl(state.inner(), account_id).await
+}
+
+fn add_playlists_from_fetched_impl(
+    state: &AppState,
+    account_id: uuid::Uuid,
+    ids: Vec<String>,
+    fetched: Vec<PlaylistView>,
+    now: NaiveDateTime,
+) -> Result<Vec<PlaylistView>, String> {
+    // Confirm account exists (fetch normally already did).
+    {
+        let graph = state.store.graph_snapshot();
+        if graph.account_by_id(&account_id).is_none() {
+            return Err(format!("YouTube account {account_id} not found"));
+        }
+    }
+
+    let mut added = Vec::new();
+    with_graph_transaction(state, |graph| {
+        let mut requested_seen = std::collections::HashSet::new();
+        for id in ids {
+            if !requested_seen.insert(id.clone()) {
+                continue;
+            }
+            if graph.playlists.iter().any(|playlist| {
+                playlist.playlist_id == id && playlist.youtube_account_id == account_id
+            }) {
+                continue;
+            }
+            let fetched_playlist = fetched
+                .iter()
+                .find(|playlist| playlist.id == id)
+                .ok_or_else(|| format!("playlist id {id} was not returned by YouTube"))?;
+            let playlist = crate::domain::playlist::Playlist {
+                playlist_id: id,
+                title: fetched_playlist.title.clone(),
+                created: now,
+                last_modified: now,
+                not_exists_on_youtube: false,
+                youtube_account_id: account_id,
+            };
+            added.push(PlaylistView::from_playlist(&playlist));
+            graph.playlists.push(playlist);
+        }
+        Ok(())
+    })?;
+
+    serialize_playlist_list(state)?;
+    Ok(added)
+}
+
+pub async fn add_playlists_impl(
+    state: &AppState,
+    account_id: uuid::Uuid,
+    ids: Vec<String>,
+) -> Result<Vec<PlaylistView>, String> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let fetched = fetch_youtube_playlists_impl(state, account_id)
+        .await?
+        .playlists;
+    let now = now_wall_clock();
+    add_playlists_from_fetched_impl(state, account_id, ids, fetched, now)
+}
+
+#[tauri::command]
+pub async fn add_playlists(
+    state: tauri::State<'_, AppState>,
+    account_id: uuid::Uuid,
+    ids: Vec<String>,
+) -> Result<Vec<PlaylistView>, String> {
+    add_playlists_impl(state.inner(), account_id, ids).await
 }
 
 #[cfg(test)]
@@ -927,5 +3020,808 @@ mod tests {
         let state = test_state(tmp.path());
         let view = get_settings_impl(&state);
         assert_eq!(view.last_auto_add_to_playlist, dotnet_min_naive());
+    }
+}
+
+#[cfg(test)]
+mod task3_tests {
+    use super::*;
+    use crate::LoadOutcomeSummary;
+    use crate::domain::account::YoutubeAccount;
+    use crate::domain::enums::ScheduleFrequency;
+    use crate::domain::enums::{TemplateMode, UplStatus, Visibility};
+    use crate::domain::schedule::Schedule;
+    use crate::domain::schedule_time::ScheduleTime;
+    use crate::domain::template::Template;
+    use crate::domain::upload::Upload;
+    use crate::persistence::load::ReserializeFlags;
+    use crate::persistence::paths::StoragePaths;
+    use crate::persistence::save::{ContentGraph, ContentStore};
+    use crate::tracer::Tracer;
+    use crate::youtube::token_cache::TokenService;
+    use chrono::{NaiveDate, NaiveDateTime};
+    use std::path::Path;
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    const ACCOUNT_ID: Uuid = Uuid::from_u128(1);
+    const TEMPLATE_ID: Uuid = Uuid::from_u128(2);
+
+    fn now() -> NaiveDateTime {
+        NaiveDate::from_ymd_opt(2026, 12, 11)
+            .unwrap()
+            .and_hms_opt(8, 0, 0)
+            .unwrap()
+    }
+
+    fn test_state(dir: &Path) -> AppState {
+        std::fs::create_dir_all(dir).unwrap();
+        let store = ContentStore::new_arc(StoragePaths::from_dir(dir.to_path_buf()));
+        let tracer = Arc::new(Tracer::new());
+        tracer.init(&crate::domain::user_settings::UserSettings::default(), dir);
+        AppState {
+            store,
+            tracer,
+            load_outcome: LoadOutcomeSummary {
+                reserialize: ReserializeFlags::default(),
+                backup_recovered_files: Vec::new(),
+            },
+            token_service: Arc::new(TokenService::new()),
+        }
+    }
+
+    fn account() -> YoutubeAccount {
+        YoutubeAccount {
+            guid: ACCOUNT_ID,
+            name: "Account".to_string(),
+            refresh_token: None,
+            refresh_token_custom_api_credentials: None,
+        }
+    }
+
+    fn template(guid: Uuid, root: Option<&Path>) -> Template {
+        Template {
+            guid,
+            created: now(),
+            last_modified: now(),
+            name: "Template".to_string(),
+            title: None,
+            description: None,
+            tags: Vec::new(),
+            visibility: Visibility::Private,
+            upload_ids: Vec::new(),
+            image_file_path: None,
+            template_mode: TemplateMode::FolderBased,
+            root_folder_path: root.map(|path| path.to_string_lossy().into_owned()),
+            part_of_file_name: None,
+            thumbnail_folder_path: None,
+            thumbnail_fallback_file_path: None,
+            is_default: false,
+            placeholder_folder_path: None,
+            playlist_id: None,
+            use_publish_at_schedule: false,
+            publish_at_schedule: None,
+            set_playlist_after_publication: false,
+            video_language: None,
+            description_language: None,
+            category_id: None,
+            youtube_account_id: ACCOUNT_ID,
+            enable_automation: false,
+            automation_settings: None,
+        }
+    }
+
+    fn upload(guid: Uuid, path: &Path, template_id: Option<Uuid>) -> Upload {
+        Upload {
+            guid,
+            created: now(),
+            last_modified: now(),
+            upload_start: None,
+            upload_end: None,
+            file_path: path.to_string_lossy().into_owned(),
+            thumbnail_file_path: None,
+            playlist_id: None,
+            template_id,
+            status: UplStatus::ReadyForUpload,
+            status_on_deserialization: None,
+            publish_at: None,
+            status_information: Vec::new(),
+            title: "Original".to_string(),
+            description: None,
+            tags: Vec::new(),
+            visibility: Visibility::Private,
+            resumable_session_uri: None,
+            bytes_sent: 0,
+            video_id: None,
+            not_exists_on_youtube: false,
+            video_language: None,
+            description_language: None,
+            category_id: None,
+            youtube_account_id: ACCOUNT_ID,
+        }
+    }
+
+    fn replace_graph(state: &AppState, templates: Vec<Template>, uploads: Vec<Upload>) {
+        let upload_list_order = uploads.iter().map(|upload| upload.guid).collect();
+        state.store.replace_graph(ContentGraph {
+            accounts: vec![account()],
+            playlists: Vec::new(),
+            templates,
+            uploads_all: uploads,
+            upload_list_order,
+        });
+    }
+
+    fn read_json(path: &Path) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn update_upload_applies_patch_saves_uploads_and_roundtrips_category_language() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let state = test_state(&data);
+        let video = tmp.path().join("video.mkv");
+        std::fs::write(&video, b"video-bytes").unwrap();
+        let guid = Uuid::from_u128(3);
+        replace_graph(&state, Vec::new(), vec![upload(guid, &video, None)]);
+
+        let view = update_upload_impl(
+            &state,
+            guid,
+            UploadPatch {
+                title: Some("Edited title".to_string()),
+                description: Some(Some("Edited description".to_string())),
+                tags: Some(vec!["tag".to_string()]),
+                category_id: Some(Some(24)),
+                video_language: Some(Some("en-US".to_string())),
+                description_language: Some(Some("de-DE".to_string())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(view.title, "Edited title");
+        assert_eq!(view.category_id, Some(24));
+        assert_eq!(view.video_language.as_deref(), Some("en-US"));
+        assert_eq!(view.description_language.as_deref(), Some("de-DE"));
+        let wire = serde_json::to_value(&view).unwrap();
+        assert_eq!(wire["category_id"], 24);
+        assert_eq!(wire["video_language"], "en-US");
+        assert_eq!(wire["description_language"], "de-DE");
+
+        // ContentStore::new_arc attaches the real debouncer; flush proves
+        // the command scheduled a save, not merely mutated memory.
+        state.store.flush_pending();
+        let disk = read_json(&state.store.paths().uploads);
+        let text = disk.to_string();
+        assert!(text.contains("Edited title"), "{text}");
+        assert!(text.contains("en-US"), "{text}");
+        assert!(text.contains("de-DE"), "{text}");
+    }
+
+    #[test]
+    fn apply_template_to_upload_substitutes_sibling_placeholder_txt_and_saves_template_and_uploads()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let state = test_state(&data);
+        let videos = tmp.path().join("videos");
+        std::fs::create_dir_all(&videos).unwrap();
+        let video = videos.join("clip.mkv");
+        std::fs::write(&video, b"video").unwrap();
+        let placeholder = videos.join("clip.txt");
+        std::fs::write(&placeholder, "#alpha# and #beta#").unwrap();
+
+        let mut template = template(TEMPLATE_ID, Some(tmp.path()));
+        template.title = Some("Title #0#".to_string());
+        template.description = Some("Description #1#".to_string());
+        template.tags = vec!["#0#".to_string(), "fixed".to_string()];
+        let upload_guid = Uuid::from_u128(3);
+        replace_graph(
+            &state,
+            vec![template],
+            vec![upload(upload_guid, &video, None)],
+        );
+
+        let view = apply_template_to_upload_impl(
+            &state,
+            upload_guid,
+            TEMPLATE_ID,
+            Some(placeholder.to_string_lossy().into_owned()),
+        )
+        .unwrap();
+
+        assert_eq!(view.title, "Title alpha");
+        assert_eq!(view.description.as_deref(), Some("Description beta"));
+        assert_eq!(view.tags, vec!["alpha".to_string(), "fixed".to_string()]);
+        assert_eq!(view.template_id, Some(TEMPLATE_ID));
+        let graph = state.store.graph_snapshot();
+        assert_eq!(
+            graph.template_by_id(&TEMPLATE_ID).unwrap().upload_ids,
+            vec![upload_guid]
+        );
+
+        state.store.flush_pending();
+        assert!(state.store.paths().uploads.exists());
+        assert!(state.store.paths().template_list.exists());
+    }
+
+    #[test]
+    fn add_files_matches_folder_reads_thumbnail_and_txt_slots_publish_at_and_sorts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let state = test_state(&data);
+        let root = tmp.path().join("root");
+        let videos = root.join("videos");
+        let thumbs = root.join("thumbs");
+        std::fs::create_dir_all(&videos).unwrap();
+        std::fs::create_dir_all(&thumbs).unwrap();
+
+        let first = videos.join("a_first.mkv");
+        let second = videos.join("b_second.mkv");
+        std::fs::write(&first, b"first").unwrap();
+        std::fs::write(&second, b"second").unwrap();
+        std::fs::write(videos.join("a_first.png"), b"png").unwrap();
+        std::fs::write(videos.join("a_first.txt"), "#alpha#").unwrap();
+
+        let mut template = template(TEMPLATE_ID, Some(&root));
+        template.title = Some("#0#".to_string());
+        template.thumbnail_folder_path = Some(thumbs.to_string_lossy().into_owned());
+        template.use_publish_at_schedule = true;
+        let mut schedule = Schedule::new(now());
+        schedule.schedule_frequency = ScheduleFrequency::Daily;
+        schedule.start_date = NaiveDate::from_ymd_opt(2026, 12, 11)
+            .unwrap()
+            .and_hms_opt(10, 0, 0)
+            .unwrap();
+        schedule.daily_day_frequency = 1;
+        schedule.daily_default_time = ScheduleTime::from_hms(10, 0, 0).unwrap();
+        schedule.daily_has_advanced_schedule = false;
+        template.publish_at_schedule = Some(schedule);
+        replace_graph(&state, vec![template], Vec::new());
+
+        let output = add_files_impl(
+            &state,
+            vec![
+                second.to_string_lossy().into_owned(),
+                first.to_string_lossy().into_owned(),
+            ],
+            ACCOUNT_ID,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(output.added.len(), 2);
+        assert!(output.result.template_auto_added);
+        let mut expected = vec![
+            first.to_string_lossy().into_owned(),
+            second.to_string_lossy().into_owned(),
+        ];
+        expected.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+        let actual_paths: Vec<String> = output
+            .added
+            .iter()
+            .map(|upload| upload.file_path.clone())
+            .collect();
+        assert_eq!(actual_paths, expected);
+
+        let first_view = output
+            .added
+            .iter()
+            .find(|upload| upload.file_path == first.to_string_lossy())
+            .unwrap();
+        assert_eq!(first_view.title, "alpha");
+        assert_eq!(
+            first_view.thumbnail_file_path.as_deref(),
+            Some(first.with_extension("png").to_string_lossy().as_ref())
+        );
+        assert!(first_view.publish_at.is_some());
+        assert_eq!(first_view.visibility, Visibility::Private);
+        let publish_at: Vec<NaiveDateTime> = output
+            .added
+            .iter()
+            .filter_map(|upload| upload.publish_at)
+            .collect();
+        assert_eq!(publish_at.len(), 2);
+        assert!(publish_at[0] != publish_at[1]);
+
+        let order_path = read_json(&state.store.paths().upload_list);
+        let graph = state.store.graph_snapshot();
+        let listed: Vec<String> = order_path["uploads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|id| id.as_str())
+            .map(|id| id.to_string())
+            .collect();
+        assert_eq!(listed.len(), 2);
+        let listed_paths: Vec<String> = listed
+            .iter()
+            .filter_map(|id| Uuid::parse_str(id).ok())
+            .filter_map(|id| {
+                graph
+                    .upload_by_id(&id)
+                    .map(|upload| upload.file_path.clone())
+            })
+            .collect();
+        // `ordered_paths` checks list ordering separately from DTO ordering.
+        let ordered_paths: Vec<String> = order_path["uploads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|id| id.as_str())
+            .filter_map(|id| Uuid::parse_str(id).ok())
+            .filter_map(|id| {
+                graph
+                    .upload_by_id(&id)
+                    .map(|upload| upload.file_path.clone())
+            })
+            .collect();
+        assert_eq!(ordered_paths, expected);
+        assert_eq!(listed_paths, expected);
+        assert!(state.store.paths().uploads.exists());
+        assert!(state.store.paths().template_list.exists());
+    }
+
+    #[test]
+    fn bulk_delete_keep_last_keeps_last_per_template_and_drops_template_less() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let video_root = tmp.path().join("videos");
+        std::fs::create_dir_all(&video_root).unwrap();
+        let t1 = TEMPLATE_ID;
+        let t2 = Uuid::from_u128(99);
+        let u1 = Uuid::from_u128(3);
+        let u2 = Uuid::from_u128(4);
+        let u3 = Uuid::from_u128(5);
+        let u4 = Uuid::from_u128(6);
+        let u5 = Uuid::from_u128(7);
+        let mut templates = vec![template(t1, None), template(t2, None)];
+        templates[0].upload_ids = vec![u1, u2, u3];
+        templates[1].upload_ids = vec![u4];
+        let uploads = vec![
+            upload(u1, &video_root.join("1.mkv"), Some(t1)),
+            upload(u2, &video_root.join("2.mkv"), Some(t1)),
+            upload(u3, &video_root.join("3.mkv"), Some(t1)),
+            upload(u4, &video_root.join("4.mkv"), Some(t2)),
+            upload(u5, &video_root.join("5.mkv"), None),
+        ];
+        replace_graph(&state, templates, uploads);
+
+        bulk_delete_uploads_impl(
+            &state,
+            BulkDeleteSpec {
+                template: BulkTemplateSelector::All,
+                status: BulkStatusFilter::All,
+                keep_last: true,
+                account_filter: None,
+            },
+        )
+        .unwrap();
+
+        let graph = state.store.graph_snapshot();
+        let remaining: Vec<Uuid> = graph.upload_list_order.clone();
+        assert_eq!(remaining, vec![u3, u4]);
+        assert!(state.store.paths().uploads.exists());
+        assert!(state.store.paths().upload_list.exists());
+        assert!(state.store.paths().template_list.exists());
+    }
+
+    #[test]
+    fn set_template_image_collision_rename_image1_to_image12() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let state = test_state(&data);
+        let source_dir = tmp.path().join("source");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        let source = source_dir.join("image1.png");
+        std::fs::write(&source, b"new-image").unwrap();
+
+        let template_image_dir = data.join("TemplateImages");
+        std::fs::create_dir_all(&template_image_dir).unwrap();
+        std::fs::write(template_image_dir.join("image1.png"), b"old-image").unwrap();
+        let collision = template_image_dir.join("image12.png");
+        let t1 = Uuid::from_u128(3);
+        replace_graph(&state, vec![template(t1, None)], Vec::new());
+
+        let view = set_template_image_impl(
+            &state,
+            t1,
+            Some(source.to_string_lossy().into_owned()),
+            TemplateImageKind::Banner,
+        )
+        .unwrap();
+        assert_eq!(view.image_file_path.unwrap(), collision.to_string_lossy());
+        assert!(collision.exists());
+        assert!(!template_image_dir.join("image13.png").exists());
+    }
+
+    #[test]
+    fn set_template_image_refcount_delete_banner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let state = test_state(&data);
+        let template_image_dir = data.join("TemplateImages");
+        std::fs::create_dir_all(&template_image_dir).unwrap();
+        let shared = template_image_dir.join("image1.png");
+        std::fs::write(&shared, b"image").unwrap();
+        let shared_string = shared.to_string_lossy().into_owned();
+        let t1 = Uuid::from_u128(3);
+        let t2 = Uuid::from_u128(4);
+        let mut templates = vec![template(t1, None), template(t2, None)];
+        templates[0].image_file_path = Some(shared_string.clone());
+        templates[1].image_file_path = Some(shared_string.clone());
+        replace_graph(&state, templates, Vec::new());
+
+        set_template_image_impl(&state, t1, None, TemplateImageKind::Banner).unwrap();
+        assert!(
+            shared.exists(),
+            "second template still references old image"
+        );
+        set_template_image_impl(&state, t2, None, TemplateImageKind::Banner).unwrap();
+        assert!(
+            !shared.exists(),
+            "last reference removal deletes stored image"
+        );
+    }
+
+    #[test]
+    fn set_template_image_refcount_delete_fallback_checks_templates_and_uploads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let state = test_state(&data);
+        let fallback_dir = data.join("FallbackThumbnailImages");
+        std::fs::create_dir_all(&fallback_dir).unwrap();
+        let fallback = fallback_dir.join("fallback.png");
+        std::fs::write(&fallback, b"fallback").unwrap();
+        let fallback_string = fallback.to_string_lossy().into_owned();
+        let t1 = Uuid::from_u128(3);
+        let t2 = Uuid::from_u128(4);
+        let mut templates = vec![template(t1, None), template(t2, None)];
+        templates[0].thumbnail_fallback_file_path = Some(fallback_string.clone());
+        let video = tmp.path().join("video.mkv");
+        let mut referenced_upload = upload(Uuid::from_u128(50), &video, None);
+        referenced_upload.thumbnail_file_path = Some(fallback_string.clone());
+        replace_graph(&state, templates, vec![referenced_upload]);
+
+        let upload_id = Uuid::from_u128(50);
+        let _ = t2;
+        set_template_image_impl(&state, t1, None, TemplateImageKind::FallbackThumbnail).unwrap();
+        assert!(
+            fallback.exists(),
+            "upload thumbnail keeps fallback image alive"
+        );
+        update_upload_impl(
+            &state,
+            upload_id,
+            UploadPatch {
+                thumbnail_file_path: Some(None),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            !fallback.exists(),
+            "removing final upload/template reference deletes stored image"
+        );
+    }
+
+    #[test]
+    fn set_upload_status_pause_verify_gate_and_reset_status_bytes_sent_rule() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let video = tmp.path().join("video.mkv");
+        std::fs::write(&video, b"video").unwrap();
+        let guid = Uuid::from_u128(3);
+        let mut invalid = upload(guid, &video, None);
+        invalid.title = "a".repeat(101);
+        invalid.bytes_sent = 10;
+        invalid.resumable_session_uri = Some("session".to_string());
+        replace_graph(&state, Vec::new(), vec![invalid]);
+
+        // Pause is always allowed; reset/status changes require verification.
+        let paused = set_upload_status_impl(&state, guid, UplStatus::Paused).unwrap();
+        assert_eq!(paused.status, UplStatus::Paused);
+        let error = set_upload_status_impl(&state, guid, UplStatus::ReadyForUpload).unwrap_err();
+        assert!(error.contains("upload does not verify"), "{error}");
+    }
+
+    #[test]
+    fn reset_upload_status_target_verify_gate_and_bytes_sent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let video = tmp.path().join("video.mkv");
+        std::fs::write(&video, b"video").unwrap();
+        let mut upload = upload(Uuid::from_u128(3), &video, None);
+        upload.status = UplStatus::Paused;
+        upload.bytes_sent = 0;
+        let length = file_length(&video);
+        assert_eq!(
+            reset_upload_status_target(&upload, length),
+            Some(UplStatus::ReadyForUpload)
+        );
+        upload.bytes_sent = 1;
+        assert_eq!(
+            reset_upload_status_target(&upload, length),
+            Some(UplStatus::Stopped)
+        );
+        upload.status = UplStatus::Stopped;
+        assert_eq!(
+            reset_upload_status_target(&upload, length),
+            Some(UplStatus::ReadyForUpload)
+        );
+        upload.status = UplStatus::Finished;
+        assert_eq!(
+            reset_upload_status_target(&upload, length),
+            Some(UplStatus::ReadyForUpload)
+        );
+        upload.status = UplStatus::Paused;
+        upload.title = "a".repeat(101);
+        assert_eq!(reset_upload_status_target(&upload, length), None);
+    }
+
+    #[test]
+    fn reset_upload_to_template_attribute_enum_and_individual_attribute() {
+        let names = [
+            "All",
+            "Title",
+            "Description",
+            "Tags",
+            "Visibility",
+            "VideoLanguage",
+            "DescriptionLanguage",
+            "PublishAt",
+            "Playlist",
+            "Category",
+        ];
+        for name in names {
+            let _attribute: UploadTemplateAttribute =
+                serde_json::from_value(serde_json::json!(name)).unwrap();
+            // Member accepted; this enum is input-only.
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let video = tmp.path().join("clip.mkv");
+        std::fs::write(&video, b"video").unwrap();
+        let upload_guid = Uuid::from_u128(3);
+        let mut template = template(TEMPLATE_ID, None);
+        template.title = Some("Template title".to_string());
+        template.description = Some("Template description".to_string());
+        template.tags = vec!["x".to_string()];
+        template.visibility = Visibility::Unlisted;
+        template.video_language = Some("fr-FR".to_string());
+        template.description_language = Some("de-DE".to_string());
+        template.category_id = Some(24);
+        let mut original = upload(upload_guid, &video, Some(TEMPLATE_ID));
+        original.title = "Original".to_string();
+        original.description = Some("Original description".to_string());
+        original.tags = vec!["original".to_string()];
+        replace_graph(&state, vec![template], vec![original]);
+
+        let view =
+            reset_upload_to_template_impl(&state, upload_guid, UploadTemplateAttribute::Title)
+                .unwrap();
+        assert_eq!(view.title, "Template title");
+        assert_eq!(view.description.as_deref(), Some("Original description"));
+        let view =
+            reset_upload_to_template_impl(&state, upload_guid, UploadTemplateAttribute::Category)
+                .unwrap();
+        assert_eq!(view.category_id, Some(24));
+    }
+
+    #[test]
+    fn template_crud_copy_account_delete_and_finished_uploads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let second_account = Uuid::from_u128(100);
+        let mut graph = state.store.graph_snapshot();
+        graph.accounts.push(account());
+        graph.accounts.push(YoutubeAccount {
+            guid: second_account,
+            name: "Second".to_string(),
+            refresh_token: None,
+            refresh_token_custom_api_credentials: None,
+        });
+        state.store.replace_graph(graph);
+
+        let created = create_template_impl(
+            &state,
+            CreateTemplateInput {
+                name: "New".to_string(),
+                image_file_path: None,
+                template_mode: TemplateMode::FolderBased,
+                root_folder_path: None,
+                part_of_file_name: None,
+                youtube_account_id: ACCOUNT_ID,
+            },
+        )
+        .unwrap();
+        let guid = created.guid;
+        let updated = update_template_impl(
+            &state,
+            guid,
+            TemplatePatch {
+                title: Some(Some("Title".to_string())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.title.as_deref(), Some("Title"));
+        let copied = copy_template_impl(&state, guid).unwrap();
+        assert_eq!(copied.name, "Copy of New");
+        assert_eq!(copied.title.as_deref(), Some("Title"));
+        assert_ne!(copied.guid, guid);
+
+        let video = tmp.path().join("video.mkv");
+        std::fs::write(&video, b"video").unwrap();
+        let upload_guid = Uuid::from_u128(3);
+        let mut finished = upload(upload_guid, &video, Some(guid));
+        finished.status = UplStatus::Finished;
+        finished.video_id = Some("video-id".to_string());
+        finished.not_exists_on_youtube = true;
+        let mut not_finished = upload(Uuid::from_u128(4), &video, Some(guid));
+        not_finished.status = UplStatus::ReadyForUpload;
+        let mut graph = state.store.graph_snapshot();
+        graph
+            .templates
+            .iter_mut()
+            .find(|t| t.guid == guid)
+            .unwrap()
+            .upload_ids = vec![upload_guid, Uuid::from_u128(4)];
+        graph.uploads_all.push(finished);
+        graph.uploads_all.push(not_finished);
+        graph.upload_list_order.push(upload_guid);
+        graph.upload_list_order.push(Uuid::from_u128(4));
+        state.store.replace_graph(graph);
+
+        let finished = get_template_finished_uploads_impl(&state, guid).unwrap();
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0].video_id.as_deref(), Some("video-id"));
+        assert_eq!(finished[0].title, "Original");
+        assert!(!finished[0].exists_on_youtube);
+
+        set_template_account_impl(&state, guid, second_account).unwrap();
+        let graph = state.store.graph_snapshot();
+        let template = graph.template_by_id(&guid).unwrap();
+        assert_eq!(template.youtube_account_id, second_account);
+        assert!(template.upload_ids.is_empty());
+        assert!(
+            graph
+                .uploads_all
+                .iter()
+                .all(|upload| upload.template_id != Some(guid))
+        );
+
+        delete_template_impl(&state, guid).unwrap();
+        assert!(state.store.graph_snapshot().template_by_id(&guid).is_none());
+    }
+
+    #[test]
+    fn template_schedule_interlocks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let mut graph = state.store.graph_snapshot();
+        graph.accounts.push(account());
+        state.store.replace_graph(graph);
+        let created = create_template_impl(
+            &state,
+            CreateTemplateInput {
+                name: "Schedule".to_string(),
+                image_file_path: None,
+                template_mode: TemplateMode::FolderBased,
+                root_folder_path: None,
+                part_of_file_name: None,
+                youtube_account_id: ACCOUNT_ID,
+            },
+        )
+        .unwrap();
+
+        let enabled = update_template_impl(
+            &state,
+            created.guid,
+            TemplatePatch {
+                use_publish_at_schedule: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(enabled.use_publish_at_schedule);
+        assert!(enabled.publish_at_schedule.is_some());
+        assert_eq!(enabled.visibility, Visibility::Private);
+
+        let disabled = update_template_impl(
+            &state,
+            created.guid,
+            TemplatePatch {
+                visibility: Some(Visibility::Public),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!disabled.use_publish_at_schedule);
+        assert_eq!(disabled.visibility, Visibility::Public);
+        assert!(
+            disabled.publish_at_schedule.is_some(),
+            "schedule value itself is retained"
+        );
+    }
+
+    #[test]
+    fn playlist_title_delete_and_add_from_fetched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let playlist_id = "playlist-1".to_string();
+        let mut templates = vec![template(TEMPLATE_ID, None)];
+        templates[0].playlist_id = Some(playlist_id.clone());
+        let upload_guid = Uuid::from_u128(3);
+        let mut uploads = vec![upload(
+            upload_guid,
+            &tmp.path().join("v.mkv"),
+            Some(TEMPLATE_ID),
+        )];
+        uploads[0].playlist_id = Some(playlist_id.clone());
+        replace_graph(&state, templates, uploads);
+        let mut graph = state.store.graph_snapshot();
+        graph.playlists.push(crate::domain::playlist::Playlist {
+            playlist_id: playlist_id.clone(),
+            title: "Old".to_string(),
+            created: now(),
+            last_modified: now(),
+            not_exists_on_youtube: false,
+            youtube_account_id: ACCOUNT_ID,
+        });
+        state.store.replace_graph(graph);
+
+        let renamed =
+            update_playlist_title_impl(&state, playlist_id.clone(), "New title".to_string())
+                .unwrap();
+        assert_eq!(renamed.title, "New title");
+        let disk = read_json(&state.store.paths().playlist_list);
+        assert!(disk.to_string().contains("New title"), "{disk}");
+
+        delete_playlist_impl(&state, playlist_id.clone()).unwrap();
+        let graph = state.store.graph_snapshot();
+        assert!(graph.playlist_by_id(&playlist_id).is_none());
+        assert!(graph.templates[0].playlist_id.is_none());
+        assert!(graph.uploads_all[0].playlist_id.is_none());
+
+        let added = add_playlists_from_fetched_impl(
+            &state,
+            ACCOUNT_ID,
+            vec!["fetched-1".to_string(), "fetched-1".to_string()],
+            vec![PlaylistView {
+                id: "fetched-1".to_string(),
+                title: "Fetched title".to_string(),
+                account_id: ACCOUNT_ID,
+            }],
+            now(),
+        )
+        .unwrap();
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].title, "Fetched title");
+    }
+
+    #[test]
+    fn no_secret_sentinels_in_new_outputs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let video = tmp.path().join("video.mkv");
+        std::fs::write(&video, b"video").unwrap();
+        let upload_guid = Uuid::from_u128(3);
+        let mut uploads = vec![upload(upload_guid, &video, None)];
+        uploads[0].resumable_session_uri = Some("SENTINEL_RESUMABLE_SESSION".to_string());
+        replace_graph(&state, Vec::new(), uploads);
+        let outputs = vec![
+            serde_json::to_string(
+                &set_upload_status_impl(&state, upload_guid, UplStatus::Paused).unwrap(),
+            )
+            .unwrap(),
+            serde_json::to_string(&get_initial_state_impl(&state)).unwrap(),
+        ];
+        for output in outputs {
+            assert!(!output.contains("SENTINEL_RESUMABLE_SESSION"), "{output}");
+            assert!(!output.contains("resumable_session_uri"), "{output}");
+        }
     }
 }

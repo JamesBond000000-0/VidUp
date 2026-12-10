@@ -10,6 +10,7 @@ use crate::domain::account::YoutubeAccount;
 use crate::domain::enums::{
     StatusInformationType, TemplateMode, TraceLevel, UplStatus, Visibility,
 };
+use crate::domain::lists::AddFilesResult;
 use crate::domain::playlist::Playlist;
 use crate::domain::schedule::Schedule;
 use crate::domain::status_information::StatusInformation;
@@ -17,7 +18,7 @@ use crate::domain::template::Template;
 use crate::domain::upload::Upload;
 use crate::domain::user_settings::UserSettings;
 use chrono::NaiveDateTime;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// Account as shown on cards/settings: identity + authentication,
@@ -181,7 +182,7 @@ pub struct TemplateView {
 }
 
 /// Per-template automation options, secret-free mirror.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutomationSettingsView {
     pub add_new_files_automatically: bool,
     pub file_filter: Option<String>,
@@ -253,6 +254,44 @@ pub struct PlaylistView {
     pub id: String,
     pub title: String,
     pub account_id: Uuid,
+}
+
+/// Result of `add_files`: newly added uploads + C# `AddFilesResult`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AddFilesOutput {
+    pub added: Vec<UploadView>,
+    pub result: AddFilesResultView,
+}
+
+/// Secret-free mirror of domain `AddFilesResult`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct AddFilesResultView {
+    pub template_auto_added: bool,
+    pub start_auto_upload: bool,
+}
+
+impl From<AddFilesResult> for AddFilesResultView {
+    fn from(result: AddFilesResult) -> Self {
+        Self {
+            template_auto_added: result.template_auto_added,
+            start_auto_upload: result.start_auto_upload,
+        }
+    }
+}
+
+/// One Finished upload attached to a template, for the finished-uploads view.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TemplateFinishedUploadView {
+    pub video_id: Option<String>,
+    pub title: String,
+    pub exists_on_youtube: bool,
+}
+
+/// `fetch_youtube_playlists` result: secret-free playlists + optional status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FetchYoutubePlaylistsView {
+    pub playlists: Vec<PlaylistView>,
+    pub status_information: Option<StatusInformationView>,
 }
 
 impl PlaylistView {
