@@ -769,6 +769,617 @@ impl Schedule {
             "No matching date found in this schedule.".to_string(),
         ))
     }
+
+    // ---- Editing setters (Task 4), mirroring Schedule.cs:136-164,190-262,534-1037 ----
+    //
+    // Documented unification: C# only range-checks indices in the Daily
+    // setters (and even there throws InvalidOperationException); the other
+    // modes throw inconsistent exceptions (KeyNotFoundException,
+    // IndexOutOfRangeException, ArgumentOutOfRangeException) for bad
+    // indices or missing day-times entries. Here every invalid index and
+    // every missing entry (for slots 1/2) is an explicit
+    // `ScheduleError::InvalidSchedule`, validated before any mutation.
+
+    /// C# `StartDate` setter: also resets `uploadedUntil` to `DateTime.MinValue`.
+    pub fn set_start_date(&mut self, value: NaiveDateTime) {
+        self.start_date = value;
+        self.uploaded_until = dotnet_min_naive();
+    }
+
+    /// C# `SpecificDateDateTime` setter, with `now` standing in for
+    /// `DateTime.Now`: the value must be at least `now + 24h`.
+    pub fn set_specific_date_time(
+        &mut self,
+        value: NaiveDateTime,
+        now: NaiveDateTime,
+    ) -> Result<(), ScheduleError> {
+        let in_24_hours = add_days_datetime(now, 1)?;
+        if value < in_24_hours {
+            return Err(invalid_schedule(
+                "Specific date must be at least 24 hours in the future.".to_string(),
+            ));
+        }
+        self.specific_date_date_time = value;
+        Ok(())
+    }
+
+    /// C# `DailyHasAdvancedSchedule` setter (plain toggle, no side effect).
+    pub fn set_daily_has_advanced_schedule(&mut self, value: bool) {
+        self.daily_has_advanced_schedule = value;
+    }
+
+    /// C# `WeeklyHasAdvancedSchedule` setter: activating it fills missing
+    /// day-times entries for active days (`weeklyCheckDayTimes`).
+    pub fn set_weekly_has_advanced_schedule(&mut self, value: bool) {
+        if value {
+            self.weekly_check_day_times();
+        }
+        self.weekly_has_advanced_schedule = value;
+    }
+
+    /// C# `MonthlyHasAdvancedSchedule` setter: activating it fills missing
+    /// entries for the currently selected monthly mode.
+    pub fn set_monthly_has_advanced_schedule(&mut self, value: bool) {
+        if value {
+            if self.monthly_month_date_based {
+                self.monthly_month_date_based_check_day_times();
+            } else {
+                self.monthly_month_relative_based_check_day_times();
+            }
+        }
+        self.monthly_has_advanced_schedule = value;
+    }
+
+    /// C# `MonthlyDateBased` setter: switching mode while an advanced
+    /// schedule is active fills missing entries for the new mode.
+    pub fn set_monthly_month_date_based(&mut self, value: bool) {
+        if self.monthly_has_advanced_schedule {
+            if value {
+                self.monthly_month_date_based_check_day_times();
+            } else {
+                self.monthly_month_relative_based_check_day_times();
+            }
+        }
+        self.monthly_month_date_based = value;
+    }
+
+    /// C# `DailySetDayTime(dayIndex, timeIndex, time)`.
+    pub fn daily_set_day_time(
+        &mut self,
+        day_index: i32,
+        time_index: i32,
+        time: Option<ScheduleTime>,
+    ) -> Result<(), ScheduleError> {
+        if !(0..=2).contains(&day_index) {
+            return Err(invalid_schedule(
+                "dayIndex must be between 0 and 2.".to_string(),
+            ));
+        }
+        let time_index = validate_time_index(time_index)?;
+        let messages = daily_slot_messages(day_index);
+        if time_index == 0 {
+            let current = self
+                .daily_day_times
+                .get(&day_index)
+                .copied()
+                .unwrap_or([None; 3]);
+            validate_slot(&current, time_index, time, &messages)?;
+            self.daily_day_times.entry(day_index).or_insert([None; 3])[time_index] = time;
+        } else {
+            let slots = self.daily_day_times.get_mut(&day_index).ok_or_else(|| {
+                invalid_schedule(format!(
+                    "No daily day times found for day index {day_index}."
+                ))
+            })?;
+            validate_slot(slots, time_index, time, &messages)?;
+            slots[time_index] = time;
+        }
+        Ok(())
+    }
+
+    /// C# `WeeklySetDayTime(dayOfWeek, timeIndex, time)`.
+    pub fn weekly_set_day_time(
+        &mut self,
+        day_of_week: Weekday,
+        time_index: i32,
+        time: Option<ScheduleTime>,
+    ) -> Result<(), ScheduleError> {
+        let time_index = validate_time_index(time_index)?;
+        let messages = weekly_slot_messages(day_of_week);
+        if time_index == 0 {
+            let current = self
+                .weekly_day_times
+                .get(&day_of_week)
+                .copied()
+                .unwrap_or([None; 3]);
+            validate_slot(&current, time_index, time, &messages)?;
+            self.weekly_day_times
+                .entry(day_of_week)
+                .or_insert([None; 3])[time_index] = time;
+        } else {
+            let slots = self.weekly_day_times.get_mut(&day_of_week).ok_or_else(|| {
+                invalid_schedule(format!("No weekly day times found for {day_of_week}."))
+            })?;
+            validate_slot(slots, time_index, time, &messages)?;
+            slots[time_index] = time;
+        }
+        Ok(())
+    }
+
+    /// C# `MonthlyMonthDateBasedSetDayTime(dayIndex, timeIndex, time)`.
+    /// `day_index` is the 0-based day-of-month index (0 = the 1st).
+    pub fn monthly_date_based_set_day_time(
+        &mut self,
+        day_index: i32,
+        time_index: i32,
+        time: Option<ScheduleTime>,
+    ) -> Result<(), ScheduleError> {
+        if !(0..=30).contains(&day_index) {
+            return Err(invalid_schedule(
+                "dayIndex must be between 0 and 30.".to_string(),
+            ));
+        }
+        let time_index = validate_time_index(time_index)?;
+        let messages = monthly_slot_messages();
+        if time_index == 0 {
+            let current = self
+                .monthly_month_date_based_day_times
+                .get(&day_index)
+                .copied()
+                .unwrap_or([None; 3]);
+            validate_slot(&current, time_index, time, &messages)?;
+            self.monthly_month_date_based_day_times
+                .entry(day_index)
+                .or_insert([None; 3])[time_index] = time;
+        } else {
+            let slots = self
+                .monthly_month_date_based_day_times
+                .get_mut(&day_index)
+                .ok_or_else(|| {
+                    invalid_schedule(format!(
+                        "No monthly day times found for day {}.",
+                        day_index + 1
+                    ))
+                })?;
+            validate_slot(slots, time_index, time, &messages)?;
+            slots[time_index] = time;
+        }
+        Ok(())
+    }
+
+    /// C# `MonthlyMonthRelativeBasedSetDayTime(dayPosition, dayOfWeek, timeIndex, time)`.
+    /// Setting slot 0 creates a day-times entry for the combination
+    /// (dormant unless the combination is also active); the active
+    /// combination list is not modified.
+    pub fn monthly_relative_set_day_time(
+        &mut self,
+        day_position: DayPosition,
+        day_of_week: Weekday,
+        time_index: i32,
+        time: Option<ScheduleTime>,
+    ) -> Result<(), ScheduleError> {
+        let time_index = validate_time_index(time_index)?;
+        let combination = MonthRelativeCombination {
+            day_position,
+            day_of_week,
+        };
+        let messages = monthly_slot_messages();
+        let no_entry = || {
+            invalid_schedule(format!(
+                "No monthly relative day times found for {combination:?}."
+            ))
+        };
+        if time_index == 0 {
+            let current = self
+                .monthly_month_relative_based_day_times
+                .as_ref()
+                .and_then(|entries| {
+                    entries
+                        .iter()
+                        .rev()
+                        .find(|(key, _)| *key == combination)
+                        .map(|(_, slots)| *slots)
+                })
+                .unwrap_or([None; 3]);
+            validate_slot(&current, time_index, time, &messages)?;
+            let entries = self
+                .monthly_month_relative_based_day_times
+                .get_or_insert_default();
+            if let Some(entry) = entries
+                .iter_mut()
+                .rev()
+                .find(|(key, _)| *key == combination)
+            {
+                entry.1[time_index] = time;
+            } else {
+                let mut slots = [None; 3];
+                slots[time_index] = time;
+                entries.push((combination, slots));
+            }
+        } else {
+            let entries = self
+                .monthly_month_relative_based_day_times
+                .as_mut()
+                .ok_or_else(no_entry)?;
+            let entry = entries
+                .iter_mut()
+                .rev()
+                .find(|(key, _)| *key == combination)
+                .ok_or_else(no_entry)?;
+            validate_slot(&entry.1, time_index, time, &messages)?;
+            entry.1[time_index] = time;
+        }
+        Ok(())
+    }
+
+    /// C# `DailySetDayActive(dayIndex, active)`; `day_index` is 1 or 2
+    /// (day 1, index 0, is always active). Activating fills a missing
+    /// day-times entry with `[00:00:00, None, None]`.
+    pub fn daily_set_day_active(
+        &mut self,
+        day_index: i32,
+        active: bool,
+    ) -> Result<(), ScheduleError> {
+        if !(1..=2).contains(&day_index) {
+            return Err(invalid_schedule(
+                "dayIndex must be between 1 and 2.".to_string(),
+            ));
+        }
+        let day_index = day_index as usize;
+        if active && day_index == 2 && !self.daily_days[1] {
+            return Err(invalid_schedule(
+                "Day 3 can't be activated if day 2 isn't active.".to_string(),
+            ));
+        }
+        if !active && day_index == 1 && self.daily_days[2] {
+            return Err(invalid_schedule(
+                "Day 2 can't be deactivated if day 3 is active.".to_string(),
+            ));
+        }
+        if active {
+            self.daily_day_times
+                .entry(day_index as i32)
+                .or_insert(zero_slot());
+        }
+        self.daily_days[day_index] = active;
+        Ok(())
+    }
+
+    /// C# `WeeklySetDayActive(dayIndex, active)` with a Monday-first
+    /// `day_index` (0 = Monday .. 6 = Sunday). The last active day cannot
+    /// be deactivated. Activating a day while an advanced schedule is
+    /// active fills a missing entry with `[00:00:00, None, None]`;
+    /// deactivating keeps any existing entry (dormant). (C# fills whenever
+    /// the advanced flag is on, even when deactivating; per the brief,
+    /// only activation auto-fills here.)
+    pub fn weekly_set_day_active(
+        &mut self,
+        day_index: i32,
+        active: bool,
+    ) -> Result<(), ScheduleError> {
+        if !(0..=6).contains(&day_index) {
+            return Err(invalid_schedule(
+                "dayIndex must be between 0 and 6.".to_string(),
+            ));
+        }
+        let day_index = day_index as usize;
+        let weekday = weekday_from_monday_first_index(day_index);
+        if !active && self.weekly_days.iter().filter(|&&day| day).count() < 2 {
+            return Err(invalid_schedule(format!(
+                "{weekday} is the last active day and can't be disabled."
+            )));
+        }
+        if active && self.weekly_has_advanced_schedule {
+            self.weekly_day_times.entry(weekday).or_insert(zero_slot());
+        }
+        self.weekly_days[day_index] = active;
+        Ok(())
+    }
+
+    /// C# `weeklyCheckDayTimes`: fill `[00:00:00, None, None]` for every
+    /// active weekday that has no entry yet.
+    fn weekly_check_day_times(&mut self) {
+        for (day_index, &active) in self.weekly_days.iter().enumerate() {
+            if active {
+                let weekday = weekday_from_monday_first_index(day_index);
+                self.weekly_day_times.entry(weekday).or_insert(zero_slot());
+            }
+        }
+    }
+
+    /// C# `monthlyMonthDateBasedCheckDayTimes`.
+    fn monthly_month_date_based_check_day_times(&mut self) {
+        for (day_index, &active) in self.monthly_month_date_based_dates.iter().enumerate() {
+            if active {
+                let key = i32::try_from(day_index).expect("day index fits in i32");
+                self.monthly_month_date_based_day_times
+                    .entry(key)
+                    .or_insert(zero_slot());
+            }
+        }
+    }
+
+    /// C# `monthlyMonthRelativeBasedCheckDayTimes`.
+    fn monthly_month_relative_based_check_day_times(&mut self) {
+        let combinations = self.monthly_month_relative_based_combinations.clone();
+        if combinations.is_empty() {
+            return;
+        }
+        let entries = self
+            .monthly_month_relative_based_day_times
+            .get_or_insert_default();
+        for combination in combinations {
+            if !entries.iter().any(|(key, _)| *key == combination) {
+                entries.push((combination, zero_slot()));
+            }
+        }
+    }
+
+    /// C# `MonthlyMonthDateBasedSetDayActive(dayIndex, active)` with a
+    /// 0-based `day_index` (0 = the 1st). The last active day cannot be
+    /// deactivated. Activating while advanced fills a missing entry;
+    /// deactivating keeps any existing entry (dormant).
+    pub fn monthly_date_based_set_day_active(
+        &mut self,
+        day_index: i32,
+        active: bool,
+    ) -> Result<(), ScheduleError> {
+        if !(0..=30).contains(&day_index) {
+            return Err(invalid_schedule(
+                "dayIndex must be between 0 and 30.".to_string(),
+            ));
+        }
+        let day_index = day_index as usize;
+        if !active
+            && self
+                .monthly_month_date_based_dates
+                .iter()
+                .filter(|&&day| day)
+                .count()
+                < 2
+        {
+            return Err(invalid_schedule(format!(
+                "{}. is the last active day and can't be disabled.",
+                day_index + 1
+            )));
+        }
+        if active && self.monthly_has_advanced_schedule {
+            let key = i32::try_from(day_index).expect("day index fits in i32");
+            self.monthly_month_date_based_day_times
+                .entry(key)
+                .or_insert(zero_slot());
+        }
+        self.monthly_month_date_based_dates[day_index] = active;
+        Ok(())
+    }
+
+    /// C# `MonthlyMonthRelativeBasedSetDayActive(dayPosition, dayOfWeek, active)`.
+    /// The last combination cannot be deactivated. Deactivating removes
+    /// the combination but keeps its day-times entry (dormant), so
+    /// reactivating revives the kept times. Activating while advanced
+    /// fills a missing entry with `[00:00:00, None, None]`.
+    pub fn monthly_relative_set_day_active(
+        &mut self,
+        day_position: DayPosition,
+        day_of_week: Weekday,
+        active: bool,
+    ) -> Result<(), ScheduleError> {
+        let combination = MonthRelativeCombination {
+            day_position,
+            day_of_week,
+        };
+        if !active && self.monthly_month_relative_based_combinations.len() < 2 {
+            return Err(invalid_schedule(
+                "Cannot remove last relative day position.".to_string(),
+            ));
+        }
+
+        let count = self
+            .monthly_month_relative_based_combinations
+            .iter()
+            .filter(|key| **key == combination)
+            .count();
+        if count > 1 {
+            return Err(invalid_schedule(
+                "Unexpected MonthRelativeCombination count.".to_string(),
+            ));
+        }
+
+        if active {
+            if count < 1 {
+                // C# reuses the day-times key instance when one exists;
+                // value equality makes the distinction unobservable here,
+                // but a duplicated day-times key is still an error there.
+                let day_times_count = self
+                    .monthly_month_relative_based_day_times
+                    .as_ref()
+                    .map(|entries| {
+                        entries
+                            .iter()
+                            .filter(|(key, _)| *key == combination)
+                            .count()
+                    })
+                    .unwrap_or(0);
+                if day_times_count > 1 {
+                    return Err(invalid_schedule(
+                        "Unexpected MonthRelativeCombination count.".to_string(),
+                    ));
+                }
+                self.monthly_month_relative_based_combinations
+                    .push(combination);
+            }
+        } else if count > 0 {
+            let position = self
+                .monthly_month_relative_based_combinations
+                .iter()
+                .position(|key| *key == combination)
+                .expect("counted combination is present");
+            self.monthly_month_relative_based_combinations
+                .remove(position);
+            // the day-times entry is intentionally kept (dormant)
+        }
+
+        if active && self.monthly_has_advanced_schedule {
+            let entries = self
+                .monthly_month_relative_based_day_times
+                .get_or_insert_default();
+            if !entries.iter().any(|(key, _)| *key == combination) {
+                entries.push((combination, zero_slot()));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The `[00:00:00, None, None]` entry auto-filled by activation and by
+/// the `check_day_times` helpers (C# `new TimeSpan()` in slot 0).
+fn zero_slot() -> [Option<ScheduleTime>; 3] {
+    [Some(default_schedule_time()), None, None]
+}
+
+/// Unified time-index validation (see the editing-setters note on `Schedule`).
+fn validate_time_index(time_index: i32) -> Result<usize, ScheduleError> {
+    usize::try_from(time_index)
+        .ok()
+        .filter(|index| *index <= 2)
+        .ok_or_else(|| invalid_schedule("timeIndex must be between 0 and 2.".to_string()))
+}
+
+/// Weekday at a Monday-first index (0 = Monday .. 6 = Sunday), mirroring
+/// C# `GetDayOfWeekFromDayIndex`.
+fn weekday_from_monday_first_index(day_index: usize) -> Weekday {
+    match day_index {
+        0 => Weekday::Monday,
+        1 => Weekday::Tuesday,
+        2 => Weekday::Wednesday,
+        3 => Weekday::Thursday,
+        4 => Weekday::Friday,
+        5 => Weekday::Saturday,
+        6 => Weekday::Sunday,
+        _ => unreachable!("Monday-first day index is validated to 0..=6 by callers"),
+    }
+}
+
+/// The six C# slot-rule messages for one mode, in rule order.
+struct SlotMessages {
+    slot0_unset: String,
+    slot0_smaller_than_slot1: String,
+    slot1_unset_if_slot2_set: String,
+    slot1_order: String,
+    slot2_needs_slot1: String,
+    slot2_greater_than_slot1: String,
+}
+
+fn daily_slot_messages(day_index: i32) -> SlotMessages {
+    let day = day_index + 1;
+    SlotMessages {
+        slot0_unset: format!("Day {day} Time 1 must not be unset."),
+        slot0_smaller_than_slot1: format!(
+            "Day {day} Time 1 must be smaller than Day {day} Time 2."
+        ),
+        slot1_unset_if_slot2_set: format!(
+            "Day {day} Time 2 can't be unset if Day {day} Time 3 has a value."
+        ),
+        slot1_order: format!(
+            "Day {day} Time 2 must be greater than Day {day} Time 1 and smaller than Day {day} Time 3."
+        ),
+        slot2_needs_slot1: format!(
+            "Day {day} Time 3 can't be set if Day {day} Time 2 has no value."
+        ),
+        slot2_greater_than_slot1: format!(
+            "Day {day} Time 3 must be greater than Day {day} Time 2."
+        ),
+    }
+}
+
+fn weekly_slot_messages(day_of_week: Weekday) -> SlotMessages {
+    SlotMessages {
+        slot0_unset: format!("{day_of_week} Time 1 must not be unset."),
+        slot0_smaller_than_slot1: format!(
+            "{day_of_week} Time 1 must be smaller than {day_of_week} Time 2."
+        ),
+        slot1_unset_if_slot2_set: format!(
+            "{day_of_week} Time 2 can't be unset if {day_of_week} Time 3 has a value."
+        ),
+        slot1_order: format!(
+            "{day_of_week} Time 2 must be greater than {day_of_week} Time 1 and smaller than {day_of_week} Time 3."
+        ),
+        slot2_needs_slot1: format!(
+            "{day_of_week} Time 3 can't be set if {day_of_week} Time 2 has no value."
+        ),
+        slot2_greater_than_slot1: format!(
+            "{day_of_week} Time 3 must be greater than {day_of_week} Time 2."
+        ),
+    }
+}
+
+fn monthly_slot_messages() -> SlotMessages {
+    SlotMessages {
+        slot0_unset: "Monthly Time 1 must not be unset.".to_string(),
+        slot0_smaller_than_slot1: "Monthly Time 1 must be smaller than monthly Time 2.".to_string(),
+        slot1_unset_if_slot2_set: "Monthly Time 2 can't be unset if Monthly Time 3 has a value."
+            .to_string(),
+        slot1_order:
+            "Monthly Time 2 must be greater than monthly Time 1 and smaller than monthly Time 3."
+                .to_string(),
+        slot2_needs_slot1: "Monthly Time 3 can't be set if Monthly Time 2 has no value."
+            .to_string(),
+        slot2_greater_than_slot1: "Monthly Time 3 must be greater than Monthly Time 2.".to_string(),
+    }
+}
+
+/// The shared slot rules of the four C# `*SetDayTime` methods, validated
+/// against the current slots before any mutation. Comparisons against an
+/// unset neighbour do not fire (the C# lifted `TimeSpan?` comparisons),
+/// except that slot 2 requires slot 1 to be set.
+fn validate_slot(
+    slots: &[Option<ScheduleTime>; 3],
+    time_index: usize,
+    time: Option<ScheduleTime>,
+    messages: &SlotMessages,
+) -> Result<(), ScheduleError> {
+    match time_index {
+        0 => {
+            let Some(time) = time else {
+                return Err(invalid_schedule(messages.slot0_unset.clone()));
+            };
+            if let Some(slot1) = slots[1]
+                && time >= slot1
+            {
+                return Err(invalid_schedule(messages.slot0_smaller_than_slot1.clone()));
+            }
+        }
+        1 => match time {
+            None => {
+                if slots[2].is_some() {
+                    return Err(invalid_schedule(messages.slot1_unset_if_slot2_set.clone()));
+                }
+            }
+            Some(time) => {
+                if slots[0].is_some_and(|slot0| time <= slot0)
+                    || slots[2].is_some_and(|slot2| time >= slot2)
+                {
+                    return Err(invalid_schedule(messages.slot1_order.clone()));
+                }
+            }
+        },
+        2 => {
+            if let Some(time) = time {
+                let Some(slot1) = slots[1] else {
+                    return Err(invalid_schedule(messages.slot2_needs_slot1.clone()));
+                };
+                if time <= slot1 {
+                    return Err(invalid_schedule(messages.slot2_greater_than_slot1.clone()));
+                }
+            }
+        }
+        _ => {
+            return Err(invalid_schedule(
+                "timeIndex must be between 0 and 2.".to_string(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn invalid_schedule(message: String) -> ScheduleError {
@@ -1812,5 +2423,750 @@ mod tests {
             next(&schedule, dt(2026, 1, 7, 9, 0)),
             Err(ScheduleError::InvalidSchedule(_))
         ));
+    }
+
+    // ---- Schedule editing: set_day_time slot rules (Task 4) ----
+
+    #[test]
+    fn daily_set_day_time_slot_rules() {
+        let mut schedule = Schedule::new(sample_now());
+        assert_eq!(
+            schedule.daily_set_day_time(0, 0, None),
+            Err(ScheduleError::InvalidSchedule(
+                "Day 1 Time 1 must not be unset.".to_string()
+            ))
+        );
+        assert!(matches!(
+            schedule.daily_set_day_time(3, 0, Some(time(8, 0))),
+            Err(ScheduleError::InvalidSchedule(_))
+        ));
+        assert!(matches!(
+            schedule.daily_set_day_time(-1, 0, Some(time(8, 0))),
+            Err(ScheduleError::InvalidSchedule(_))
+        ));
+        assert!(matches!(
+            schedule.daily_set_day_time(0, 3, Some(time(8, 0))),
+            Err(ScheduleError::InvalidSchedule(_))
+        ));
+        assert!(matches!(
+            schedule.daily_set_day_time(0, -1, Some(time(8, 0))),
+            Err(ScheduleError::InvalidSchedule(_))
+        ));
+        // slot 2 without slot 1
+        assert_eq!(
+            schedule.daily_set_day_time(0, 2, Some(time(10, 0))),
+            Err(ScheduleError::InvalidSchedule(
+                "Day 1 Time 3 can't be set if Day 1 Time 2 has no value.".to_string()
+            ))
+        );
+
+        schedule.daily_set_day_time(0, 0, Some(time(8, 0))).unwrap();
+        // slot 1 must be strictly greater than slot 0 (equal counts as violation)
+        assert!(schedule.daily_set_day_time(0, 1, Some(time(8, 0))).is_err());
+        assert!(schedule.daily_set_day_time(0, 1, Some(time(7, 0))).is_err());
+        schedule.daily_set_day_time(0, 1, Some(time(9, 0))).unwrap();
+        // slot 0 must stay strictly smaller than slot 1
+        assert!(schedule.daily_set_day_time(0, 0, Some(time(9, 0))).is_err());
+        assert!(
+            schedule
+                .daily_set_day_time(0, 0, Some(time(10, 0)))
+                .is_err()
+        );
+        // failed operations did not mutate the entry
+        assert_eq!(
+            schedule.daily_day_times[&0],
+            [Some(time(8, 0)), Some(time(9, 0)), None]
+        );
+
+        // slot 2 must be strictly greater than slot 1
+        assert!(schedule.daily_set_day_time(0, 2, Some(time(9, 0))).is_err());
+        assert!(
+            schedule
+                .daily_set_day_time(0, 2, Some(time(8, 30)))
+                .is_err()
+        );
+        schedule
+            .daily_set_day_time(0, 2, Some(time(10, 0)))
+            .unwrap();
+
+        // slot 1 cannot be unset (or moved to/past slot 2) while slot 2 is set
+        assert_eq!(
+            schedule.daily_set_day_time(0, 1, None),
+            Err(ScheduleError::InvalidSchedule(
+                "Day 1 Time 2 can't be unset if Day 1 Time 3 has a value.".to_string()
+            ))
+        );
+        assert!(
+            schedule
+                .daily_set_day_time(0, 1, Some(time(10, 0)))
+                .is_err()
+        );
+
+        schedule.daily_set_day_time(0, 2, None).unwrap();
+        schedule.daily_set_day_time(0, 1, None).unwrap();
+        assert_eq!(schedule.daily_day_times[&0], first_slot(8, 0));
+    }
+
+    #[test]
+    fn daily_set_day_time_creates_entry_for_slot0_and_requires_entry_for_later_slots() {
+        let mut schedule = Schedule::new(sample_now());
+        schedule.daily_day_times.clear();
+
+        assert!(schedule.daily_set_day_time(1, 1, Some(time(9, 0))).is_err());
+        assert_eq!(
+            schedule.daily_set_day_time(1, 0, None),
+            Err(ScheduleError::InvalidSchedule(
+                "Day 2 Time 1 must not be unset.".to_string()
+            ))
+        );
+        // the failed slot-0 unset did not create an entry
+        assert!(!schedule.daily_day_times.contains_key(&1));
+
+        schedule.daily_set_day_time(1, 0, Some(time(8, 0))).unwrap();
+        assert_eq!(schedule.daily_day_times[&1], first_slot(8, 0));
+    }
+
+    #[test]
+    fn weekly_set_day_time_slot_rules() {
+        let mut schedule = Schedule::new(sample_now());
+        assert_eq!(
+            schedule.weekly_set_day_time(Weekday::Tuesday, 0, None),
+            Err(ScheduleError::InvalidSchedule(
+                "Tuesday Time 1 must not be unset.".to_string()
+            ))
+        );
+        assert!(!schedule.weekly_day_times.contains_key(&Weekday::Tuesday));
+        // unified index validation (C# only checks indices for Daily)
+        assert!(matches!(
+            schedule.weekly_set_day_time(Weekday::Tuesday, 3, Some(time(8, 0))),
+            Err(ScheduleError::InvalidSchedule(_))
+        ));
+        assert!(matches!(
+            schedule.weekly_set_day_time(Weekday::Tuesday, -1, Some(time(8, 0))),
+            Err(ScheduleError::InvalidSchedule(_))
+        ));
+        // later slots require an existing entry
+        assert!(
+            schedule
+                .weekly_set_day_time(Weekday::Tuesday, 1, Some(time(9, 0)))
+                .is_err()
+        );
+
+        schedule
+            .weekly_set_day_time(Weekday::Tuesday, 0, Some(time(8, 0)))
+            .unwrap();
+        assert_eq!(
+            schedule.weekly_day_times[&Weekday::Tuesday],
+            first_slot(8, 0)
+        );
+        assert_eq!(
+            schedule.weekly_set_day_time(Weekday::Tuesday, 2, Some(time(10, 0))),
+            Err(ScheduleError::InvalidSchedule(
+                "Tuesday Time 3 can't be set if Tuesday Time 2 has no value.".to_string()
+            ))
+        );
+        assert!(
+            schedule
+                .weekly_set_day_time(Weekday::Tuesday, 1, Some(time(8, 0)))
+                .is_err()
+        );
+        assert!(
+            schedule
+                .weekly_set_day_time(Weekday::Tuesday, 1, Some(time(7, 0)))
+                .is_err()
+        );
+        schedule
+            .weekly_set_day_time(Weekday::Tuesday, 1, Some(time(9, 0)))
+            .unwrap();
+        assert!(
+            schedule
+                .weekly_set_day_time(Weekday::Tuesday, 0, Some(time(9, 0)))
+                .is_err()
+        );
+        assert!(
+            schedule
+                .weekly_set_day_time(Weekday::Tuesday, 2, Some(time(9, 0)))
+                .is_err()
+        );
+        schedule
+            .weekly_set_day_time(Weekday::Tuesday, 2, Some(time(10, 0)))
+            .unwrap();
+        assert_eq!(
+            schedule.weekly_set_day_time(Weekday::Tuesday, 1, None),
+            Err(ScheduleError::InvalidSchedule(
+                "Tuesday Time 2 can't be unset if Tuesday Time 3 has a value.".to_string()
+            ))
+        );
+
+        schedule
+            .weekly_set_day_time(Weekday::Tuesday, 2, None)
+            .unwrap();
+        schedule
+            .weekly_set_day_time(Weekday::Tuesday, 1, None)
+            .unwrap();
+        assert_eq!(
+            schedule.weekly_day_times[&Weekday::Tuesday],
+            first_slot(8, 0)
+        );
+    }
+
+    #[test]
+    fn monthly_date_based_set_day_time_slot_rules() {
+        let mut schedule = Schedule::new(sample_now());
+        assert_eq!(
+            schedule.monthly_date_based_set_day_time(30, 0, None),
+            Err(ScheduleError::InvalidSchedule(
+                "Monthly Time 1 must not be unset.".to_string()
+            ))
+        );
+        assert!(
+            !schedule
+                .monthly_month_date_based_day_times
+                .contains_key(&30)
+        );
+        assert!(matches!(
+            schedule.monthly_date_based_set_day_time(31, 0, Some(time(8, 0))),
+            Err(ScheduleError::InvalidSchedule(_))
+        ));
+        assert!(matches!(
+            schedule.monthly_date_based_set_day_time(-1, 0, Some(time(8, 0))),
+            Err(ScheduleError::InvalidSchedule(_))
+        ));
+        assert!(matches!(
+            schedule.monthly_date_based_set_day_time(30, 3, Some(time(8, 0))),
+            Err(ScheduleError::InvalidSchedule(_))
+        ));
+
+        schedule
+            .monthly_date_based_set_day_time(30, 0, Some(time(8, 0)))
+            .unwrap();
+        assert_eq!(
+            schedule.monthly_month_date_based_day_times[&30],
+            first_slot(8, 0)
+        );
+        assert_eq!(
+            schedule.monthly_date_based_set_day_time(30, 2, Some(time(10, 0))),
+            Err(ScheduleError::InvalidSchedule(
+                "Monthly Time 3 can't be set if Monthly Time 2 has no value.".to_string()
+            ))
+        );
+        assert!(
+            schedule
+                .monthly_date_based_set_day_time(30, 1, Some(time(8, 0)))
+                .is_err()
+        );
+        schedule
+            .monthly_date_based_set_day_time(30, 1, Some(time(9, 0)))
+            .unwrap();
+        assert_eq!(
+            schedule.monthly_date_based_set_day_time(30, 0, Some(time(9, 0))),
+            Err(ScheduleError::InvalidSchedule(
+                "Monthly Time 1 must be smaller than monthly Time 2.".to_string()
+            ))
+        );
+        assert!(
+            schedule
+                .monthly_date_based_set_day_time(30, 2, Some(time(9, 0)))
+                .is_err()
+        );
+        schedule
+            .monthly_date_based_set_day_time(30, 2, Some(time(10, 0)))
+            .unwrap();
+        assert_eq!(
+            schedule.monthly_date_based_set_day_time(30, 1, None),
+            Err(ScheduleError::InvalidSchedule(
+                "Monthly Time 2 can't be unset if Monthly Time 3 has a value.".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn monthly_relative_set_day_time_slot_rules_and_dormant_creation() {
+        let mut schedule = Schedule::new(sample_now());
+        let first_monday = MonthRelativeCombination {
+            day_position: DayPosition::First,
+            day_of_week: Weekday::Monday,
+        };
+        let second_friday = MonthRelativeCombination {
+            day_position: DayPosition::Second,
+            day_of_week: Weekday::Friday,
+        };
+
+        assert_eq!(
+            schedule.monthly_relative_set_day_time(DayPosition::Second, Weekday::Friday, 0, None),
+            Err(ScheduleError::InvalidSchedule(
+                "Monthly Time 1 must not be unset.".to_string()
+            ))
+        );
+        assert_eq!(
+            schedule
+                .monthly_month_relative_based_day_times
+                .as_ref()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(matches!(
+            schedule.monthly_relative_set_day_time(
+                DayPosition::Second,
+                Weekday::Friday,
+                3,
+                Some(time(8, 0))
+            ),
+            Err(ScheduleError::InvalidSchedule(_))
+        ));
+        assert!(
+            schedule
+                .monthly_relative_set_day_time(
+                    DayPosition::Second,
+                    Weekday::Friday,
+                    1,
+                    Some(time(9, 0))
+                )
+                .is_err()
+        );
+
+        schedule
+            .monthly_relative_set_day_time(
+                DayPosition::Second,
+                Weekday::Friday,
+                0,
+                Some(time(8, 30)),
+            )
+            .unwrap();
+        // slot 0 creates a (dormant) day-times entry without activating the combination
+        assert_eq!(
+            schedule.monthly_month_relative_based_combinations,
+            vec![first_monday]
+        );
+        assert_eq!(
+            schedule.monthly_month_relative_based_day_times,
+            Some(vec![
+                (first_monday, first_slot(0, 0)),
+                (second_friday, first_slot(8, 30)),
+            ])
+        );
+
+        assert_eq!(
+            schedule.monthly_relative_set_day_time(
+                DayPosition::Second,
+                Weekday::Friday,
+                2,
+                Some(time(10, 0))
+            ),
+            Err(ScheduleError::InvalidSchedule(
+                "Monthly Time 3 can't be set if Monthly Time 2 has no value.".to_string()
+            ))
+        );
+        assert!(
+            schedule
+                .monthly_relative_set_day_time(
+                    DayPosition::Second,
+                    Weekday::Friday,
+                    1,
+                    Some(time(8, 30))
+                )
+                .is_err()
+        );
+        schedule
+            .monthly_relative_set_day_time(
+                DayPosition::Second,
+                Weekday::Friday,
+                1,
+                Some(time(9, 30)),
+            )
+            .unwrap();
+        assert!(
+            schedule
+                .monthly_relative_set_day_time(
+                    DayPosition::Second,
+                    Weekday::Friday,
+                    2,
+                    Some(time(9, 30))
+                )
+                .is_err()
+        );
+        schedule
+            .monthly_relative_set_day_time(
+                DayPosition::Second,
+                Weekday::Friday,
+                2,
+                Some(time(10, 30)),
+            )
+            .unwrap();
+        assert!(
+            schedule
+                .monthly_relative_set_day_time(DayPosition::Second, Weekday::Friday, 1, None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn monthly_relative_set_day_time_materializes_none_day_times() {
+        let mut schedule: Schedule = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(schedule.monthly_month_relative_based_day_times, None);
+        let combination = MonthRelativeCombination {
+            day_position: DayPosition::First,
+            day_of_week: Weekday::Monday,
+        };
+        schedule
+            .monthly_relative_set_day_time(DayPosition::First, Weekday::Monday, 0, Some(time(7, 0)))
+            .unwrap();
+        assert_eq!(
+            schedule.monthly_month_relative_based_day_times,
+            Some(vec![(combination, first_slot(7, 0))])
+        );
+    }
+
+    // ---- Schedule editing: set_day_active rules + auto-fill (Task 4) ----
+
+    #[test]
+    fn daily_set_day_active_rules_and_autofill() {
+        let mut schedule = Schedule::new(sample_now());
+        assert_eq!(
+            schedule.daily_set_day_active(0, true),
+            Err(ScheduleError::InvalidSchedule(
+                "dayIndex must be between 1 and 2.".to_string()
+            ))
+        );
+        assert!(matches!(
+            schedule.daily_set_day_active(3, true),
+            Err(ScheduleError::InvalidSchedule(_))
+        ));
+        assert!(matches!(
+            schedule.daily_set_day_active(-1, true),
+            Err(ScheduleError::InvalidSchedule(_))
+        ));
+        assert_eq!(
+            schedule.daily_set_day_active(2, true),
+            Err(ScheduleError::InvalidSchedule(
+                "Day 3 can't be activated if day 2 isn't active.".to_string()
+            ))
+        );
+
+        schedule.daily_set_day_active(1, true).unwrap();
+        // activation auto-fills [00:00:00, None, None] (daily is not gated on advanced)
+        assert!(schedule.daily_days[1]);
+        assert_eq!(schedule.daily_day_times[&1], first_slot(0, 0));
+
+        schedule.daily_set_day_active(2, true).unwrap();
+        assert_eq!(schedule.daily_day_times[&2], first_slot(0, 0));
+        assert_eq!(
+            schedule.daily_set_day_active(1, false),
+            Err(ScheduleError::InvalidSchedule(
+                "Day 2 can't be deactivated if day 3 is active.".to_string()
+            ))
+        );
+
+        schedule.daily_set_day_active(2, false).unwrap();
+        assert!(!schedule.daily_days[2]);
+        // deactivation keeps the (dormant) day-times entry
+        assert!(schedule.daily_day_times.contains_key(&2));
+
+        schedule.daily_set_day_active(1, false).unwrap();
+        assert_eq!(schedule.daily_days, [true, false, false]);
+    }
+
+    #[test]
+    fn weekly_set_day_active_last_day_and_advanced_autofill() {
+        let mut schedule = Schedule::new(sample_now()); // only Monday active
+        assert_eq!(
+            schedule.weekly_set_day_active(0, false),
+            Err(ScheduleError::InvalidSchedule(
+                "Monday is the last active day and can't be disabled.".to_string()
+            ))
+        );
+        assert!(matches!(
+            schedule.weekly_set_day_active(7, true),
+            Err(ScheduleError::InvalidSchedule(_))
+        ));
+        assert!(matches!(
+            schedule.weekly_set_day_active(-1, true),
+            Err(ScheduleError::InvalidSchedule(_))
+        ));
+
+        // activating a day without an advanced schedule does not fill an entry
+        schedule.weekly_set_day_active(1, true).unwrap();
+        assert!(schedule.weekly_days[1]);
+        assert!(!schedule.weekly_day_times.contains_key(&Weekday::Tuesday));
+
+        // activating the advanced schedule fills entries for active days only
+        schedule.set_weekly_has_advanced_schedule(true);
+        assert!(schedule.weekly_has_advanced_schedule);
+        assert_eq!(
+            schedule.weekly_day_times[&Weekday::Tuesday],
+            first_slot(0, 0)
+        );
+        assert!(!schedule.weekly_day_times.contains_key(&Weekday::Wednesday));
+
+        // activating a day while advanced fills its entry
+        schedule.weekly_set_day_active(2, true).unwrap();
+        assert_eq!(
+            schedule.weekly_day_times[&Weekday::Wednesday],
+            first_slot(0, 0)
+        );
+
+        // deactivating keeps the dormant entry
+        schedule.weekly_set_day_active(2, false).unwrap();
+        assert!(!schedule.weekly_days[2]);
+        assert!(schedule.weekly_day_times.contains_key(&Weekday::Wednesday));
+
+        schedule.weekly_set_day_active(1, false).unwrap();
+        assert_eq!(
+            schedule.weekly_set_day_active(0, false),
+            Err(ScheduleError::InvalidSchedule(
+                "Monday is the last active day and can't be disabled.".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn monthly_date_based_set_day_active_last_day_and_advanced_autofill() {
+        let mut schedule = Schedule::new(sample_now()); // only day index 0 active
+        assert_eq!(
+            schedule.monthly_date_based_set_day_active(0, false),
+            Err(ScheduleError::InvalidSchedule(
+                "1. is the last active day and can't be disabled.".to_string()
+            ))
+        );
+        assert!(matches!(
+            schedule.monthly_date_based_set_day_active(31, true),
+            Err(ScheduleError::InvalidSchedule(_))
+        ));
+        assert!(matches!(
+            schedule.monthly_date_based_set_day_active(-1, true),
+            Err(ScheduleError::InvalidSchedule(_))
+        ));
+
+        schedule.monthly_date_based_set_day_active(4, true).unwrap();
+        assert!(!schedule.monthly_month_date_based_day_times.contains_key(&4));
+
+        schedule.set_monthly_has_advanced_schedule(true);
+        assert_eq!(
+            schedule.monthly_month_date_based_day_times[&4],
+            first_slot(0, 0)
+        );
+        assert!(!schedule.monthly_month_date_based_day_times.contains_key(&5));
+
+        schedule.monthly_date_based_set_day_active(5, true).unwrap();
+        assert_eq!(
+            schedule.monthly_month_date_based_day_times[&5],
+            first_slot(0, 0)
+        );
+
+        schedule
+            .monthly_date_based_set_day_active(5, false)
+            .unwrap();
+        assert!(schedule.monthly_month_date_based_day_times.contains_key(&5));
+    }
+
+    #[test]
+    fn monthly_relative_set_day_active_keeps_dormant_entry_and_revives_it() {
+        let first_monday = MonthRelativeCombination {
+            day_position: DayPosition::First,
+            day_of_week: Weekday::Monday,
+        };
+        let second_friday = MonthRelativeCombination {
+            day_position: DayPosition::Second,
+            day_of_week: Weekday::Friday,
+        };
+        let mut schedule = create_monthly_relative(1, DayPosition::Second, Weekday::Friday);
+
+        // the last remaining combination cannot be deactivated
+        assert_eq!(
+            schedule.monthly_relative_set_day_active(DayPosition::Second, Weekday::Friday, false),
+            Err(ScheduleError::InvalidSchedule(
+                "Cannot remove last relative day position.".to_string()
+            ))
+        );
+
+        schedule
+            .monthly_relative_set_day_active(DayPosition::First, Weekday::Monday, true)
+            .unwrap();
+        assert_eq!(
+            schedule.monthly_month_relative_based_combinations,
+            vec![second_friday, first_monday]
+        );
+        // not advanced yet: no entry is created for the newly active combination
+        assert_eq!(
+            schedule.monthly_month_relative_based_day_times,
+            Some(vec![(second_friday, first_slot(12, 0))])
+        );
+
+        // activating the advanced (relative) schedule fills the missing entry
+        schedule.set_monthly_has_advanced_schedule(true);
+        assert_eq!(
+            schedule.monthly_month_relative_based_day_times,
+            Some(vec![
+                (second_friday, first_slot(12, 0)),
+                (first_monday, first_slot(0, 0)),
+            ])
+        );
+
+        schedule
+            .monthly_relative_set_day_time(
+                DayPosition::First,
+                Weekday::Monday,
+                0,
+                Some(time(7, 15)),
+            )
+            .unwrap();
+        schedule
+            .monthly_relative_set_day_time(
+                DayPosition::Second,
+                Weekday::Friday,
+                0,
+                Some(time(8, 30)),
+            )
+            .unwrap();
+
+        // deactivating keeps the day-times entry (dormant)
+        schedule
+            .monthly_relative_set_day_active(DayPosition::First, Weekday::Monday, false)
+            .unwrap();
+        assert_eq!(
+            schedule.monthly_month_relative_based_combinations,
+            vec![second_friday]
+        );
+        assert_eq!(
+            schedule.monthly_month_relative_based_day_times,
+            Some(vec![
+                (second_friday, first_slot(8, 30)),
+                (first_monday, first_slot(7, 15)),
+            ])
+        );
+        assert_eq!(
+            next(&schedule, dt(2026, 1, 20, 9, 0)),
+            Ok(dt(2026, 2, 13, 8, 30))
+        );
+
+        // reactivating revives the kept entry and its times apply again
+        schedule
+            .monthly_relative_set_day_active(DayPosition::First, Weekday::Monday, true)
+            .unwrap();
+        assert_eq!(
+            schedule.monthly_month_relative_based_combinations,
+            vec![second_friday, first_monday]
+        );
+        assert_eq!(
+            next(&schedule, dt(2026, 1, 20, 9, 0)),
+            Ok(dt(2026, 2, 2, 7, 15))
+        );
+    }
+
+    #[test]
+    fn monthly_relative_set_day_active_rejects_duplicate_combinations() {
+        let mut schedule = Schedule::new(sample_now());
+        let combination = MonthRelativeCombination {
+            day_position: DayPosition::First,
+            day_of_week: Weekday::Monday,
+        };
+        schedule
+            .monthly_month_relative_based_combinations
+            .push(combination);
+        assert_eq!(
+            schedule.monthly_relative_set_day_active(DayPosition::First, Weekday::Monday, true),
+            Err(ScheduleError::InvalidSchedule(
+                "Unexpected MonthRelativeCombination count.".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn monthly_set_month_date_based_fills_relative_day_times_when_advanced() {
+        let combination = MonthRelativeCombination {
+            day_position: DayPosition::First,
+            day_of_week: Weekday::Monday,
+        };
+        let mut schedule = Schedule::new(sample_now());
+        schedule.monthly_month_relative_based_day_times = Some(vec![]);
+        schedule.monthly_has_advanced_schedule = true;
+        schedule.set_monthly_month_date_based(false);
+        assert!(!schedule.monthly_month_date_based);
+        assert_eq!(
+            schedule.monthly_month_relative_based_day_times,
+            Some(vec![(combination, first_slot(0, 0))])
+        );
+
+        // switching while not advanced does not fill
+        let mut schedule = Schedule::new(sample_now());
+        schedule.monthly_month_relative_based_day_times = Some(vec![]);
+        schedule.set_monthly_month_date_based(false);
+        assert_eq!(
+            schedule.monthly_month_relative_based_day_times,
+            Some(vec![])
+        );
+    }
+
+    #[test]
+    fn daily_set_has_advanced_schedule_is_plain_toggle() {
+        let mut schedule = Schedule::new(sample_now());
+        schedule.daily_day_times.clear();
+        schedule.set_daily_has_advanced_schedule(true);
+        assert!(schedule.daily_has_advanced_schedule);
+        // C# DailyHasAdvancedSchedule has no check_day_times side effect
+        assert!(schedule.daily_day_times.is_empty());
+    }
+
+    // ---- Schedule editing: start-date / specific-date setters (Task 4) ----
+
+    #[test]
+    fn set_start_date_resets_uploaded_until() {
+        let mut schedule = Schedule::new(sample_now());
+        schedule.uploaded_until = dt(2026, 3, 1, 10, 30);
+        schedule.set_start_date(dt(2026, 2, 1, 0, 0));
+        assert_eq!(schedule.start_date, dt(2026, 2, 1, 0, 0));
+        assert_eq!(schedule.uploaded_until, dotnet_min());
+    }
+
+    #[test]
+    fn set_specific_date_time_requires_at_least_24_hours_from_now() {
+        let mut schedule = Schedule::new(sample_now());
+        let now = dt(2026, 1, 2, 10, 0);
+        let exact = dt(2026, 1, 3, 10, 0);
+        schedule.set_specific_date_time(exact, now).unwrap();
+        assert_eq!(schedule.specific_date_date_time, exact);
+
+        let too_soon = NaiveDate::from_ymd_opt(2026, 1, 3)
+            .unwrap()
+            .and_hms_opt(9, 59, 59)
+            .unwrap();
+        assert_eq!(
+            schedule.set_specific_date_time(too_soon, now),
+            Err(ScheduleError::InvalidSchedule(
+                "Specific date must be at least 24 hours in the future.".to_string()
+            ))
+        );
+        // unchanged after the rejected value
+        assert_eq!(schedule.specific_date_date_time, exact);
+    }
+
+    // ---- Schedule copy semantics (Task 4) ----
+
+    #[test]
+    fn copy_clone_serializes_identically_including_monthly_relative_advanced() {
+        // Transcription of ScheduleCopyTests.Copy_SerializesIdenticallyToOriginal:
+        // 2-monthly second-Friday, advanced slot 0 at 08:30,
+        // uploadedUntil 2026-03-01 10:30, ignoreUploadsBefore 2026-02-01.
+        let mut schedule = create_monthly_relative(2, DayPosition::Second, Weekday::Friday);
+        schedule.set_monthly_has_advanced_schedule(true);
+        schedule
+            .monthly_relative_set_day_time(
+                DayPosition::Second,
+                Weekday::Friday,
+                0,
+                Some(time(8, 30)),
+            )
+            .unwrap();
+        schedule.uploaded_until = dt(2026, 3, 1, 10, 30);
+        schedule.ignore_uploads_before = Some(dt(2026, 2, 1, 0, 0));
+
+        let copy = schedule.clone();
+
+        assert_eq!(
+            serde_json::to_value(&copy).unwrap(),
+            serde_json::to_value(&schedule).unwrap()
+        );
+        assert_eq!(copy, schedule);
     }
 }
