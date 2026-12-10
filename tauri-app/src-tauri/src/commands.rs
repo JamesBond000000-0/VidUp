@@ -1111,6 +1111,17 @@ pub fn reset_upload_status_impl(state: &AppState, guid: uuid::Uuid) -> Result<Up
         let target = reset_upload_status_target(&upload, length).ok_or_else(|| {
             "Upload can only be in paused state due to Youtube limitations.".to_string()
         })?;
+        if target == crate::domain::enums::UplStatus::Stopped
+            && !upload
+                .resumable_session_uri
+                .as_deref()
+                .map(|uri| !uri.trim().is_empty())
+                .unwrap_or(false)
+        {
+            // C# resetUploadStatus `continue`s; this command uses the
+            // explicit `Err` verify-failure contract documented on command.
+            return Err("upload cannot be stopped if it hasn't been started".to_string());
+        }
         upload
             .set_status_with_length(target, now, length)
             .map_err(|error| error.to_string())?;
@@ -1148,6 +1159,21 @@ pub fn set_upload_status(
     status: crate::domain::enums::UplStatus,
 ) -> Result<UploadView, String> {
     set_upload_status_impl(state.inner(), guid, status)
+}
+
+/// C# `resetstatus`: verify, choose `Stopped` when bytes were sent and
+/// current status is not `Stopped`/`Finished`, else `ReadyForUpload`.
+///
+/// Verify-failure contract: return `Err` (rather than C#'s silent `false`),
+/// leave graph unchanged, and schedule no save. `Stopped`, when selected,
+/// follows C# `resetUploadStatus` + `UploadStatus` and requires a non-empty
+/// `resumable_session_uri`; `resumable_session_uri` is never exposed.
+#[tauri::command]
+pub fn reset_upload_status(
+    state: tauri::State<AppState>,
+    guid: uuid::Uuid,
+) -> Result<UploadView, String> {
+    reset_upload_status_impl(state.inner(), guid)
 }
 
 pub fn delete_upload_impl(state: &AppState, guid: uuid::Uuid) -> Result<(), String> {
@@ -1475,6 +1501,21 @@ pub fn bulk_reset_attributes_impl(
 
         let now = now_wall_clock();
         for upload_guid in matching {
+            let Some(upload) = graph
+                .uploads_all
+                .iter()
+                .find(|upload| upload.guid == upload_guid)
+            else {
+                continue;
+            };
+            // C# `Copy*FromTemplate` / `AutoSetPublishAtDateTime` no-op
+            // when `upload.Template == null`. The matching + PublishAt
+            // pre-clear stages still include template-less uploads for the
+            // All/None selectors; no error is propagated and no id is
+            // reported as reset.
+            if upload.template_id.is_none() {
+                continue;
+            }
             apply_single_template_attribute(graph, upload_guid, spec.attribute, now)?;
             changed.push(upload_guid);
         }
@@ -3823,5 +3864,465 @@ mod task3_tests {
             assert!(!output.contains("SENTINEL_RESUMABLE_SESSION"), "{output}");
             assert!(!output.contains("resumable_session_uri"), "{output}");
         }
+    }
+
+    #[test]
+    fn bulk_reset_status_filters_and_stopped_requires_non_empty_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let template_id = TEMPLATE_ID;
+        let mut templated = template(template_id, None);
+        let uploads = vec![
+            upload(
+                Uuid::from_u128(3),
+                &tmp.path().join("1.mkv"),
+                Some(template_id),
+            ),
+            upload(Uuid::from_u128(4), &tmp.path().join("2.mkv"), None),
+            upload(
+                Uuid::from_u128(5),
+                &tmp.path().join("3.mkv"),
+                Some(template_id),
+            ),
+        ];
+        let mut uploads = uploads;
+        uploads[0].status = UplStatus::Paused;
+        uploads[1].status = UplStatus::Paused;
+        uploads[2].status = UplStatus::Finished;
+        templated.upload_ids = vec![uploads[0].guid, uploads[2].guid];
+        replace_graph(&state, vec![templated], uploads);
+
+        let changed = bulk_reset_status_impl(
+            &state,
+            BulkResetStatusSpec {
+                template: BulkTemplateSelector::All,
+                status: BulkStatusFilter::UplStatus(UplStatus::Paused),
+                account_filter: None,
+                reset_to_status: UplStatus::ReadyForUpload,
+            },
+        )
+        .unwrap();
+        assert_eq!(changed, vec![Uuid::from_u128(3), Uuid::from_u128(4)]);
+
+        let state = test_state(tmp.path());
+        let ids = [Uuid::from_u128(3), Uuid::from_u128(4), Uuid::from_u128(5)];
+        let mut uploads = ids
+            .iter()
+            .map(|id| upload(*id, &tmp.path().join(format!("{id}.mkv")), None))
+            .collect::<Vec<_>>();
+        for item in &mut uploads {
+            item.status = UplStatus::Paused;
+            item.bytes_sent = 10;
+        }
+        uploads[1].resumable_session_uri = Some("session".to_string());
+        uploads[2].resumable_session_uri = Some("   ".to_string());
+        replace_graph(&state, Vec::new(), uploads);
+
+        let changed = bulk_reset_status_impl(
+            &state,
+            BulkResetStatusSpec {
+                template: BulkTemplateSelector::All,
+                status: BulkStatusFilter::All,
+                account_filter: None,
+                reset_to_status: UplStatus::Stopped,
+            },
+        )
+        .unwrap();
+        assert_eq!(changed, vec![ids[1]]);
+        let graph = state.store.graph_snapshot();
+        assert_eq!(
+            graph.upload_by_id(&ids[0]).unwrap().status,
+            UplStatus::Paused
+        );
+        assert_eq!(
+            graph.upload_by_id(&ids[1]).unwrap().status,
+            UplStatus::Stopped
+        );
+        assert_eq!(
+            graph.upload_by_id(&ids[2]).unwrap().status,
+            UplStatus::Paused
+        );
+    }
+
+    #[test]
+    fn bulk_reset_attributes_all_selector_includes_template_less_without_failing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let template_id = TEMPLATE_ID;
+        let mut templated_template = template(template_id, None);
+        templated_template.title = Some("Template title".to_string());
+        let templated_guid = Uuid::from_u128(3);
+        let untemplated_guid = Uuid::from_u128(4);
+        templated_template.upload_ids = vec![templated_guid];
+        let mut templated = upload(templated_guid, &tmp.path().join("a.mkv"), Some(template_id));
+        templated.title = "Original templated".to_string();
+        templated.publish_at = Some(now());
+        let mut untemplated = upload(untemplated_guid, &tmp.path().join("b.mkv"), None);
+        untemplated.title = "Original untemplated".to_string();
+        untemplated.publish_at = Some(now());
+        replace_graph(
+            &state,
+            vec![templated_template],
+            vec![templated, untemplated],
+        );
+
+        let changed = bulk_reset_attributes_impl(
+            &state,
+            BulkResetAttributesSpec {
+                template: BulkTemplateSelector::All,
+                attribute: UploadTemplateAttribute::All,
+                account_filter: None,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(changed, vec![templated_guid]);
+        let graph = state.store.graph_snapshot();
+        assert_eq!(
+            graph.upload_by_id(&templated_guid).unwrap().title,
+            "Template title"
+        );
+        assert_eq!(
+            graph.upload_by_id(&untemplated_guid).unwrap().title,
+            "Original untemplated"
+        );
+        assert_eq!(
+            graph.upload_by_id(&templated_guid).unwrap().publish_at,
+            None
+        );
+        assert_eq!(
+            graph.upload_by_id(&untemplated_guid).unwrap().publish_at,
+            None
+        );
+    }
+
+    #[test]
+    fn bulk_reset_attributes_none_selector_keeps_template_less_and_skips_templated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let template_id = TEMPLATE_ID;
+        let mut templated_template = template(template_id, None);
+        templated_template.title = Some("Template title".to_string());
+        let templated_guid = Uuid::from_u128(3);
+        let untemplated_guid = Uuid::from_u128(4);
+        templated_template.upload_ids = vec![templated_guid];
+        let mut templated = upload(templated_guid, &tmp.path().join("a.mkv"), Some(template_id));
+        templated.title = "Original templated".to_string();
+        let mut untemplated = upload(untemplated_guid, &tmp.path().join("b.mkv"), None);
+        untemplated.title = "Original untemplated".to_string();
+        replace_graph(
+            &state,
+            vec![templated_template],
+            vec![templated, untemplated],
+        );
+
+        let changed = bulk_reset_attributes_impl(
+            &state,
+            BulkResetAttributesSpec {
+                template: BulkTemplateSelector::None,
+                attribute: UploadTemplateAttribute::Title,
+                account_filter: None,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(changed, Vec::<Uuid>::new());
+        let graph = state.store.graph_snapshot();
+        assert_eq!(
+            graph.upload_by_id(&templated_guid).unwrap().title,
+            "Original templated"
+        );
+        assert_eq!(
+            graph.upload_by_id(&untemplated_guid).unwrap().title,
+            "Original untemplated"
+        );
+    }
+
+    fn scheduled_template(guid: Uuid, account_id: Uuid) -> crate::domain::template::Template {
+        let mut schedule = Schedule::new(now());
+        schedule.schedule_frequency = ScheduleFrequency::Daily;
+        schedule.start_date = now();
+        schedule.daily_day_frequency = 1;
+        schedule.daily_default_time = ScheduleTime::from_hms(10, 0, 0).unwrap();
+        let mut template = template(guid, None);
+        template.use_publish_at_schedule = true;
+        template.publish_at_schedule = Some(schedule);
+        template.youtube_account_id = account_id;
+        template
+    }
+
+    #[test]
+    fn recalculate_publish_at_all_honors_start_date_and_account_filter() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let account_id = ACCOUNT_ID;
+        let other_account = Uuid::from_u128(100);
+        let t1 = Uuid::from_u128(11);
+        let t2 = Uuid::from_u128(12);
+        let t3 = Uuid::from_u128(13);
+        let u1 = Uuid::from_u128(3);
+        let u2 = Uuid::from_u128(4);
+        let u3 = Uuid::from_u128(5);
+        let mut templates = vec![
+            scheduled_template(t1, account_id),
+            scheduled_template(t2, account_id),
+            scheduled_template(t3, other_account),
+        ];
+        templates[0].upload_ids = vec![u1];
+        templates[1].upload_ids = vec![u2];
+        templates[2].upload_ids = vec![u3];
+        let original_t3_start = templates[2]
+            .publish_at_schedule
+            .as_ref()
+            .unwrap()
+            .start_date;
+        let mut uploads = vec![
+            upload(u1, &tmp.path().join("1.mkv"), Some(t1)),
+            upload(u2, &tmp.path().join("2.mkv"), Some(t2)),
+            upload(u3, &tmp.path().join("3.mkv"), Some(t3)),
+        ];
+        for item in &mut uploads {
+            item.publish_at = Some(now());
+        }
+        let mut graph = ContentGraph {
+            accounts: vec![
+                account(),
+                YoutubeAccount {
+                    guid: other_account,
+                    name: "Other".to_string(),
+                    refresh_token: None,
+                    refresh_token_custom_api_credentials: None,
+                },
+            ],
+            playlists: Vec::new(),
+            templates,
+            uploads_all: uploads,
+            upload_list_order: vec![u1, u2, u3],
+        };
+        graph.accounts.shrink_to_fit();
+        state.store.replace_graph(graph);
+
+        let start_date = NaiveDate::from_ymd_opt(2027, 1, 2)
+            .unwrap()
+            .and_hms_opt(3, 4, 5)
+            .unwrap();
+        recalculate_publish_at_impl(
+            &state,
+            BulkTemplateSelector::All,
+            Some(start_date),
+            Some(account_id),
+        )
+        .unwrap();
+
+        let graph = state.store.graph_snapshot();
+        let schedule1 = graph
+            .template_by_id(&t1)
+            .unwrap()
+            .publish_at_schedule
+            .as_ref()
+            .unwrap();
+        let schedule2 = graph
+            .template_by_id(&t2)
+            .unwrap()
+            .publish_at_schedule
+            .as_ref()
+            .unwrap();
+        let schedule3 = graph
+            .template_by_id(&t3)
+            .unwrap()
+            .publish_at_schedule
+            .as_ref()
+            .unwrap();
+        assert_eq!(schedule1.start_date, start_date);
+        assert_eq!(schedule2.start_date, start_date);
+        assert!(schedule1.ignore_uploads_before.is_some());
+        assert_eq!(schedule3.start_date, original_t3_start);
+        assert_eq!(schedule3.ignore_uploads_before, None);
+        assert_eq!(graph.upload_by_id(&u3).unwrap().publish_at, Some(now()));
+    }
+
+    #[test]
+    fn recalculate_publish_at_guid_honors_start_date_and_account_filter() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let template_id = TEMPLATE_ID;
+        let upload_guid = Uuid::from_u128(3);
+        let mut selected = scheduled_template(template_id, ACCOUNT_ID);
+        selected.upload_ids = vec![upload_guid];
+        let original_start = selected.publish_at_schedule.as_ref().unwrap().start_date;
+        let mut item = upload(upload_guid, &tmp.path().join("v.mkv"), Some(template_id));
+        item.publish_at = Some(now());
+        replace_graph(&state, vec![selected], vec![item]);
+        let start_date = NaiveDate::from_ymd_opt(2027, 2, 3)
+            .unwrap()
+            .and_hms_opt(4, 5, 6)
+            .unwrap();
+
+        recalculate_publish_at_impl(
+            &state,
+            BulkTemplateSelector::Guid(template_id),
+            Some(start_date),
+            Some(Uuid::from_u128(999)), // concrete template selection ignores account filter (C#)
+        )
+        .unwrap();
+
+        let graph = state.store.graph_snapshot();
+        let schedule = graph
+            .template_by_id(&template_id)
+            .unwrap()
+            .publish_at_schedule
+            .as_ref()
+            .unwrap();
+        assert_ne!(schedule.start_date, original_start);
+        assert_eq!(schedule.start_date, start_date);
+        assert!(schedule.ignore_uploads_before.is_some());
+        assert!(
+            graph
+                .upload_by_id(&upload_guid)
+                .unwrap()
+                .publish_at
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn reset_upload_status_applies_verified_reset_choice_and_verify_failure_contract() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let video = tmp.path().join("video.mkv");
+        std::fs::write(&video, b"video").unwrap();
+
+        let reset_ready_guid = Uuid::from_u128(3);
+        let mut reset_ready = upload(reset_ready_guid, &video, None);
+        reset_ready.status = UplStatus::Paused;
+        reset_ready.bytes_sent = 0;
+        let reset_stopped_guid = Uuid::from_u128(4);
+        let mut reset_stopped = upload(reset_stopped_guid, &video, None);
+        reset_stopped.status = UplStatus::Paused;
+        reset_stopped.bytes_sent = 1;
+        reset_stopped.resumable_session_uri = Some("session".to_string());
+        replace_graph(&state, Vec::new(), vec![reset_ready, reset_stopped]);
+
+        let ready = reset_upload_status_impl(&state, reset_ready_guid).unwrap();
+        assert_eq!(ready.status, UplStatus::ReadyForUpload);
+        let stopped = reset_upload_status_impl(&state, reset_stopped_guid).unwrap();
+        assert_eq!(stopped.status, UplStatus::Stopped);
+
+        let invalid_guid = Uuid::from_u128(5);
+        let mut invalid = upload(invalid_guid, &video, None);
+        invalid.title = "a".repeat(101);
+        let mut graph = state.store.graph_snapshot();
+        let invalid_original = invalid.clone();
+        graph.uploads_all.push(invalid);
+        graph.upload_list_order.push(invalid_guid);
+        state.store.replace_graph(graph);
+        let error = reset_upload_status_impl(&state, invalid_guid).unwrap_err();
+        assert!(
+            error.contains("Upload can only be in paused state"),
+            "{error}"
+        );
+        let graph = state.store.graph_snapshot();
+        assert_eq!(
+            graph.upload_by_id(&invalid_guid).unwrap(),
+            &invalid_original
+        );
+
+        let no_session_guid = Uuid::from_u128(6);
+        let mut no_session = upload(no_session_guid, &video, None);
+        no_session.status = UplStatus::Paused;
+        no_session.bytes_sent = 1;
+        no_session.resumable_session_uri = None;
+        let mut graph = state.store.graph_snapshot();
+        let no_session_original = no_session.clone();
+        graph.uploads_all.push(no_session);
+        graph.upload_list_order.push(no_session_guid);
+        state.store.replace_graph(graph);
+        let error = reset_upload_status_impl(&state, no_session_guid).unwrap_err();
+        assert!(error.contains("hasn't been started"), "{error}");
+        let graph = state.store.graph_snapshot();
+        assert_eq!(
+            graph.upload_by_id(&no_session_guid).unwrap(),
+            &no_session_original
+        );
+    }
+
+    // Combined-patch precedence checks pinned against C#/domain interlocks.
+    #[test]
+    fn update_upload_visibility_and_publish_at_combined_patch_precedence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let video = tmp.path().join("v.mkv");
+        std::fs::write(&video, b"video").unwrap();
+        let id = Uuid::from_u128(3);
+        replace_graph(&state, Vec::new(), vec![upload(id, &video, None)]);
+        let scheduled_at = NaiveDate::from_ymd_opt(2026, 12, 12)
+            .unwrap()
+            .and_hms_opt(10, 1, 0)
+            .unwrap();
+
+        let public_clear = update_upload_impl(
+            &state,
+            id,
+            UploadPatch {
+                visibility: Some(Visibility::Public),
+                publish_at: Some(None),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(public_clear.visibility, Visibility::Public);
+        assert_eq!(public_clear.publish_at, None);
+
+        let publish_wins = update_upload_impl(
+            &state,
+            id,
+            UploadPatch {
+                visibility: Some(Visibility::Public),
+                publish_at: Some(Some(scheduled_at)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(publish_wins.visibility, Visibility::Private);
+        assert!(publish_wins.publish_at.is_some());
+        // publish_at=Some wins over non-Private visibility because set_publish_at runs last.
+    }
+
+    #[test]
+    fn update_template_visibility_and_schedule_combined_patch_precedence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let created_template = template(TEMPLATE_ID, None);
+        replace_graph(&state, Vec::new(), Vec::new());
+        let mut graph = state.store.graph_snapshot();
+        graph.templates.push(created_template);
+        state.store.replace_graph(graph);
+
+        let enabled = update_template_impl(
+            &state,
+            TEMPLATE_ID,
+            TemplatePatch {
+                visibility: Some(Visibility::Public),
+                use_publish_at_schedule: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(enabled.use_publish_at_schedule);
+        assert_eq!(enabled.visibility, Visibility::Private);
+        // enabling schedule runs after visibility + forces Private + creates schedule.
+
+        let disabled = update_template_impl(
+            &state,
+            TEMPLATE_ID,
+            TemplatePatch {
+                visibility: Some(Visibility::Public),
+                use_publish_at_schedule: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!disabled.use_publish_at_schedule);
+        assert_eq!(disabled.visibility, Visibility::Public);
     }
 }

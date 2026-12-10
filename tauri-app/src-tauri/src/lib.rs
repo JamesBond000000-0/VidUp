@@ -137,6 +137,7 @@ pub fn run() {
             commands::apply_template_to_upload,
             commands::reset_upload_to_template,
             commands::set_upload_status,
+            commands::reset_upload_status,
             commands::delete_upload,
             commands::reorder_uploads,
             commands::add_files,
