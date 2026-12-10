@@ -7,6 +7,7 @@ pub mod playlists;
 pub mod thumbnail;
 pub mod token;
 pub mod token_cache;
+pub mod upload;
 pub mod videos;
 
 pub use auth::{
@@ -35,4 +36,9 @@ pub use playlists::{
 pub use thumbnail::{AddThumbnailOutcome, THUMBNAILS_SET_ENDPOINT, ThumbnailData, add_thumbnail};
 pub use token::{AccessToken, parse_access_token_response, refresh_token_to_store};
 pub use token_cache::{TOKEN_REFRESH_MARGIN, TokenService};
+pub use upload::{
+    RETRY_DELAY, ResumeCheckResult, ResumeOutcome, UPLOAD_VIDEOS_ENDPOINT, UploadFailure,
+    UploadFailureKind, UploadSessionView, YoutubeVideoPostRequest, YoutubeVideoPostResponse,
+    evaluate_resume, initiate_session, query_resume_position,
+};
 pub use videos::{IsPublicOutcome, VIDEOS_ENDPOINT, is_public};
