@@ -319,6 +319,13 @@ export interface StatsView {
 // Upload-runner event payloads (Task 5)
 // ---------------------------------------------------------------------------
 
+/** Render-time overlay for live per-upload events; never persisted. */
+export interface UploadOverlay {
+  status?: UplStatus;
+  bytes_sent?: number;
+  has_resumable_session?: boolean;
+}
+
 export interface UploadStartingDto {
   upload_guid: Uuid;
 }

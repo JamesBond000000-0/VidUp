@@ -18,6 +18,7 @@ import {
   naiveDateTimeTime,
   parseTagsRaw,
   resetPublishAtValue,
+  shouldAdoptServerValue,
   statusInformationText,
   uploadStatusColorKind,
   uploadStatusLabel,
@@ -128,29 +129,50 @@ function useUploadBanner(upload: UploadView): string | null {
  * Keeps a local draft while the user types and commits it after
  * `delay` ms (controller ruling 2: text edits debounce 500ms, selects
  * and toggles invoke promptly). Server values are adopted when the
- * draft has not diverged from the last known server value, so a
- * returned DTO never fights the user mid-typing.
+ * draft is untouched, already equal, or equal to the value last
+ * committed (the server may normalize it, e.g. a blank title becomes the
+ * file-name stem). `cancel` drops a pending commit and reverts to the
+ * last server value; it is called before a prompt command for the field
+ * and automatically when `locked` (ControlsEnabled) turns false.
  */
 function useDebouncedField(
   serverValue: string,
   commit: (value: string) => void,
-  delay = 500,
-): [string, (value: string) => void] {
+  options: { delay?: number; locked?: boolean } = {},
+): [string, (value: string) => void, () => void] {
+  const { delay = 500, locked = false } = options;
   const [draft, setDraft] = useState(serverValue);
   const draftRef = useRef(serverValue);
   const lastServerRef = useRef(serverValue);
+  const lastCommittedRef = useRef<string | null>(null);
   const timerRef = useRef<number | null>(null);
   const commitRef = useRef(commit);
   commitRef.current = commit;
 
+  const cancel = useCallback(() => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    lastCommittedRef.current = null;
+    draftRef.current = lastServerRef.current;
+    setDraft(lastServerRef.current);
+  }, []);
+
   useEffect(() => {
     const currentDraft = draftRef.current;
-    if (currentDraft === lastServerRef.current || currentDraft === serverValue) {
+    if (shouldAdoptServerValue(currentDraft, lastServerRef.current, serverValue, lastCommittedRef.current)) {
+      lastCommittedRef.current = null;
       draftRef.current = serverValue;
       setDraft(serverValue);
     }
     lastServerRef.current = serverValue;
   }, [serverValue]);
+
+  // ControlsEnabled flipped false: an unsavable pending edit must not fire.
+  useEffect(() => {
+    if (locked) cancel();
+  }, [locked, cancel]);
 
   useEffect(
     () => () => {
@@ -166,13 +188,14 @@ function useDebouncedField(
       if (timerRef.current !== null) window.clearTimeout(timerRef.current);
       timerRef.current = window.setTimeout(() => {
         timerRef.current = null;
+        lastCommittedRef.current = draftRef.current;
         commitRef.current(draftRef.current);
       }, delay);
     },
     [delay],
   );
 
-  return [draft, change];
+  return [draft, change, cancel];
 }
 
 // ---------------------------------------------------------------------------
@@ -263,6 +286,7 @@ export function UploadCard(props: UploadCardProps) {
   const tagsId = `${baseId}-tags`;
 
   const bannerUrl = useUploadBanner(upload);
+  const controlsEnabled = !upload.has_resumable_session;
 
   // Serializes this card's mutations so DTO replies apply in order
   // (each reply is a full UploadView snapshot).
@@ -293,9 +317,17 @@ export function UploadCard(props: UploadCardProps) {
     [enqueue, onPatch, upload.guid],
   );
 
-  const [titleDraft, changeTitle] = useDebouncedField(upload.title, commitTitle);
-  const [descriptionDraft, changeDescription] = useDebouncedField(upload.description ?? "", commitDescription);
-  const [tagsDraft, changeTags] = useDebouncedField(upload.tags.join(","), commitTags);
+  const [titleDraft, changeTitle, cancelTitle] = useDebouncedField(upload.title, commitTitle, {
+    locked: !controlsEnabled,
+  });
+  const [descriptionDraft, changeDescription, cancelDescription] = useDebouncedField(
+    upload.description ?? "",
+    commitDescription,
+    { locked: !controlsEnabled },
+  );
+  const [tagsDraft, changeTags, cancelTags] = useDebouncedField(upload.tags.join(","), commitTags, {
+    locked: !controlsEnabled,
+  });
 
   const titleInvalid = hasYoutubeInvalidChars(titleDraft);
   const descriptionInvalid = hasYoutubeInvalidChars(descriptionDraft);
@@ -331,7 +363,6 @@ export function UploadCard(props: UploadCardProps) {
   }
 
   // --- enable rules (C# UploadViewModel) ---
-  const controlsEnabled = !upload.has_resumable_session;
   const stateCommandsEnabled = upload.status !== "Uploading";
   const resetStateEnabled = stateCommandsEnabled && canVerifyUpload(upload);
   const canResetToTemplate = controlsEnabled && upload.template_id !== null;
@@ -349,11 +380,20 @@ export function UploadCard(props: UploadCardProps) {
       commitPatch({ template_id: null });
     } else {
       const templateGuid = selector.Guid;
+      // Applying a template replaces title/description/tags server-side:
+      // never let a pending debounce overwrite the applied values.
+      cancelTitle();
+      cancelDescription();
+      cancelTags();
       enqueue(() => onApplyTemplate(upload.guid, templateGuid));
     }
   }
 
   function resetAttribute(attribute: UploadTemplateAttribute) {
+    // A prompt reset wins over any pending debounced edit of the same field.
+    if (attribute === "All" || attribute === "Title") cancelTitle();
+    if (attribute === "All" || attribute === "Description") cancelDescription();
+    if (attribute === "All" || attribute === "Tags") cancelTags();
     enqueue(() => onResetAttribute(upload.guid, attribute));
   }
 

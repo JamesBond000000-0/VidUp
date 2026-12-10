@@ -14,6 +14,7 @@ import {
   filterTemplatesByAccount,
   filterUploadsByAccount,
   resolveFallbackAccountId,
+  withoutStatusOverlay,
   type AccountFilter,
 } from "./logic";
 import type {
@@ -24,9 +25,11 @@ import type {
   SettingsPatch,
   SettingsView,
   TemplateView,
+  UploadOverlay,
   UploadView,
   UploadStatsDto,
   UploaderResultDto,
+  Uuid,
 } from "./types";
 import "./styles.css";
 
@@ -170,7 +173,6 @@ export default function App() {
 
   // --- persisted app state mirrors ---
   const [uploads, setUploads] = useState<UploadView[]>([]);
-  const [uploadsVersion, setUploadsVersion] = useState(0);
   const [templates, setTemplates] = useState<TemplateView[]>([]);
   const [playlists, setPlaylists] = useState<PlaylistView[]>([]);
   const [accounts, setAccounts] = useState<InitialState["accounts"]>([]);
@@ -190,6 +192,9 @@ export default function App() {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [autoSettingPlaylists, setAutoSettingPlaylists] = useState(false);
   const [autoSettingPlaylistsMessage, setAutoSettingPlaylistsMessage] = useState("Auto setting playlists is disabled.");
+  // Live per-upload overlays live at shell level so switching tabs never
+  // loses starting/resumable-session state (Task 7 fix round 1).
+  const [uploadOverlays, setUploadOverlays] = useState<Record<Uuid, UploadOverlay>>({});
 
   // --- refs for stable event handlers ---
   const appStatusRef = useRef(appStatus);
@@ -201,6 +206,8 @@ export default function App() {
   const accountFilterRef = useRef(accountFilter);
   accountFilterRef.current = accountFilter;
   const addFilesRef = useRef<(paths: string[]) => Promise<void>>(async () => undefined);
+  const pendingUploadOverlaysRef = useRef<Record<Uuid, UploadOverlay>>({});
+  const uploadOverlayFrameRef = useRef<number | null>(null);
   const toastIdRef = useRef(1);
 
   const pushToast = useCallback((kind: ToastKind, message: string) => {
@@ -214,12 +221,72 @@ export default function App() {
 
   const pushError = useCallback((message: string) => pushToast("error", message), [pushToast]);
 
+  // --- live per-upload overlays (merged at render; DTOs never mutated) ---
+
+  /** Coalesce high-volume bytes-sent events to one state update per frame. */
+  const enqueueUploadOverlay = useCallback((guid: Uuid, patch: UploadOverlay) => {
+    pendingUploadOverlaysRef.current[guid] = { ...pendingUploadOverlaysRef.current[guid], ...patch };
+    if (uploadOverlayFrameRef.current !== null) return;
+    uploadOverlayFrameRef.current = window.requestAnimationFrame(() => {
+      uploadOverlayFrameRef.current = null;
+      const pending = pendingUploadOverlaysRef.current;
+      pendingUploadOverlaysRef.current = {};
+      setUploadOverlays((current) => {
+        const next = { ...current };
+        for (const [pendingGuid, pendingPatch] of Object.entries(pending)) {
+          next[pendingGuid] = { ...next[pendingGuid], ...pendingPatch };
+        }
+        return next;
+      });
+    });
+  }, []);
+
+  const clearUploadOverlay = useCallback((guid: Uuid) => {
+    delete pendingUploadOverlaysRef.current[guid];
+    setUploadOverlays((current) => {
+      if (!(guid in current)) return current;
+      const next = { ...current };
+      delete next[guid];
+      return next;
+    });
+  }, []);
+
+  /**
+   * `upload:finished` has no outcome in its payload (Finished, Failed and
+   * Stopped all fire it), so never assert a status from it: drop the
+   * status overlay and keep the progress figure. The next reload brings
+   * the authoritative status.
+   */
+  const dropUploadStatusOverlay = useCallback((guid: Uuid) => {
+    const pending = pendingUploadOverlaysRef.current[guid];
+    if (pending && pending.status !== undefined) {
+      pendingUploadOverlaysRef.current[guid] = withoutStatusOverlay(pending);
+    }
+    setUploadOverlays((current) => {
+      const entry = current[guid];
+      if (!entry || entry.status === undefined) return current;
+      const rest = withoutStatusOverlay(entry);
+      const next = { ...current };
+      if (Object.keys(rest).length === 0) delete next[guid];
+      else next[guid] = rest;
+      return next;
+    });
+  }, []);
+
+  useEffect(
+    () => () => {
+      if (uploadOverlayFrameRef.current !== null) window.cancelAnimationFrame(uploadOverlayFrameRef.current);
+    },
+    [],
+  );
+
   /** Re-fetch full state. */
   const refresh = useCallback(async (): Promise<InitialState | null> => {
     try {
       const state = await api.getInitialState();
       setUploads(state.uploads);
-      setUploadsVersion((version) => version + 1); // clears screen event overlays
+      pendingUploadOverlaysRef.current = {};
+      setUploadOverlays({}); // authoritative DTOs replace every event overlay
       setTemplates(state.templates);
       setPlaylists(state.playlists);
       setAccounts(state.accounts);
@@ -232,13 +299,23 @@ export default function App() {
   }, [pushError]);
 
   // --- upload list mutations flowing back from the upload screen ---
-  const replaceUpload = useCallback((view: UploadView) => {
-    setUploads((current) => current.map((upload) => (upload.guid === view.guid ? view : upload)));
-  }, []);
+  const replaceUpload = useCallback(
+    (view: UploadView) => {
+      // A returned DTO is authoritative for this upload: drop its event
+      // overlay so a stale status/bytes value never masks it.
+      clearUploadOverlay(view.guid);
+      setUploads((current) => current.map((upload) => (upload.guid === view.guid ? view : upload)));
+    },
+    [clearUploadOverlay],
+  );
 
-  const removeUpload = useCallback((guid: string) => {
-    setUploads((current) => current.filter((upload) => upload.guid !== guid));
-  }, []);
+  const removeUpload = useCallback(
+    (guid: Uuid) => {
+      clearUploadOverlay(guid);
+      setUploads((current) => current.filter((upload) => upload.guid !== guid));
+    },
+    [clearUploadOverlay],
+  );
 
   const reorderUploadsLocal = useCallback((orderedGuids: string[]) => {
     setUploads((current) => {
@@ -439,6 +516,12 @@ export default function App() {
           void refresh();
         }),
         api.onUploadStatsUpdated((payload: UploadStatsDto) => setStats(payload)), // stats-updated
+        // Per-upload overlays stay subscribed at shell level so a tab switch
+        // never loses starting/resumable-session state (Task 7 fix round 1).
+        api.onUploadStarting((payload) => enqueueUploadOverlay(payload.upload_guid, { status: "Uploading" })),
+        api.onUploadFinished((payload) => dropUploadStatusOverlay(payload.upload_guid)),
+        api.onUploadBytesSent((payload) => enqueueUploadOverlay(payload.upload_guid, { bytes_sent: payload.bytes_sent })),
+        api.onResumableSessionUriSet((payload) => enqueueUploadOverlay(payload.upload_guid, { has_resumable_session: true })),
         api.onAutoSettingPlaylistsChanged((payload) => {
           // Reserved Phase 6 event; no Phase 4 emitter. Placeholder
           // semantics: only the message is shown. In C# the message's
@@ -461,7 +544,7 @@ export default function App() {
       disposed = true;
       unlistens.forEach((unlisten) => unlisten());
     };
-  }, [pushError, refresh]);
+  }, [dropUploadStatusOverlay, enqueueUploadOverlay, pushError, refresh]);
 
   // Drag-and-drop anywhere on the shell: dropped paths only.
   useEffect(() => {
@@ -631,7 +714,7 @@ export default function App() {
             {activeTab === 0 ? (
               <UploadScreen
                 uploads={uploads}
-                uploadsVersion={uploadsVersion}
+                overlays={uploadOverlays}
                 templates={templates}
                 playlists={playlists}
                 accounts={accounts}

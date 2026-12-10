@@ -1,7 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 
 import * as api from "../api";
-import type { UnlistenFn } from "../api";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { UploadList } from "../components/UploadList";
 import { errorMessage, filterUploadsByAccount, type AccountFilter } from "../logic";
@@ -9,25 +8,18 @@ import type {
   AccountView,
   PlaylistView,
   TemplateView,
+  UploadOverlay,
   UploadPatch,
   UploadTemplateAttribute,
   UploadView,
-  UplStatus,
   Uuid,
 } from "../types";
-
-/** Render-time overlay for live per-upload events; the DTO objects stay untouched. */
-interface UploadOverlay {
-  status?: UplStatus;
-  bytes_sent?: number;
-  has_resumable_session?: boolean;
-}
 
 export interface UploadScreenProps {
   /** Full upload list in persisted order (App state). */
   uploads: UploadView[];
-  /** Increments on every full state reload; clears event overlays. */
-  uploadsVersion: number;
+  /** Live per-upload event overlays owned by the shell (App). */
+  overlays: Record<Uuid, UploadOverlay>;
   templates: TemplateView[];
   playlists: PlaylistView[];
   accounts: AccountView[];
@@ -45,14 +37,15 @@ export interface UploadScreenProps {
 /**
  * Uploads screen: cards in persisted order with drag reorder, template
  * and account selectors, debounced text edits, publish-at controls and
- * a status block. Owns the per-upload event overlays and the upload
- * command invocations; App keeps the authoritative upload list and is
- * updated from every returned `UploadView` DTO.
+ * a status block. App owns the authoritative upload list and the live
+ * per-upload overlays (so tab switches never lose them); this screen
+ * invokes the commands and replaces entries from every returned
+ * `UploadView` DTO.
  */
 export function UploadScreen(props: UploadScreenProps) {
   const {
     uploads,
-    uploadsVersion,
+    overlays,
     templates,
     playlists,
     accounts,
@@ -63,69 +56,6 @@ export function UploadScreen(props: UploadScreenProps) {
     onReorderUploads,
     onError,
   } = props;
-
-  // ------------------------------------------------------------------
-  // Live per-upload overlays (bytes-sent/status), merged at render
-  // ------------------------------------------------------------------
-
-  const [overlays, setOverlays] = useState<Record<Uuid, UploadOverlay>>({});
-  const pendingOverlaysRef = useRef<Record<Uuid, UploadOverlay>>({});
-  const frameRef = useRef<number | null>(null);
-
-  /** Coalesce high-volume bytes-sent events to one state update per frame. */
-  const enqueueOverlay = useCallback((guid: Uuid, patch: UploadOverlay) => {
-    pendingOverlaysRef.current[guid] = { ...pendingOverlaysRef.current[guid], ...patch };
-    if (frameRef.current !== null) return;
-    frameRef.current = window.requestAnimationFrame(() => {
-      frameRef.current = null;
-      const pending = pendingOverlaysRef.current;
-      pendingOverlaysRef.current = {};
-      setOverlays((current) => {
-        const next = { ...current };
-        for (const [pendingGuid, pendingPatch] of Object.entries(pending)) {
-          next[pendingGuid] = { ...next[pendingGuid], ...pendingPatch };
-        }
-        return next;
-      });
-    });
-  }, []);
-
-  useEffect(
-    () => () => {
-      if (frameRef.current !== null) window.cancelAnimationFrame(frameRef.current);
-    },
-    [],
-  );
-
-  // A full reload brings authoritative DTOs; drop the overlays then.
-  useEffect(() => {
-    pendingOverlaysRef.current = {};
-    setOverlays({});
-  }, [uploadsVersion]);
-
-  useEffect(() => {
-    let disposed = false;
-    const unlisteners: UnlistenFn[] = [];
-    async function subscribe() {
-      const registrations = await Promise.all([
-        api.onUploadStarting((payload) => enqueueOverlay(payload.upload_guid, { status: "Uploading" })),
-        api.onUploadFinished((payload) => enqueueOverlay(payload.upload_guid, { status: "Finished" })),
-        api.onUploadBytesSent((payload) => enqueueOverlay(payload.upload_guid, { bytes_sent: payload.bytes_sent })),
-        api.onResumableSessionUriSet((payload) =>
-          enqueueOverlay(payload.upload_guid, { has_resumable_session: true }),
-        ),
-      ]);
-      if (disposed) registrations.forEach((unlisten) => unlisten());
-      else unlisteners.push(...registrations);
-    }
-    void subscribe().catch(() => {
-      // Overlays are best-effort; the shell reports session-level event failures.
-    });
-    return () => {
-      disposed = true;
-      unlisteners.forEach((unlisten) => unlisten());
-    };
-  }, [enqueueOverlay]);
 
   const mergedUploads = useMemo(
     () =>

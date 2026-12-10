@@ -14,6 +14,7 @@ import type {
   PostUploadAction,
   StatusInformationView,
   TemplateView,
+  UploadOverlay,
   UploadStatsDto,
   UploadTemplateAttribute,
   UploadView,
@@ -671,4 +672,37 @@ export function movePermutation(fullOrder: Uuid[], visibleIds: Uuid[], guid: Uui
   nextVisible.splice(from, 1);
   nextVisible.splice(to, 0, guid);
   return mapVisibleIntoFull(fullOrder, visibleIds, nextVisible);
+}
+
+// ---------------------------------------------------------------------------
+// Debounced card drafts + per-upload overlays (Task 7 fix round 1)
+// ---------------------------------------------------------------------------
+
+/**
+ * Draft-vs-server reconciliation for a debounced card field: adopt the
+ * server value when the draft is untouched (`draft === lastServer`),
+ * already equal, or equal to the value last committed (the server may
+ * normalize it, e.g. a blank title becomes the file-name stem). A draft
+ * that diverged mid-typing is never overwritten.
+ */
+export function shouldAdoptServerValue(
+  draft: string,
+  lastServer: string,
+  serverValue: string,
+  lastCommitted: string | null,
+): boolean {
+  const settled = lastCommitted !== null && draft === lastCommitted;
+  return draft === lastServer || draft === serverValue || settled;
+}
+
+/**
+ * Remove the status field from an event overlay. `upload:finished`
+ * carries no outcome, so the status it would otherwise assert must be
+ * dropped; the bytes-sent figure and the resumable-session lock remain.
+ */
+export function withoutStatusOverlay(overlay: UploadOverlay): UploadOverlay {
+  if (overlay.status === undefined) return overlay;
+  const rest = { ...overlay };
+  delete rest.status;
+  return rest;
 }
