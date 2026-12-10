@@ -8,11 +8,15 @@ use crate::AppState;
 use crate::domain::enums::TraceLevel;
 use crate::dto::{
     AccountView, AddFilesOutput, AddFilesResultView, CategoryView, CultureView,
-    FetchYoutubePlaylistsView, InitialState, PlaylistView, SettingsView,
-    TemplateFinishedUploadView, TemplateView, UploadView,
+    FetchYoutubePlaylistsView, InitialState, PlaylistView, ResumableSessionUriSetDto,
+    SessionStartedDto, SettingsView, TemplateFinishedUploadView, TemplateView, UploadBytesSentDto,
+    UploadFinishedDto, UploadStartingDto, UploadStatsDto, UploadView,
 };
+pub use crate::dto::{StartUploadsAck, UploaderResultDto, UploaderResultKind};
 use chrono::NaiveDateTime;
 use serde::Deserialize;
+use tauri::Emitter;
+use uuid::Uuid;
 
 // ---------------------------------------------------------------------------
 // Settings patch
@@ -2453,6 +2457,449 @@ pub async fn add_playlists(
 }
 
 // ---------------------------------------------------------------------------
+// Auth + upload runner (Task 5)
+// ---------------------------------------------------------------------------
+
+pub type CommandError = String;
+
+pub const UPLOAD_STARTING_EVENT: &str = "upload:starting";
+pub const UPLOAD_FINISHED_EVENT: &str = "upload:finished";
+pub const UPLOAD_BYTES_SENT_EVENT: &str = "upload:bytes-sent";
+pub const UPLOAD_STATS_UPDATED_EVENT: &str = "upload:stats-updated";
+pub const UPLOAD_RESUMABLE_SESSION_URI_SET_EVENT: &str = "upload:resumable-session-uri-set";
+pub const UPLOAD_SESSION_STARTED_EVENT: &str = "upload:session-started";
+pub const UPLOAD_SESSION_FINISHED_EVENT: &str = "upload:session-finished";
+pub const ALREADY_RUNNING_ERROR_PREFIX: &str = "already-running";
+pub const BROWSER_OPEN_ERROR: &str = "Unable to open the authorization page.";
+
+const ACCOUNTS_GOOGLE_COM_HOST: &str = "accounts.google.com";
+
+/// Validates that `url` parses and targets Google's accounts host.
+/// The returned error is deliberately generic and never echoes the URL.
+pub fn validate_accounts_google_auth_url(url: &str) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(url).map_err(|_| BROWSER_OPEN_ERROR.to_string())?;
+    if parsed.host_str() != Some(ACCOUNTS_GOOGLE_COM_HOST) {
+        return Err(BROWSER_OPEN_ERROR.to_string());
+    }
+    Ok(())
+}
+
+/// Opens Google's authorization URL in the system browser. Only the
+/// OAuth authorization endpoint on `accounts.google.com` is accepted.
+pub struct TauriBrowserOpener(pub tauri::AppHandle);
+
+impl crate::youtube::BrowserOpener for TauriBrowserOpener {
+    fn open(&self, url: &str) -> Result<(), crate::youtube::YoutubeError> {
+        use tauri_plugin_opener::OpenerExt;
+
+        validate_accounts_google_auth_url(url)
+            .map_err(|_| crate::youtube::YoutubeError::auth(BROWSER_OPEN_ERROR))?;
+        self.0
+            .opener()
+            .open_url(url, None::<&str>)
+            .map_err(|_| crate::youtube::YoutubeError::auth(BROWSER_OPEN_ERROR))?;
+        Ok(())
+    }
+}
+
+/// Emits runner events as secret-free DTOs. Emission failures and
+/// panics from the Tauri event layer are ignored; an event can never
+/// abort or panic an upload session.
+pub struct TauriUploadEventSink(pub tauri::AppHandle);
+
+impl crate::youtube::UploadEventSink for TauriUploadEventSink {
+    fn emit(&self, event: crate::youtube::UploadEvent) {
+        let (name, payload) = upload_event_to_emission(&event);
+        safe_emit(&self.0, name, payload);
+    }
+}
+
+fn safe_emit<S>(app: &tauri::AppHandle, event: &str, payload: S)
+where
+    S: serde::Serialize + Clone,
+{
+    let app = app.clone();
+    let event = event.to_string();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _ = app.emit(event.as_str(), payload);
+    }));
+}
+
+fn serialized_payload<S: serde::Serialize>(payload: S) -> serde_json::Value {
+    serde_json::to_value(payload).unwrap_or(serde_json::Value::Null)
+}
+
+/// Pure runner-event conversion. Names + payloads mirror `dto.rs`;
+/// no session URI, credential, token, or other secret is read.
+pub fn upload_event_to_emission(
+    event: &crate::youtube::UploadEvent,
+) -> (&'static str, serde_json::Value) {
+    use crate::youtube::UploadEvent;
+
+    match event {
+        UploadEvent::UploadStarting { upload_guid } => (
+            UPLOAD_STARTING_EVENT,
+            serialized_payload(UploadStartingDto {
+                upload_guid: *upload_guid,
+            }),
+        ),
+        UploadEvent::UploadFinished { upload_guid } => (
+            UPLOAD_FINISHED_EVENT,
+            serialized_payload(UploadFinishedDto {
+                upload_guid: *upload_guid,
+            }),
+        ),
+        UploadEvent::UploadBytesSent {
+            upload_guid,
+            bytes_sent,
+        } => (
+            UPLOAD_BYTES_SENT_EVENT,
+            serialized_payload(UploadBytesSentDto {
+                upload_guid: *upload_guid,
+                bytes_sent: *bytes_sent,
+            }),
+        ),
+        UploadEvent::UploadStatsUpdated { stats } => (
+            UPLOAD_STATS_UPDATED_EVENT,
+            serialized_payload(UploadStatsDto::from_snapshot(stats)),
+        ),
+        UploadEvent::ResumableSessionUriSet { upload_guid } => (
+            UPLOAD_RESUMABLE_SESSION_URI_SET_EVENT,
+            serialized_payload(ResumableSessionUriSetDto {
+                upload_guid: *upload_guid,
+            }),
+        ),
+    }
+}
+
+/// Command-layer session events, synthesized exactly once per accepted
+/// `start_uploads`. Separate from per-upload runner events.
+pub trait SessionEventSink: Send + Sync {
+    fn session_started(&self);
+    fn session_finished(&self, payload: UploaderResultDto);
+}
+
+struct TauriSessionEventSink(pub tauri::AppHandle);
+
+impl SessionEventSink for TauriSessionEventSink {
+    fn session_started(&self) {
+        safe_emit(
+            &self.0,
+            UPLOAD_SESSION_STARTED_EVENT,
+            SessionStartedDto::default(),
+        );
+    }
+
+    fn session_finished(&self, payload: UploaderResultDto) {
+        safe_emit(&self.0, UPLOAD_SESSION_FINISHED_EVENT, payload);
+    }
+}
+
+/// Single command-layer claim. Created only after checking `claim`;
+/// `Drop` releases it on success, `Err`, panic, or early return.
+pub struct SessionClaimGuard {
+    claim: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl SessionClaimGuard {
+    pub fn try_acquire(claim: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Option<Self> {
+        claim
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .ok()
+            .map(|_| Self { claim })
+    }
+}
+
+impl Drop for SessionClaimGuard {
+    fn drop(&mut self) {
+        self.claim.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn already_running_error() -> String {
+    format!("{ALREADY_RUNNING_ERROR_PREFIX}: an upload session is already active")
+}
+
+/// Pure gate + spawn seam. `start` (which production uses to spawn)
+/// runs only when the command-layer claim was acquired. On rejection
+/// it is never called, so no session events can be emitted.
+pub fn start_uploads_with<F>(
+    session_claim: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    start: F,
+) -> Result<StartUploadsAck, String>
+where
+    F: FnOnce(SessionClaimGuard),
+{
+    let claim_guard = SessionClaimGuard::try_acquire(std::sync::Arc::clone(session_claim))
+        .ok_or_else(already_running_error)?;
+    start(claim_guard);
+    Ok(StartUploadsAck { accepted: true })
+}
+
+/// Converts a successful runner result; `data_sent` is exactly C#
+/// `UploaderResult.DataSent`, `upload_stopped` comes from the runner.
+pub fn session_finished_for_runner_result(
+    result: crate::youtube::UploaderResult,
+    upload_stopped: bool,
+) -> UploaderResultDto {
+    let result_kind = match result {
+        crate::youtube::UploaderResult::NothingDone => UploaderResultKind::NothingDone,
+        crate::youtube::UploaderResult::NoDataSent => UploaderResultKind::NoDataSent,
+        crate::youtube::UploaderResult::DataSent => UploaderResultKind::DataSent,
+    };
+    UploaderResultDto {
+        result: result_kind,
+        data_sent: result == crate::youtube::UploaderResult::DataSent,
+        upload_stopped,
+    }
+}
+
+/// Converts runner `Err` without losing session-finished. `PersistFailed`
+/// and `ScheduleFailed` are reachable only in the runner's `data_sent`
+/// branch; `result=DataSent` reflects bytes sent, not session success
+/// (session failure itself has no separate `UploaderResult` variant).
+/// `AlreadyRunning` maps to `NoDataSent`, `data_sent=false`.
+pub fn session_finished_for_runner_error(
+    error: &crate::youtube::UploadRunnerError,
+    upload_stopped: bool,
+) -> UploaderResultDto {
+    match error {
+        crate::youtube::UploadRunnerError::AlreadyRunning => UploaderResultDto {
+            result: UploaderResultKind::NoDataSent,
+            data_sent: false,
+            upload_stopped,
+        },
+        crate::youtube::UploadRunnerError::PersistFailed(_)
+        | crate::youtube::UploadRunnerError::ScheduleFailed(_) => UploaderResultDto {
+            result: UploaderResultKind::DataSent,
+            data_sent: true,
+            upload_stopped,
+        },
+    }
+}
+
+/// Session ordering + exactly-once + claim-release core. The `run`
+/// output remains the raw runner `Result`; both `Ok` and `Err` are
+/// converted to one session-finished payload. `_claim_guard` releases
+/// on every normal and panic-unwind exit.
+pub async fn run_upload_session_with<E, F, Fut, U>(
+    events: &E,
+    claim_guard: SessionClaimGuard,
+    run: F,
+    upload_stopped: U,
+) -> UploaderResultDto
+where
+    E: SessionEventSink + ?Sized,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<
+            Output = Result<crate::youtube::UploaderResult, crate::youtube::UploadRunnerError>,
+        >,
+    U: FnOnce() -> bool,
+{
+    let _claim_guard = claim_guard;
+    events.session_started();
+    let runner_result = run().await;
+    let stopped = upload_stopped();
+    let payload = match runner_result {
+        Ok(result) => session_finished_for_runner_result(result, stopped),
+        Err(error) => session_finished_for_runner_error(&error, stopped),
+    };
+    events.session_finished(payload);
+    payload
+}
+
+/// `sign_in` cancel-registry registration. Check + insert happens
+/// synchronously before any service call; `Drop` removes the entry on
+/// every return, error, cancellation, or panic unwind. Duplicate
+/// registration is rejected before calling `AuthService`.
+pub struct SignInRegistration<'a> {
+    registry:
+        &'a std::sync::Mutex<std::collections::HashMap<Uuid, tokio_util::sync::CancellationToken>>,
+    account_guid: Uuid,
+}
+
+impl<'a> SignInRegistration<'a> {
+    pub fn register(
+        registry: &'a std::sync::Mutex<
+            std::collections::HashMap<Uuid, tokio_util::sync::CancellationToken>,
+        >,
+        account_guid: Uuid,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<Self, String> {
+        let mut registry_guard = lock_unpoisoned(registry);
+        if registry_guard.contains_key(&account_guid) {
+            return Err("sign-in already in progress for this account".to_string());
+        }
+        registry_guard.insert(account_guid, cancel);
+        drop(registry_guard);
+        Ok(Self {
+            registry,
+            account_guid,
+        })
+    }
+}
+
+fn lock_unpoisoned<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl Drop for SignInRegistration<'_> {
+    fn drop(&mut self) {
+        lock_unpoisoned(self.registry).remove(&self.account_guid);
+    }
+}
+
+/// Interactive OAuth sign-in for `account_guid`. Async and awaited;
+/// duplicate per-account registration is rejected before calling
+/// `AuthService`. Cancellation is registered under the same key and
+/// `cancel_sign_in` can cancel/remove it. All registry insertions are
+/// removed on success and error.
+#[tauri::command]
+pub async fn sign_in(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    account_guid: Uuid,
+) -> Result<(), CommandError> {
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let _registration =
+        SignInRegistration::register(&state.sign_in_cancel, account_guid, cancel.clone())?;
+    let opener = TauriBrowserOpener(app);
+    let result = state
+        .auth
+        .sign_in(state.store.as_ref(), account_guid, &opener, cancel)
+        .await;
+    result.map_err(|error| error.to_string())
+}
+
+/// Cancels + removes a pending sign-in; no-op when absent.
+pub fn cancel_sign_in_impl(state: &AppState, account_guid: Uuid) {
+    let cancel = lock_unpoisoned(&state.sign_in_cancel).remove(&account_guid);
+    if let Some(cancel) = cancel {
+        cancel.cancel();
+    }
+}
+
+#[tauri::command]
+pub fn cancel_sign_in(state: tauri::State<'_, AppState>, account_guid: Uuid) {
+    cancel_sign_in_impl(state.inner(), account_guid);
+}
+
+/// Signs out `account_guid`, clearing the active refresh token and
+/// cached access token; persists the account list through `AuthService`.
+pub fn sign_out_impl(state: &AppState, account_guid: Uuid) -> Result<(), String> {
+    crate::youtube::sign_out(
+        state.store.as_ref(),
+        account_guid,
+        state.token_service.as_ref(),
+    )
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn sign_out(state: tauri::State<'_, AppState>, account_guid: Uuid) -> Result<(), CommandError> {
+    sign_out_impl(state.inner(), account_guid)
+}
+
+/// Starts one session. The command-layer claim is taken synchronously
+/// BEFORE `tokio::spawn`. Returns immediately with an acknowledgement;
+/// `resume_uploads` is authoritative for THIS run. Final result travels
+/// only in `upload:session-finished`. A held claim returns `Err` with
+/// stable `already-running` prefix and emits ZERO session events.
+#[tauri::command]
+pub fn start_uploads(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    resume_uploads: bool,
+) -> Result<StartUploadsAck, String> {
+    let runner = std::sync::Arc::clone(&state.runner);
+    let store = std::sync::Arc::clone(&state.store);
+    let session_claim = std::sync::Arc::clone(&state.session_claim);
+
+    start_uploads_with(&session_claim, move |claim_guard| {
+        let app = app.clone();
+        let runner = std::sync::Arc::clone(&runner);
+        let store = std::sync::Arc::clone(&store);
+        tokio::spawn(async move {
+            let params = {
+                let settings = store.settings_snapshot();
+                let credential_snapshot =
+                    crate::youtube::CredentialSnapshot::from_settings(&settings);
+                let credentials = crate::youtube::resolve_credentials(&credential_snapshot);
+                crate::youtube::UploadSessionParams {
+                    resume_uploads,
+                    use_custom_youtube_api_credentials: settings.use_custom_youtube_api_credentials,
+                    credentials,
+                }
+            };
+            let events = TauriSessionEventSink(app);
+            let runner_for_run = std::sync::Arc::clone(&runner);
+            let runner_for_status = std::sync::Arc::clone(&runner);
+            let _payload = run_upload_session_with(
+                &events,
+                claim_guard,
+                move || async move { runner_for_run.run(&params).await },
+                move || runner_for_status.upload_stopped(),
+            )
+            .await;
+        });
+    })
+}
+
+#[tauri::command]
+pub fn stop_uploads(state: tauri::State<'_, AppState>) {
+    state.runner.stop();
+}
+
+/// C# `MaximumUploadKbps` / `MaxUploadInKiloBytesPerSecond` clamp,
+/// transcribed from `MainWindowViewModel`: `kbps * 1024`; below 32768
+/// or below half `network_package_size_in_bytes` -> 0. Saturating;
+/// session-only; applies immediately to the shared throttle.
+pub fn clamp_max_upload_kbps(kbps: u64, network_package_size_in_bytes: i32) -> u64 {
+    let new_upload_in_bytes_per_second = kbps.saturating_mul(1024);
+    let half_package_size =
+        u64::try_from(network_package_size_in_bytes.saturating_div(2).max(0)).unwrap_or(0);
+    if new_upload_in_bytes_per_second < 32_768 || new_upload_in_bytes_per_second < half_package_size
+    {
+        0
+    } else {
+        new_upload_in_bytes_per_second
+    }
+}
+
+pub fn set_max_upload_kbps_impl(state: &AppState, kbps: u64) -> u64 {
+    let settings = state.store.settings_snapshot();
+    let applied = clamp_max_upload_kbps(kbps, settings.network_package_size_in_bytes);
+    state.runner.throttle().set_max_bytes_per_second(applied);
+    applied
+}
+
+#[tauri::command]
+pub fn set_max_upload_kbps(state: tauri::State<'_, AppState>, kbps: u64) -> u64 {
+    set_max_upload_kbps_impl(state.inner(), kbps)
+}
+
+/// Session-state only; applies from the NEXT session. `start_uploads`
+/// receives its `resume_uploads` argument per run; this stored value
+/// does not override it and is never serialized to settings.
+pub fn set_resume_uploads_impl(state: &AppState, resume_uploads: bool) {
+    state
+        .resume_uploads
+        .store(resume_uploads, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[tauri::command]
+pub fn set_resume_uploads(state: tauri::State<'_, AppState>, resume_uploads: bool) {
+    set_resume_uploads_impl(state.inner(), resume_uploads);
+}
+
+// ---------------------------------------------------------------------------
 // Image rendering (Task 4)
 // ---------------------------------------------------------------------------
 
@@ -2502,6 +2949,12 @@ mod tests {
     const SENTINEL_CLIENT_SECRET: &str = "SENTINEL_CLIENT_SECRET";
     const SENTINEL_SESSION_URI: &str = "SENTINEL_SESSION_URI";
 
+    struct NoopUploadEventSink;
+
+    impl crate::youtube::UploadEventSink for NoopUploadEventSink {
+        fn emit(&self, _event: crate::youtube::UploadEvent) {}
+    }
+
     const ACCT: &str = "8aa4ba25-5c5e-4206-86f1-9de211b34bd0";
     const T1: &str = "61ed37cf-2e7c-4f98-8348-9b469a76fc66";
     const U1: &str = "11111111-2222-3333-4444-555555555555";
@@ -2517,6 +2970,15 @@ mod tests {
         let store = ContentStore::new_arc(StoragePaths::from_dir(dir.to_path_buf()));
         let tracer = Arc::new(Tracer::new());
         tracer.init(&UserSettings::default(), dir);
+        let token_service = Arc::new(TokenService::new());
+        let runner = Arc::new(crate::youtube::UploadRunner::new(
+            store.clone(),
+            token_service.clone(),
+            Arc::new(crate::youtube::Throttle::new(Arc::new(
+                std::sync::atomic::AtomicU64::new(0),
+            ))),
+            Arc::new(NoopUploadEventSink),
+        ));
         AppState {
             store,
             tracer,
@@ -2524,8 +2986,13 @@ mod tests {
                 reserialize: ReserializeFlags::default(),
                 backup_recovered_files: Vec::new(),
             },
-            token_service: Arc::new(TokenService::new()),
+            token_service,
             image_cache: crate::image_render::new_image_cache(),
+            auth: Arc::new(crate::youtube::AuthService::new()),
+            runner,
+            sign_in_cancel: std::sync::Mutex::new(std::collections::HashMap::new()),
+            session_claim: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            resume_uploads: std::sync::atomic::AtomicBool::new(true),
         }
     }
 
@@ -2557,6 +3024,70 @@ mod tests {
             category_id: None,
             youtube_account_id: Uuid::parse_str(ACCT).unwrap(),
         }
+    }
+
+    #[test]
+    fn task5_set_max_upload_kbps_applies_live_returns_clamped_and_does_not_persist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let mut settings = UserSettings::default();
+        settings.network_package_size_in_bytes = 65_536;
+        state.store.set_settings(settings.clone());
+
+        let applied = set_max_upload_kbps_impl(&state, 32);
+
+        assert_eq!(applied, 32 * 1024);
+        assert_eq!(state.runner.throttle().max_bytes_per_second(), applied);
+        assert_eq!(state.store.settings_snapshot(), settings);
+        assert!(!state.store.paths().dir.join("settings.json").exists());
+    }
+
+    #[test]
+    fn task5_set_resume_uploads_is_session_only_and_defaults_from_csharp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let before = state.store.settings_snapshot();
+        let settings_path = state.store.paths().dir.join("settings.json");
+
+        assert!(
+            state
+                .resume_uploads
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+        set_resume_uploads_impl(&state, false);
+
+        assert!(
+            !state
+                .resume_uploads
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+        assert_eq!(state.store.settings_snapshot(), before);
+        assert!(!settings_path.exists());
+    }
+
+    #[test]
+    fn task5_cancel_sign_in_cancels_and_removes_or_noops() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let account_guid = Uuid::new_v4();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        state
+            .sign_in_cancel
+            .lock()
+            .unwrap()
+            .insert(account_guid, cancel.clone());
+
+        cancel_sign_in_impl(&state, account_guid);
+
+        assert!(cancel.is_cancelled());
+        assert!(
+            !state
+                .sign_in_cancel
+                .lock()
+                .unwrap()
+                .contains_key(&account_guid)
+        );
+        cancel_sign_in_impl(&state, account_guid); // absent no-op
     }
 
     #[test]
@@ -3115,6 +3646,12 @@ mod task3_tests {
     const ACCOUNT_ID: Uuid = Uuid::from_u128(1);
     const TEMPLATE_ID: Uuid = Uuid::from_u128(2);
 
+    struct NoopUploadEventSink;
+
+    impl crate::youtube::UploadEventSink for NoopUploadEventSink {
+        fn emit(&self, _event: crate::youtube::UploadEvent) {}
+    }
+
     fn now() -> NaiveDateTime {
         NaiveDate::from_ymd_opt(2026, 12, 11)
             .unwrap()
@@ -3127,6 +3664,15 @@ mod task3_tests {
         let store = ContentStore::new_arc(StoragePaths::from_dir(dir.to_path_buf()));
         let tracer = Arc::new(Tracer::new());
         tracer.init(&crate::domain::user_settings::UserSettings::default(), dir);
+        let token_service = Arc::new(TokenService::new());
+        let runner = Arc::new(crate::youtube::UploadRunner::new(
+            store.clone(),
+            token_service.clone(),
+            Arc::new(crate::youtube::Throttle::new(Arc::new(
+                std::sync::atomic::AtomicU64::new(0),
+            ))),
+            Arc::new(NoopUploadEventSink),
+        ));
         AppState {
             store,
             tracer,
@@ -3134,8 +3680,13 @@ mod task3_tests {
                 reserialize: ReserializeFlags::default(),
                 backup_recovered_files: Vec::new(),
             },
-            token_service: Arc::new(TokenService::new()),
+            token_service,
             image_cache: crate::image_render::new_image_cache(),
+            auth: Arc::new(crate::youtube::AuthService::new()),
+            runner,
+            sign_in_cancel: std::sync::Mutex::new(std::collections::HashMap::new()),
+            session_claim: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            resume_uploads: std::sync::atomic::AtomicBool::new(true),
         }
     }
 

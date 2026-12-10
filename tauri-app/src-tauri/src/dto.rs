@@ -390,8 +390,10 @@ impl StatsView {
     /// `total_progress_percentage` is `0`; `total_mb_left` is the
     /// remaining bytes of files to upload (resume-uploads variant
     /// when `resume_uploads`), in whole MiB with `N0` formatting.
-    /// `resume_uploads` defaults to `false` in app wiring; it is a
-    /// non-persistent session toggle (Phase 4 global constraints).
+    /// `resume_uploads` defaults to `true` in app wiring (C#
+    /// `UploadRibbonViewModel.resumeUploads`); it is a non-persistent
+    /// session toggle. `start_uploads(resume_uploads)` overrides it
+    /// per run.
     pub fn idle(views: &[crate::youtube::stats::UploadStatView], resume_uploads: bool) -> Self {
         let remaining_bytes = if resume_uploads {
             crate::youtube::stats::get_remaining_bytes_of_files_to_upload_including_resumable(
@@ -474,6 +476,99 @@ impl From<&crate::LoadOutcomeSummary> for LoadView {
             backup_recovered_files: summary.backup_recovered_files.clone(),
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Upload-runner event payloads (Task 5). All fields are secret-free;
+// resumable session URIs never cross the Tauri boundary.
+// ---------------------------------------------------------------------------
+
+/// `upload:starting` payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct UploadStartingDto {
+    pub upload_guid: Uuid,
+}
+
+/// `upload:finished` payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct UploadFinishedDto {
+    pub upload_guid: Uuid,
+}
+
+/// `upload:bytes-sent` payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct UploadBytesSentDto {
+    pub upload_guid: Uuid,
+    pub bytes_sent: u64,
+}
+
+/// `upload:stats-updated` payload. Durations are seconds (f64), `None`
+/// serializes as JSON `null`. Values are aggregate counters only.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct UploadStatsDto {
+    pub total_progress_percentage: f32,
+    pub current_file_percent: i32,
+    pub current_file_mb_left: i32,
+    pub current_file_time_left: Option<f64>,
+    pub total_mb_left: i32,
+    pub total_time_left: Option<f64>,
+    pub current_speed_in_bytes_per_second: i64,
+    pub current_speed_in_kilo_bytes_per_second: i64,
+}
+
+impl UploadStatsDto {
+    pub fn from_snapshot(stats: &crate::youtube::stats::UploadStatsSnapshot) -> Self {
+        Self {
+            total_progress_percentage: stats.total_progress_percentage,
+            current_file_percent: stats.current_file_percent,
+            current_file_mb_left: stats.current_file_mb_left,
+            current_file_time_left: stats.current_file_time_left.map(chrono_duration_to_seconds),
+            total_mb_left: stats.total_mb_left,
+            total_time_left: stats.total_time_left.map(chrono_duration_to_seconds),
+            current_speed_in_bytes_per_second: stats.current_speed_in_bytes_per_second,
+            current_speed_in_kilo_bytes_per_second: stats.current_speed_in_kilo_bytes_per_second,
+        }
+    }
+}
+
+/// Converts a chrono duration to seconds, preserving fractional seconds.
+pub fn chrono_duration_to_seconds(duration: chrono::Duration) -> f64 {
+    duration.num_seconds() as f64 + duration.subsec_nanos() as f64 / 1_000_000_000.0
+}
+
+/// `upload:resumable-session-uri-set` payload. Only the upload id is
+/// emitted; the session URI itself remains server-side / persisted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ResumableSessionUriSetDto {
+    pub upload_guid: Uuid,
+}
+
+/// `upload:session-started` payload: no session secrets or payload fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+pub struct SessionStartedDto {}
+
+/// Session-level uploader outcome (`upload:session-finished`), converted
+/// from `UploaderResult`; field names are snake_case on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct UploaderResultDto {
+    pub result: UploaderResultKind,
+    pub data_sent: bool,
+    pub upload_stopped: bool,
+}
+
+/// Serialized `UploaderResult` enum-string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub enum UploaderResultKind {
+    NothingDone,
+    NoDataSent,
+    DataSent,
+}
+
+/// Acknowledgement returned immediately by `start_uploads`; the final
+/// session result arrives only in `upload:session-finished`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct StartUploadsAck {
+    pub accepted: bool,
 }
 
 #[cfg(test)]

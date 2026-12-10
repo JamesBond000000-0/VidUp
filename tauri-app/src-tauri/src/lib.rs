@@ -12,10 +12,13 @@ use crate::persistence::load::{ReserializeFlags, load_content, load_settings};
 use crate::persistence::paths::{StoragePaths, documents_data_dir, resolve_folder_suffix};
 use crate::persistence::save::ContentStore;
 use crate::tracer::Tracer;
-use crate::youtube::TokenService;
+use crate::youtube::{AuthService, TokenService, UploadRunner};
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::{Arc, Mutex};
 use tauri::Manager;
+use uuid::Uuid;
 
 /// Retained outcome of the startup content load, surfaced to the
 /// frontend by `get_initial_state` (Task 2): which files the
@@ -34,8 +37,7 @@ pub struct LoadOutcomeSummary {
 /// `token_service`: the single shared `TokenService`
 /// (`youtube::token_cache`); `update_settings` clears its cache on
 /// credential changes; Task 5 reuses this `Arc`, never a second
-/// instance. `AuthService`/`UploadRunner` singletons arrive in
-/// Task 5.
+/// instance. `auth` + `runner` are single-instance Task 5 services.
 pub struct AppState {
     pub store: Arc<ContentStore>,
     pub tracer: Arc<Tracer>,
@@ -43,6 +45,20 @@ pub struct AppState {
     pub token_service: Arc<TokenService>,
     /// Rendered banner cache shared by `get_render_image` calls.
     pub image_cache: crate::image_render::ImageCache,
+    /// Single shared interactive OAuth service.
+    pub auth: Arc<AuthService>,
+    /// Single shared sequential upload runner.
+    pub runner: Arc<UploadRunner>,
+    /// Per-account cancellation tokens for pending `sign_in` flows.
+    pub sign_in_cancel: Mutex<HashMap<Uuid, tokio_util::sync::CancellationToken>>,
+    /// Command-layer upload-session claim; acquired synchronously by
+    /// `start_uploads`, released exactly once when the spawned session
+    /// ends or unwinds. Independent backstop remains in `UploadRunner`.
+    pub session_claim: Arc<AtomicBool>,
+    /// Non-persistent session default for the frontend resume toggle.
+    /// `start_uploads(resume_uploads)` overrides it per run. Seeded
+    /// from C# `UploadRibbonViewModel.resumeUploads = true`.
+    pub resume_uploads: AtomicBool,
 }
 
 /// Resolves the data directory the C# way: `appsettings.json`
@@ -121,12 +137,32 @@ pub fn run() {
 
             reserialize_repaired_files(&store, &summary.reserialize, &tracer);
 
+            // Task 5 single instances. Throttle starts UNLIMITED (0),
+            // independently of persisted settings; session speed changes
+            // are applied live and never written back to settings.
+            let token_service = Arc::new(TokenService::new());
+            let auth = Arc::new(AuthService::new());
+            let upload_sink: Arc<dyn crate::youtube::UploadEventSink> =
+                Arc::new(commands::TauriUploadEventSink(app.handle().clone()));
+            let throttle = Arc::new(crate::youtube::Throttle::new(Arc::new(AtomicU64::new(0))));
+            let runner = Arc::new(UploadRunner::new(
+                store.clone(),
+                token_service.clone(),
+                throttle,
+                upload_sink,
+            ));
+
             app.manage(AppState {
                 store,
                 tracer,
                 load_outcome: summary,
-                token_service: Arc::new(TokenService::new()),
+                token_service,
                 image_cache: crate::image_render::new_image_cache(),
+                auth,
+                runner,
+                sign_in_cancel: Mutex::new(HashMap::new()),
+                session_claim: Arc::new(AtomicBool::new(false)),
+                resume_uploads: AtomicBool::new(true),
             });
             Ok(())
         })
@@ -161,6 +197,13 @@ pub fn run() {
             commands::fetch_youtube_playlists,
             commands::add_playlists,
             commands::get_render_image,
+            commands::sign_in,
+            commands::cancel_sign_in,
+            commands::sign_out,
+            commands::start_uploads,
+            commands::stop_uploads,
+            commands::set_max_upload_kbps,
+            commands::set_resume_uploads,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
