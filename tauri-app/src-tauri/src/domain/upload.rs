@@ -167,10 +167,10 @@ impl Upload {
     /// this check pure. Callers that know the length (the store/service
     /// layer) pass it here.
     pub fn verify_for_upload(&self, file_length: u64) -> Result<(), VerifyError> {
-        self.verify_core(Some(file_length))
+        self.verify_core(file_length)
     }
 
-    fn verify_core(&self, file_length: Option<u64>) -> Result<(), VerifyError> {
+    fn verify_core(&self, file_length: u64) -> Result<(), VerifyError> {
         let title_len = utf16_len(&self.title);
         if title_len > TITLE_LIMIT {
             return Err(VerifyError::TitleTooLong {
@@ -194,7 +194,7 @@ impl Upload {
                 limit: TAGS_LIMIT,
             });
         }
-        if let Some(file_length) = file_length.filter(|len| *len > FILE_SIZE_LIMIT) {
+        if file_length > FILE_SIZE_LIMIT {
             return Err(VerifyError::FileTooLarge {
                 actual: file_length,
                 limit: FILE_SIZE_LIMIT,
@@ -207,12 +207,10 @@ impl Upload {
     /// status field to `Paused` (bypassing the [`Upload::set_status`]
     /// gate and its side effects) when verification fails.
     ///
-    /// `file_length` is the injected file length, or `None` to skip the
-    /// file-size check — used by the title/description/tags setters and
-    /// by upload creation, whose signatures carry no file length. The
-    /// store/service layer, which knows the length, can call
-    /// [`Upload::verify_and_set_upload_status_with_length`] instead.
-    pub(crate) fn verify_and_set_upload_status(&mut self, file_length: Option<u64>) {
+    /// `file_length` is the injected file length (0 for a missing file,
+    /// matching the C# `FileLength` getter; see
+    /// [`Upload::verify_and_set_upload_status_with_length`]).
+    pub(crate) fn verify_and_set_upload_status(&mut self, file_length: u64) {
         if self.verify_core(file_length).is_err() {
             self.status = UplStatus::Paused;
         }
@@ -221,19 +219,29 @@ impl Upload {
     /// [`Upload::verify_and_set_upload_status`] with an explicit file
     /// length, applying the full check including the file-size limit.
     pub fn verify_and_set_upload_status_with_length(&mut self, file_length: u64) {
-        self.verify_and_set_upload_status(Some(file_length));
+        self.verify_and_set_upload_status(file_length);
     }
 
-    /// C# `UploadStatus` setter (`Upload.cs:131-177`): when verification
+    /// Delegating wrapper kept for the brief's no-length signature:
+    /// passes file length 0, i.e. "missing file" semantics (the C#
+    /// `FileLength` getter returns 0 when the file does not exist,
+    /// `Upload.cs:335-350`), so the file-size gate cannot fire here.
+    /// Callers that know the length must use
+    /// [`Upload::set_status_with_length`] — the canonical path, matching
+    /// C# where the setter verifies against the real `FileLength`
+    /// (`Upload.cs:136,941-950`).
+    pub fn set_status(
+        &mut self,
+        new_status: UplStatus,
+        now: NaiveDateTime,
+    ) -> Result<(), DomainError> {
+        self.set_status_with_length(new_status, now, 0)
+    }
+
+    /// C# `UploadStatus` setter (`Upload.cs:131-177`) with the injected
+    /// file length: when verification (including the file-size limit)
     /// fails, only `Paused` may be set — any other target returns
     /// [`DomainError::UploadNotVerifiable`] without mutating the upload.
-    ///
-    /// Deviation: the brief's signature carries no file length, so the
-    /// gate checks title/description/tags only (exactly like the C#
-    /// `FileLength` getter returning 0 for a missing file). The
-    /// file-size gate is enforced through
-    /// [`Upload::verify_for_upload`] / `verify_and_set_upload_status_with_length`
-    /// by callers that know the length.
     ///
     /// Side effects on success: `ReadyForUpload` clears the resumable
     /// session, bytes sent, upload start/end, and status information;
@@ -241,13 +249,14 @@ impl Upload {
     /// information; `Finished` sets the end time; `Stopped` clears
     /// status information; `Paused`/`Failed` have no side effects.
     /// `last_modified` becomes `now` (the injected `DateTime.Now`).
-    pub fn set_status(
+    pub fn set_status_with_length(
         &mut self,
         new_status: UplStatus,
         now: NaiveDateTime,
+        file_length: u64,
     ) -> Result<(), DomainError> {
         if new_status != UplStatus::Paused {
-            self.verify_core(None)
+            self.verify_core(file_length)
                 .map_err(DomainError::UploadNotVerifiable)?;
         }
         self.status = new_status;
@@ -281,28 +290,62 @@ impl Upload {
     /// C# `Title` setter (`Upload.cs:282-300`): a null/blank value falls
     /// back to the file-name stem; afterwards an invalid upload is forced
     /// to `Paused` (see [`Upload::verify_and_set_upload_status`]).
+    ///
+    /// Delegating wrapper with file length 0 ("missing file" semantics,
+    /// as in [`Upload::set_status`]); use
+    /// [`Upload::set_title_with_length`] where the length is known.
     pub fn set_title(&mut self, title: &str, now: NaiveDateTime) {
+        self.set_title_with_length(title, now, 0);
+    }
+
+    /// [`Upload::set_title`] with the injected file length applied to
+    /// the post-edit verification (canonical path).
+    pub fn set_title_with_length(&mut self, title: &str, now: NaiveDateTime, file_length: u64) {
         self.title = if is_blank(title) {
             default_title_for_path(&self.file_path)
         } else {
             title.to_string()
         };
         self.last_modified = now;
-        self.verify_and_set_upload_status(None);
+        self.verify_and_set_upload_status(file_length);
     }
 
-    /// C# `Description` setter (`Upload.cs:302-314`).
+    /// C# `Description` setter (`Upload.cs:302-314`). Delegating wrapper
+    /// with file length 0; see [`Upload::set_description_with_length`].
     pub fn set_description(&mut self, description: Option<String>, now: NaiveDateTime) {
+        self.set_description_with_length(description, now, 0);
+    }
+
+    /// [`Upload::set_description`] with the injected file length applied
+    /// to the post-edit verification (canonical path).
+    pub fn set_description_with_length(
+        &mut self,
+        description: Option<String>,
+        now: NaiveDateTime,
+        file_length: u64,
+    ) {
         self.description = description;
         self.last_modified = now;
-        self.verify_and_set_upload_status(None);
+        self.verify_and_set_upload_status(file_length);
     }
 
-    /// C# `SetTags` (`Upload.cs:541-547`).
+    /// C# `SetTags` (`Upload.cs:541-547`). Delegating wrapper with file
+    /// length 0; see [`Upload::set_tags_with_length`].
     pub fn set_tags(&mut self, tags: Vec<String>, now: NaiveDateTime) {
+        self.set_tags_with_length(tags, now, 0);
+    }
+
+    /// [`Upload::set_tags`] with the injected file length applied to the
+    /// post-edit verification (canonical path).
+    pub fn set_tags_with_length(
+        &mut self,
+        tags: Vec<String>,
+        now: NaiveDateTime,
+        file_length: u64,
+    ) {
         self.tags = tags;
         self.last_modified = now;
-        self.verify_and_set_upload_status(None);
+        self.verify_and_set_upload_status(file_length);
     }
 
     /// C# `PublishAt` setter (`Upload.cs:184-201`): `Some` forces
@@ -811,6 +854,68 @@ mod tests {
         upload.set_description(Some("New Description".to_string()), later());
         upload.set_tags(vec!["new".to_string()], later());
         assert_eq!(upload.title, "New Title");
+        assert_eq!(upload.status, UplStatus::ReadyForUpload);
+    }
+
+    // --- Fix round 1, finding 1: file-size gate on the canonical
+    // length-aware paths (C# Upload.cs:136,941-950; BUG-26) ---
+
+    #[test]
+    fn set_status_with_length_oversized_file_blocks_non_paused() {
+        let mut upload = marked_upload();
+        let before = upload.clone();
+        for target in [
+            UplStatus::ReadyForUpload,
+            UplStatus::Uploading,
+            UplStatus::Finished,
+            UplStatus::Stopped,
+            UplStatus::Failed,
+        ] {
+            assert_eq!(
+                upload.set_status_with_length(target, later(), FILE_SIZE_LIMIT + 1),
+                Err(DomainError::UploadNotVerifiable(
+                    VerifyError::FileTooLarge {
+                        actual: FILE_SIZE_LIMIT + 1,
+                        limit: FILE_SIZE_LIMIT,
+                    }
+                ))
+            );
+            assert_eq!(upload, before);
+        }
+        // Paused remains settable, and exactly-at-limit passes the gate.
+        upload
+            .set_status_with_length(UplStatus::Paused, later(), FILE_SIZE_LIMIT + 1)
+            .unwrap();
+        assert_eq!(upload.status, UplStatus::Paused);
+
+        let mut upload = marked_upload();
+        upload
+            .set_status_with_length(UplStatus::ReadyForUpload, later(), FILE_SIZE_LIMIT)
+            .unwrap();
+        assert_eq!(upload.status, UplStatus::ReadyForUpload);
+    }
+
+    #[test]
+    fn length_aware_setters_pause_on_oversized_file() {
+        // The edited value itself is valid; only the injected length
+        // fails verification, mirroring C# verifyAndSetUploadStatus
+        // reading the real FileLength.
+        let mut upload = sample_upload(UplStatus::ReadyForUpload);
+        upload.set_title_with_length("Fine Title", later(), FILE_SIZE_LIMIT + 1);
+        assert_eq!(upload.title, "Fine Title");
+        assert_eq!(upload.status, UplStatus::Paused);
+
+        let mut upload = sample_upload(UplStatus::ReadyForUpload);
+        upload.set_description_with_length(Some("Fine".to_string()), later(), FILE_SIZE_LIMIT + 1);
+        assert_eq!(upload.status, UplStatus::Paused);
+
+        let mut upload = sample_upload(UplStatus::ReadyForUpload);
+        upload.set_tags_with_length(vec!["fine".to_string()], later(), FILE_SIZE_LIMIT + 1);
+        assert_eq!(upload.status, UplStatus::Paused);
+
+        // At the limit the same edits keep the upload ready.
+        let mut upload = sample_upload(UplStatus::ReadyForUpload);
+        upload.set_title_with_length("Fine Title", later(), FILE_SIZE_LIMIT);
         assert_eq!(upload.status, UplStatus::ReadyForUpload);
     }
 }

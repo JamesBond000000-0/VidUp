@@ -141,15 +141,45 @@ pub fn get_template_for_file_path<'a>(
 /// `consider_automation_dir` is set, the template's automation
 /// `add_with_status` becomes the initial status.
 ///
-/// The .NET constructor-time thumbnail scan and `.txt` placeholder read
-/// are filesystem-touching and stay with the caller/service layer; new
-/// uploads start with no thumbnail and filename-only placeholders.
+/// `resolve_file_length` injects the on-disk file length (`None` =
+/// missing file = length 0, matching the C# `FileLength` getter,
+/// `Upload.cs:335-350`). It feeds the creation-time verify-and-pause
+/// of the constructor-equivalent sequence below (C#
+/// `verifyAndSetUploadStatus` at `Upload.cs:510`, reading the real
+/// `FileLength` — BUG-26), both before the template copy and, per the
+/// fix ruling, again after it. Note the post-copy re-check is a
+/// deliberate deviation: the C# constructor verifies only the
+/// initialized values before the Template setter copies template
+/// values (`Upload.cs:495-511` vs `:91-129`), so there a
+/// template-copied over-limit title/description/tags leaves the
+/// initial status until a later setter edit, whereas here it pauses
+/// at creation.
+///
+/// Delegated to the caller/service layer (all filesystem-touching in
+/// C#; new uploads leave these unset here and the caller completes
+/// them, e.g. via `Template::auto_set_thumbnail` /
+/// `Template::apply_publish_at` / a re-applied `apply_to_upload`):
+/// thumbnail auto-detection (two C# scans: the initialize-time
+/// sibling-directory scan with no template attached,
+/// `Upload.cs:509` + sibling branch of `autoSetThumbnail`
+/// `:841-878`; and the Template-setter scan, `Upload.cs:114`, i.e.
+/// thumbnail folder → sibling directory → fallback —
+/// `autoSetThumbnail` `:841-889`); the `.txt` placeholder body read by
+/// `getPlaceholderContents` (`Upload.cs:891-921` — here placeholders
+/// substitute from the file name only); and publish-at slot
+/// application including the Private forcing of
+/// `autoSetPublishAtDateTimeInternal` (`Upload.cs:769-815`, reached
+/// from `copyTemplateValuesInternal` `:578` and the Template setter
+/// `:115` — here `publish_at` stays `None`). File length for later
+/// status transitions is the service layer's to resolve into
+/// `Upload::set_status_with_length` and the `*_with_length` setters.
 #[allow(clippy::ptr_arg)] // brief signature: growable template list, not a slice
 pub fn add_files(
     templates: &mut Vec<Template>,
     uploads: &mut Vec<Upload>,
     files: &[PathBuf],
     fallback_account_id: Uuid,
+    resolve_file_length: &dyn Fn(&Path) -> Option<u64>,
     consider_automation_dir: bool,
     now: NaiveDateTime,
 ) -> AddFilesResult {
@@ -164,6 +194,7 @@ pub fn add_files(
             .or_else(|| templates.iter().position(|template| template.is_default));
 
         let file_path = file.to_string_lossy().into_owned();
+        let file_length = resolve_file_length(file).unwrap_or(0);
         let title = crate::domain::upload::default_title_for_path(&file_path);
         let (account_id, initial_status) = match template_index {
             Some(index) => {
@@ -189,9 +220,9 @@ pub fn add_files(
         // Mirrors the C# Upload constructors' initialize() (Upload.cs:
         // 495-511): fields set directly (no status-setter side effects),
         // default title, then verify-and-pause on the initialized values
-        // — before any template values are copied. The file-size part of
-        // that check needs the on-disk length, so it is skipped here
-        // (None), exactly as when C#'s lazy FileLength reads 0.
+        // — before any template values are copied — with the injected
+        // on-disk length (0 when the resolver reports a missing file,
+        // as the C# FileLength getter would read).
         let mut upload = Upload {
             guid: Uuid::new_v4(),
             created: now,
@@ -219,7 +250,7 @@ pub fn add_files(
             category_id: None,
             youtube_account_id: account_id,
         };
-        upload.verify_and_set_upload_status(None);
+        upload.verify_and_set_upload_status(file_length);
 
         if let Some(index) = template_index {
             result.template_auto_added = true;
@@ -229,6 +260,10 @@ pub fn add_files(
             // the .txt body is the service layer's to inject by
             // re-applying or pre-reading (see apply_to_upload).
             let _ = templates[index].apply_to_upload(&mut upload, now, "");
+            // Post-copy re-check with the resolved length (see the
+            // deviation note in this function's doc): never un-pauses,
+            // only forces Paused when the copied values now fail.
+            upload.verify_and_set_upload_status(file_length);
             templates[index].upload_ids.push(upload_guid);
         }
         new_uploads.push(upload);
@@ -563,6 +598,7 @@ mod tests {
             &mut uploads,
             &[PathBuf::from(r"C:\Root\clip #alpha#.mkv")],
             uid(ACCT_B),
+            &|_| None,
             true,
             stamp(),
         );
@@ -586,6 +622,7 @@ mod tests {
             &mut uploads,
             &[PathBuf::from(r"C:\Root\clip.mkv")],
             uid(ACCT_B),
+            &|_| None,
             false,
             stamp(),
         );
@@ -612,6 +649,7 @@ mod tests {
             &mut uploads,
             &[PathBuf::from(r"C:\Else\loose.mkv")],
             uid(ACCT_B),
+            &|_| None,
             true,
             stamp(),
         );
@@ -631,6 +669,7 @@ mod tests {
             &mut uploads,
             &[PathBuf::from(r"C:\Else\loose.mkv")],
             uid(ACCT_B),
+            &|_| None,
             false,
             stamp(),
         );
@@ -660,6 +699,7 @@ mod tests {
             &mut uploads,
             &files,
             uid(ACCT_B),
+            &|_| None,
             false,
             stamp(),
         );
@@ -689,6 +729,7 @@ mod tests {
             &mut uploads,
             &[PathBuf::from(&long_file)],
             uid(ACCT_B),
+            &|_| None,
             false,
             stamp(),
         );
@@ -705,6 +746,7 @@ mod tests {
             &mut uploads,
             &[PathBuf::from(&long_root_file)],
             uid(ACCT_B),
+            &|_| None,
             false,
             stamp(),
         );
@@ -721,11 +763,64 @@ mod tests {
             &mut uploads,
             &[],
             uid(ACCT_B),
+            &|_| None,
             true,
             stamp(),
         );
         assert_eq!(result, AddFilesResult::default());
         assert!(uploads.is_empty());
+    }
+
+    #[test]
+    fn add_files_oversized_resolved_length_creates_upload_paused() {
+        // Fix round 1, finding 1: the injected resolver feeds the
+        // creation-time verify (C# initialize() reading the real
+        // FileLength, Upload.cs:510 + BUG-26), so a >125 GiB file is
+        // created Paused instead of ReadyForUpload. Bare and templated
+        // paths both pause; exactly-at-limit does not.
+        use crate::domain::upload::FILE_SIZE_LIMIT;
+
+        let mut templates: Vec<Template> = Vec::new();
+        let mut uploads = Vec::new();
+        add_files(
+            &mut templates,
+            &mut uploads,
+            &[PathBuf::from(r"C:\Else\huge.mkv")],
+            uid(ACCT_B),
+            &|_| Some(FILE_SIZE_LIMIT + 1),
+            false,
+            stamp(),
+        );
+        assert_eq!(uploads.len(), 1);
+        assert_eq!(uploads[0].status, UplStatus::Paused);
+        assert_eq!(uploads[0].template_id, None);
+
+        let mut templates = vec![folder_template(T_FOLDER, r"C:\Root")];
+        let mut uploads = Vec::new();
+        add_files(
+            &mut templates,
+            &mut uploads,
+            &[PathBuf::from(r"C:\Root\huge.mkv")],
+            uid(ACCT_B),
+            &|_| Some(FILE_SIZE_LIMIT + 1),
+            false,
+            stamp(),
+        );
+        assert_eq!(uploads[0].status, UplStatus::Paused);
+        assert_eq!(uploads[0].template_id, Some(uid(T_FOLDER)));
+
+        let mut templates: Vec<Template> = Vec::new();
+        let mut uploads = Vec::new();
+        add_files(
+            &mut templates,
+            &mut uploads,
+            &[PathBuf::from(r"C:\Else\huge.mkv")],
+            uid(ACCT_B),
+            &|_| Some(FILE_SIZE_LIMIT),
+            false,
+            stamp(),
+        );
+        assert_eq!(uploads[0].status, UplStatus::ReadyForUpload);
     }
 
     // --- delete_uploads (UploadList.cs:261-304) ---

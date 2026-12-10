@@ -129,6 +129,37 @@ fn scan_thumbnail_candidates(
     None
 }
 
+/// Walks `advance` from `DateTime.MinValue` until a slot that is not in
+/// `existing_publish_ats` (minute-normalized comparison, BUG-25) —
+/// the collision loop of `autoSetPublishAtDateTimeInternal`
+/// (`Upload.cs:792-807`), with the advance step injected. A step that
+/// does not move strictly forward is an `InvalidSchedule` error rather
+/// than silently returning the colliding slot (the C# loop would spin;
+/// with the ported `Schedule` this is unreachable for non-SpecificDate
+/// frequencies, whose next-slot calculation always advances).
+fn find_free_publish_slot<F>(
+    existing_publish_ats: &[NaiveDateTime],
+    mut advance: F,
+) -> Result<NaiveDateTime, ScheduleError>
+where
+    F: FnMut(NaiveDateTime) -> Result<NaiveDateTime, ScheduleError>,
+{
+    let mut next = advance(dotnet_min_naive())?;
+    while existing_publish_ats
+        .iter()
+        .any(|existing| truncate_to_minute_naive(*existing) == truncate_to_minute_naive(next))
+    {
+        let advanced = advance(next)?;
+        if advanced <= next {
+            return Err(ScheduleError::InvalidSchedule(format!(
+                "Schedule slot did not advance past {next} while searching for a free publish-at slot."
+            )));
+        }
+        next = advanced;
+    }
+    Ok(next)
+}
+
 /// A reusable upload template.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Template {
@@ -360,6 +391,10 @@ impl Template {
     /// set, uploads whose start is null or after it). That filter needs
     /// each upload's start time, so it stays caller-side; passing all
     /// other publish-ats unfiltered is a safe over-approximation.
+    ///
+    /// If the schedule's slot calculation ever fails to advance past a
+    /// colliding slot, this returns `Err(InvalidSchedule)` instead of
+    /// handing back the colliding slot (see `find_free_publish_slot`).
     pub fn compute_publish_at(
         &self,
         existing_publish_ats: &[NaiveDateTime],
@@ -375,20 +410,10 @@ impl Template {
         if schedule.schedule_frequency == ScheduleFrequency::SpecificDate {
             return Ok(Some(schedule.get_next_date_time(min, false, now)?));
         }
-        let mut next = schedule.get_next_date_time(min, false, now)?;
-        while existing_publish_ats
-            .iter()
-            .any(|existing| truncate_to_minute_naive(*existing) == truncate_to_minute_naive(next))
-        {
-            let advanced = schedule.get_next_date_time(next, false, now)?;
-            if advanced <= next {
-                // A non-advancing schedule would loop forever (the C#
-                // code has the same hazard); stop rather than hang.
-                break;
-            }
-            next = advanced;
-        }
-        Ok(Some(next))
+        let slot = find_free_publish_slot(existing_publish_ats, |after| {
+            schedule.get_next_date_time(after, false, now)
+        })?;
+        Ok(Some(slot))
     }
 
     /// Applies [`Template::compute_publish_at`] to an upload the way
@@ -417,36 +442,51 @@ impl Template {
     }
 
     /// Advances the schedule's `uploaded_until` over consecutive finished
-    /// slots (`Template.cs:533-563`).
+    /// slots (`Template.cs:533-563`), with `now` standing in for the C#
+    /// `DateTime.Now` reads inside `GetNextDateTime`.
     ///
-    /// Guards (all no-ops): schedule unused, schedule missing,
-    /// `SpecificDate` frequency, or empty input. The input is expected
-    /// pre-filtered by the caller to this template's *Finished* uploads
-    /// passing the ignore-uploads-before rule (that rule compares each
-    /// upload's start time, which a bare publish-at list cannot carry);
-    /// this method then applies the remaining C# steps exactly: drop
-    /// entries not after the current `uploaded_until`, sort ascending,
-    /// then walk: an entry minute-equal to the next slot advances
-    /// `uploaded_until` to that slot and fetches the following slot; an
-    /// entry after the next slot stops the walk immediately.
+    /// Guards (all `Ok(())` no-ops): schedule unused, schedule missing,
+    /// `SpecificDate` frequency, or empty input.
     ///
-    /// Deviation: the brief's signature carries no `now`, so the slot
-    /// walk passes `DateTime.MinValue` as the `now` argument of
-    /// `Schedule::get_next_date_time` — the start-date and
-    /// uploaded-until clamps then dominate and the walk enumerates
-    /// slots from the schedule start, whereas C# would clamp to
-    /// `DateTime.Now + 24h`. A schedule error stops the walk, preserving
-    /// advances already made (C# propagates the exception after the
-    /// same partial writes).
-    pub fn set_schedule_progress(&mut self, finished_publish_ats: &[NaiveDateTime]) {
+    /// Caller pre-filtering — the input must be the publish-ats of this
+    /// template's uploads passing the C# predicate
+    /// (`Template.cs:539-541`), transcribed exactly:
+    /// `(upload.UploadStart == null || upload.UploadStart > schedule.IgnoreUploadsBefore) && upload.UploadStatus == Finished`.
+    /// C# lifted-comparison semantics matter here: `DateTime? > DateTime?`
+    /// evaluates to `false` when either operand is null. So when
+    /// `IgnoreUploadsBefore` is `null`, the second disjunct is always
+    /// `false` and **only uploads with `UploadStart == null` pass** (plus
+    /// the `Finished` requirement and, at `Template.cs:543`, a non-null
+    /// `PublishAt` after `uploadedUntil` — lifted `>` again excludes
+    /// null publish-ats). This differs from the similarly named filter
+    /// in `autoSetPublishAtDateTimeInternal` (`Upload.cs:797-799`), which
+    /// is a ternary: when `IgnoreUploadsBefore` is null *all* other
+    /// uploads are relevant there. Same field, opposite null behavior:
+    /// do not reuse one filter for the other.
+    ///
+    /// This method then applies the remaining C# steps (`Template.cs:
+    /// 543-561`): drop entries not after the current `uploaded_until`,
+    /// sort ascending by publish-at; `next = GetNextDateTime(MinValue,
+    /// false)` (with `now` clamped as in C#: `now + 24h`, `startDate`,
+    /// and `uploadedUntil` all raise the search base); per entry, a
+    /// minute-equal publish-at advances `uploaded_until` to that slot
+    /// and fetches the following slot; an entry after the (possibly
+    /// newly fetched) next slot stops the walk immediately. Schedule
+    /// errors propagate as `Err` (C# throws), after any advances already
+    /// written — partial progress persists, as in C#.
+    pub fn set_schedule_progress_with_now(
+        &mut self,
+        finished_publish_ats: &[NaiveDateTime],
+        now: NaiveDateTime,
+    ) -> Result<(), ScheduleError> {
         if !self.use_publish_at_schedule || finished_publish_ats.is_empty() {
-            return;
+            return Ok(());
         }
         let Some(schedule) = &mut self.publish_at_schedule else {
-            return;
+            return Ok(());
         };
         if schedule.schedule_frequency == ScheduleFrequency::SpecificDate {
-            return;
+            return Ok(());
         }
         let original_uploaded_until = schedule.uploaded_until;
         let mut relevant: Vec<NaiveDateTime> = finished_publish_ats
@@ -457,22 +497,30 @@ impl Template {
         relevant.sort_unstable();
 
         let min = dotnet_min_naive();
-        let mut next = match schedule.get_next_date_time(min, false, min) {
-            Ok(next) => next,
-            Err(_) => return,
-        };
+        let mut next = schedule.get_next_date_time(min, false, now)?;
         for publish_at in relevant {
             if truncate_to_minute_naive(publish_at) == truncate_to_minute_naive(next) {
                 schedule.uploaded_until = next;
-                match schedule.get_next_date_time(min, false, min) {
-                    Ok(advanced) => next = advanced,
-                    Err(_) => return,
-                }
+                next = schedule.get_next_date_time(min, false, now)?;
             }
             if publish_at > next {
-                return;
+                return Ok(());
             }
         }
+        Ok(())
+    }
+
+    /// Brief-signature wrapper delegating to
+    /// [`Template::set_schedule_progress_with_now`] with
+    /// `now = DateTime.MinValue`. Explicit divergence from C#: with no
+    /// real `now`, `GetNextDateTime`'s `Now + 24h` clamp never engages,
+    /// so the walk enumerates slots from the schedule start (start-date
+    /// and uploaded-until clamps dominate) instead of from tomorrow —
+    /// past finished slots advance `uploaded_until` here but not in C#.
+    /// Schedule errors are swallowed (C# propagates the exception);
+    /// advances written before an error still persist.
+    pub fn set_schedule_progress(&mut self, finished_publish_ats: &[NaiveDateTime]) {
+        let _ = self.set_schedule_progress_with_now(finished_publish_ats, dotnet_min_naive());
     }
 }
 
@@ -1022,5 +1070,93 @@ mod tests {
                 .uploaded_until,
             min_stamp()
         );
+    }
+
+    // --- Fix round 1, finding 2: canonical now-clamped progress walk
+    // (Template.cs:546 GetNextDateTime(MinValue, false) with real Now) ---
+
+    #[test]
+    fn set_schedule_progress_with_now_uses_real_now_clamp() {
+        // Daily schedule from 2022-01-01 10:00 (slots at Jan 2, 3, ...).
+        // With now = 2022-01-10 09:00, C#'s GetNextDateTime clamps the
+        // search base to now + 24h, so the first candidate slot is
+        // 2022-01-11 10:00 — the finished Jan 2/3 publish-ats lie before
+        // it, never match, and uploadedUntil does not advance. (The
+        // brief-signature wrapper with MinValue now advances to Jan 3
+        // for the same input; see the consecutive-slots test above.)
+        let mut template = scheduled_template();
+        template
+            .set_schedule_progress_with_now(
+                &[at(2022, 1, 2, 10, 0, 0), at(2022, 1, 3, 10, 0, 0)],
+                at(2022, 1, 10, 9, 0, 0),
+            )
+            .unwrap();
+        assert_eq!(
+            template
+                .publish_at_schedule
+                .as_ref()
+                .unwrap()
+                .uploaded_until,
+            min_stamp()
+        );
+
+        // With now before the slots (2021-12-31), the clamp does not
+        // skip them and the walk advances over both, as in C#.
+        let mut template = scheduled_template();
+        template
+            .set_schedule_progress_with_now(
+                &[at(2022, 1, 2, 10, 0, 0), at(2022, 1, 3, 10, 0, 0)],
+                at(2021, 12, 31, 0, 0, 0),
+            )
+            .unwrap();
+        assert_eq!(
+            template
+                .publish_at_schedule
+                .as_ref()
+                .unwrap()
+                .uploaded_until,
+            at(2022, 1, 3, 10, 0, 0)
+        );
+
+        // Schedule errors propagate (C# throws); a zero daily frequency
+        // is rejected by the ported schedule calculation.
+        let mut template = scheduled_template();
+        template
+            .publish_at_schedule
+            .as_mut()
+            .unwrap()
+            .daily_day_frequency = 0;
+        let result = template
+            .set_schedule_progress_with_now(&[at(2022, 1, 2, 10, 0, 0)], at(2021, 12, 31, 0, 0, 0));
+        assert!(matches!(
+            result,
+            Err(crate::domain::schedule::ScheduleError::InvalidSchedule(_))
+        ));
+    }
+
+    // --- Fix round 1, finding 3: non-advancing slot search is an error ---
+
+    #[test]
+    fn find_free_publish_slot_non_advancing_is_an_error() {
+        // The ported Schedule's get_next_date_time always advances for
+        // non-SpecificDate frequencies, so the guard is unreachable via
+        // a real schedule; test it through the injected advance step
+        // (closest reachable setup) instead.
+        let existing = [at(2022, 1, 2, 10, 0, 0)];
+        let first = at(2022, 1, 2, 10, 0, 0);
+        let result = find_free_publish_slot(&existing, |after| {
+            Ok(if after < first { first } else { after })
+        });
+        assert!(matches!(
+            result,
+            Err(crate::domain::schedule::ScheduleError::InvalidSchedule(_))
+        ));
+
+        // An advancing step finds the next free slot normally.
+        let following = at(2022, 1, 3, 10, 0, 0);
+        let result = find_free_publish_slot(&existing, |after| {
+            Ok(if after < first { first } else { following })
+        });
+        assert_eq!(result.unwrap(), following);
     }
 }
