@@ -199,6 +199,35 @@ struct WriteState {
     open_writes: usize,
 }
 
+/// Completion state of the once-per-store first-write backup.
+/// Losing callers wait on the store's `first_write_backup_done`
+/// condvar while the state is `InProgress`, so no write can
+/// overwrite a data file before the winner's backup copy of it
+/// has finished.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FirstWriteBackupState {
+    NotStarted,
+    InProgress,
+    Done,
+}
+
+/// RAII completion guard for the backup winner: marks the state
+/// `Done` on drop (normal completion or panic unwind), so waiters
+/// are always released and never hang on a failed backup thread.
+struct FirstWriteBackupGuard<'a> {
+    store: &'a ContentStore,
+}
+
+impl Drop for FirstWriteBackupGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = lock_unpoisoned(&self.store.first_write_backup);
+        if *state == FirstWriteBackupState::InProgress {
+            *state = FirstWriteBackupState::Done;
+            self.store.first_write_backup_done.notify_all();
+        }
+    }
+}
+
 /// RAII write counter guard: dropping it ends the write (the Rust
 /// equivalent of C#'s `finally { EndWrite(); }`, BUG-01).
 pub struct WriteGuard<'a> {
@@ -261,7 +290,8 @@ pub struct ContentStore {
     write_done: Condvar,
     debouncer: Mutex<Option<Arc<Debouncer>>>,
     debouncer_target: Arc<Mutex<Option<Weak<ContentStore>>>>,
-    first_write_backup_attempted: AtomicBool,
+    first_write_backup: Mutex<FirstWriteBackupState>,
+    first_write_backup_done: Condvar,
 }
 
 impl ContentStore {
@@ -298,7 +328,8 @@ impl ContentStore {
             write_done: Condvar::new(),
             debouncer: Mutex::new(None),
             debouncer_target: Arc::new(Mutex::new(None)),
-            first_write_backup_attempted: AtomicBool::new(false),
+            first_write_backup: Mutex::new(FirstWriteBackupState::NotStarted),
+            first_write_backup_done: Condvar::new(),
         }
     }
 
@@ -322,16 +353,43 @@ impl ContentStore {
 
     /// Runs the first-write backup of existing data files lazily,
     /// exactly once per store, before the first write of any kind.
+    /// Concurrent first writers synchronize on completion: exactly
+    /// one (the winner) runs the backup copy while the others wait
+    /// until it finishes, so no caller can overwrite a data file
+    /// before its pre-write content has been copied. This function
+    /// is called before any per-file/graph lock is taken (see the
+    /// `serialize_*` paths), and the backup mutex is never held
+    /// across the copy, so waiting here cannot invert lock order
+    /// with the graph locks.
+    ///
     /// A failure of the backup itself never blocks the save: the
-    /// attempt is recorded and the write proceeds (documented
-    /// tradeoff — a lost backup must not lose the user's edit).
+    /// attempt is recorded as done (including on winner panic, via
+    /// [`FirstWriteBackupGuard`]) and every write proceeds
+    /// (documented tradeoff — a lost backup must not lose the
+    /// user's edit).
     fn ensure_first_write_backup_once(&self) {
-        if self
-            .first_write_backup_attempted
-            .swap(true, Ordering::SeqCst)
-        {
-            return;
+        let mut state = lock_unpoisoned(&self.first_write_backup);
+        loop {
+            match *state {
+                FirstWriteBackupState::Done => return,
+                FirstWriteBackupState::InProgress => {
+                    state = self
+                        .first_write_backup_done
+                        .wait(state)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+                FirstWriteBackupState::NotStarted => {
+                    *state = FirstWriteBackupState::InProgress;
+                    break;
+                }
+            }
         }
+        drop(state);
+
+        // Winner: run the copy without holding the mutex so losers
+        // can reach the condvar wait (they release it while
+        // waiting). The guard marks Done on drop, including panic.
+        let _guard = FirstWriteBackupGuard { store: self };
         let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
         let _ = ensure_first_write_backup(&self.paths.dir, &stamp);
     }
@@ -1073,6 +1131,93 @@ mod tests {
             })
             .collect();
         assert_eq!(backups_after.len(), 1);
+    }
+
+    #[test]
+    fn concurrent_first_writes_backup_captures_pre_write_content() {
+        // Regression (Phase 1 final-review residual): the loser of
+        // the first-write backup race must not overwrite its target
+        // file until the winner's backup copy has finished, or the
+        // backup captures post-write content and the pre-write data
+        // is lost.
+        //
+        // Construction (stress, not a forced-interleaving hook):
+        // `uploadprogress.json` is the last of the seven known files
+        // in backup copy order, so making the six files copied
+        // before it large widens the winner's copy window to tens of
+        // milliseconds, while a loser's atomic write of the small
+        // progress JSON takes ~1 ms. Four threads released at one
+        // barrier all call `serialize_upload_progress` on a fresh
+        // store; pre-fix the losers proceed straight to the write
+        // and at least one lands inside that window, so the backup
+        // copy of `uploadprogress.json` holds post-write JSON
+        // instead of `PRE_WRITE`. The invariant is asserted on
+        // every iteration; post-fix it holds by construction
+        // because losers wait for backup completion.
+        const ITERATIONS: usize = 20;
+        const EARLY_FILE_BYTES: usize = 8 * 1024 * 1024;
+        const PRE_WRITE: &str = "PRE-WRITE-SENTINEL-upload-progress";
+        const EARLY_FILES: [&str; 6] = [
+            "settings.json",
+            "accountlist.json",
+            "playlistlist.json",
+            "templatelist.json",
+            "uploads.json",
+            "uploadlist.json",
+        ];
+        for iteration in 0..ITERATIONS {
+            let tmp = tempfile::tempdir().unwrap();
+            let data = tmp.path().join("VidUp");
+            std::fs::create_dir(&data).unwrap();
+            for (index, name) in EARLY_FILES.iter().enumerate() {
+                let filler = vec![b'A' + index as u8; EARLY_FILE_BYTES];
+                std::fs::write(data.join(name), filler).unwrap();
+            }
+            std::fs::write(data.join("uploadprogress.json"), PRE_WRITE).unwrap();
+
+            let store =
+                std::sync::Arc::new(ContentStore::new(StoragePaths::from_dir(data.clone())));
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+            let mut handles = Vec::new();
+            for thread_index in 0..4i64 {
+                let store = store.clone();
+                let barrier = barrier.clone();
+                handles.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    store
+                        .serialize_upload_progress(&UploadProgressRaw {
+                            upload_guid: uid(U1),
+                            bytes_sent: 100 + thread_index,
+                        })
+                        .unwrap();
+                }));
+            }
+            for handle in handles {
+                handle.join().unwrap();
+            }
+
+            let backups: Vec<PathBuf> = std::fs::read_dir(tmp.path())
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name()
+                        .is_some_and(|name| name.to_string_lossy().starts_with("VidUp.backup-"))
+                })
+                .collect();
+            assert_eq!(
+                backups.len(),
+                1,
+                "iteration {iteration}: exactly one backup dir: {backups:?}"
+            );
+            let backed_up =
+                std::fs::read_to_string(backups[0].join("uploadprogress.json")).unwrap();
+            assert_eq!(
+                backed_up, PRE_WRITE,
+                "iteration {iteration}: backup must capture pre-write content, \
+                 not a loser's post-write content"
+            );
+        }
     }
 
     #[test]
