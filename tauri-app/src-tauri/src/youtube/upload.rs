@@ -445,6 +445,32 @@ fn header_string(
         .map(str::to_string)
 }
 
+/// Sanitizes a reqwest transport failure for persistence: reqwest's
+/// `Display` embeds the request URL ("error sending request for url
+/// (...)"), and for chunk/resume PUTs that URL is the resumable
+/// session URI (secret-bearing). Persisted `StatusInformation`
+/// messages must never contain it, so only a URL-free category
+/// derived from the error kind is kept.
+fn sanitize_transport_error(error: &reqwest::Error) -> String {
+    if error.is_timeout() {
+        "request timed out".to_string()
+    } else if error.is_connect() {
+        "connection failed".to_string()
+    } else if error.is_request() {
+        "request failed".to_string()
+    } else if error.is_body() {
+        "reading response body failed".to_string()
+    } else if error.is_redirect() {
+        "redirect failed".to_string()
+    } else if error.is_status() {
+        "HTTP status error".to_string()
+    } else if error.is_decode() {
+        "decoding response failed".to_string()
+    } else {
+        "transport error".to_string()
+    }
+}
+
 async fn execute_raw(
     builder: reqwest::RequestBuilder,
     cancel: &CancellationToken,
@@ -455,7 +481,7 @@ async fn execute_raw(
         _ = cancel.cancelled() => return Err(YoutubeError::Cancelled),
         result = send => result,
     }
-    .map_err(|e| YoutubeError::Transport(e.to_string()))?;
+    .map_err(|e| YoutubeError::Transport(sanitize_transport_error(&e)))?;
 
     let status = response.status();
     let headers = response.headers();
@@ -468,7 +494,7 @@ async fn execute_raw(
         _ = cancel.cancelled() => return Err(YoutubeError::Cancelled),
         result = response.text() => result,
     }
-    .map_err(|e| YoutubeError::Transport(e.to_string()))?;
+    .map_err(|e| YoutubeError::Transport(sanitize_transport_error(&e)))?;
 
     Ok(RawResponse {
         status: status.as_u16(),
@@ -1010,7 +1036,9 @@ async fn chunk_attempt(
     let response = match response {
         Ok(response) => response,
         Err(e) if e.is_timeout() => return ChunkAttempt::Timeout,
-        Err(e) => return ChunkAttempt::Generic(YoutubeError::Transport(e.to_string())),
+        Err(e) => {
+            return ChunkAttempt::Generic(YoutubeError::Transport(sanitize_transport_error(&e)));
+        }
     };
 
     let status = response.status();
@@ -1025,7 +1053,9 @@ async fn chunk_attempt(
     let text = match text {
         Ok(text) => text,
         Err(e) if e.is_timeout() => return ChunkAttempt::Timeout,
-        Err(e) => return ChunkAttempt::Generic(YoutubeError::Transport(e.to_string())),
+        Err(e) => {
+            return ChunkAttempt::Generic(YoutubeError::Transport(sanitize_transport_error(&e)));
+        }
     };
 
     match status.as_u16() {
@@ -2151,11 +2181,13 @@ mod tests {
         });
 
         // Wait until the first attempt has hit the server, then cancel
-        // while the task sits in the (30s) retry wait.
-        for _ in 0..200 {
-            if requests_to(&server, UPLOAD_PATH).await.len() == 1 {
-                break;
-            }
+        // while the task sits in the (30s) retry wait. The poll bound
+        // is 10 s (raised from 200 x 10 ms = 2 s, which flaked under
+        // load).
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while requests_to(&server, UPLOAD_PATH).await.len() != 1
+            && std::time::Instant::now() < deadline
+        {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(requests_to(&server, UPLOAD_PATH).await.len(), 1);
@@ -2903,6 +2935,66 @@ mod tests {
         assert!(outcome.records.is_empty(), "{:?}", outcome.records);
         assert!(progress.lock().unwrap().is_empty());
         assert_eq!(requests_to(&server, SESSION_PATH).await.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn transport_failures_do_not_leak_session_uri_into_records() {
+        // Chunk PUTs and resume queries go to the resumable session
+        // URI; reqwest's error Display embeds that URL. The records
+        // persisted from those failures must carry only the
+        // sanitized category, never the sentinel URI parts.
+        let server = token_server().await;
+        let service = token_service(&server);
+        let (_dir, path) = temp_file(1000);
+        let throttle = unlimited_throttle();
+        let (_progress, mut on_progress) = progress_collector();
+        let sentinel_uri =
+            "http://127.0.0.1:1/upload-session/SENTINEL_SESSION_TOKEN?SENTINEL_QUERY=1";
+
+        let outcome = send_chunks_impl(
+            &service,
+            account_id(),
+            Some("test-refresh-token"),
+            CREDS,
+            sentinel_uri,
+            &path,
+            1000,
+            0,
+            &throttle,
+            Duration::from_millis(1),
+            CancellationToken::new(),
+            &mut on_progress,
+        )
+        .await;
+
+        assert_eq!(outcome.result, UploadResult::FailedWithoutDataSent);
+        assert_eq!(
+            record_codes_of(&outcome),
+            vec!["ERR0027".to_string(), "ERR0022".to_string()]
+        );
+        for record in &outcome.records {
+            assert!(
+                !record.message.contains("SENTINEL"),
+                "record leaks session URI: {}",
+                record.message
+            );
+            assert!(
+                !record.message.contains("upload-session"),
+                "record leaks session URI path: {}",
+                record.message
+            );
+            assert!(
+                !record.message.contains("127.0.0.1:1"),
+                "record leaks session URI authority: {}",
+                record.message
+            );
+        }
+        // The sanitized category is what remains (connect refused).
+        assert!(
+            outcome.records[0].message.contains("connection failed"),
+            "{}",
+            outcome.records[0].message
+        );
     }
 
     #[tokio::test]

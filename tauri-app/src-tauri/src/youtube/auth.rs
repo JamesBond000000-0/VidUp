@@ -1124,6 +1124,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sign_in_token_endpoint_non_success_is_api_response() {
+        // The code-exchange branch (auth.rs non-success ->
+        // ApiResponse): pinned here on the wiremock side; the
+        // refresh-side equivalent is covered in token_cache.
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with(&dir, UserSettings::default(), vec![account(None, None)]);
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("bad authorization code"))
+            .mount(&server)
+            .await;
+        let service = AuthService::with_token_endpoint(format!("{}/token", server.uri()));
+        let opener = FakeOpener::new(FakeMode::Redirect);
+
+        let error = service
+            .sign_in_with_timeout(
+                &store,
+                guid(),
+                &opener,
+                CancellationToken::new(),
+                Duration::from_secs(30),
+            )
+            .await
+            .unwrap_err();
+
+        match error {
+            YoutubeError::ApiResponse(http) => {
+                assert_eq!(http.status, 400);
+                assert_eq!(http.body.as_deref(), Some("bad authorization code"));
+            }
+            other => panic!("expected ApiResponse, got {other:?}"),
+        }
+        assert_eq!(
+            store
+                .graph_snapshot()
+                .account_by_id(&guid())
+                .unwrap()
+                .refresh_token,
+            None
+        );
+        assert!(!dir.path().join("accountlist.json").exists());
+        assert_eq!(received_bodies(&server).await.len(), 1);
+    }
+
+    #[tokio::test]
     async fn sign_in_timeout_is_auth_error_and_releases_the_guard() {
         let dir = tempfile::tempdir().unwrap();
         let store = store_with(&dir, UserSettings::default(), vec![account(None, None)]);

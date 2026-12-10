@@ -3,6 +3,15 @@
 //! the C# class are not ported — the chunked sender in
 //! [`super::upload`] reads 1 MiB chunks itself).
 //!
+//! History accounting: the sender records chunk bytes when a chunk
+//! is *attempted* (after reading, before the PUT), so a resend
+//! after a failure or partial resync counts the same bytes twice
+//! in the ring. That double-count is intentional C# parity for the
+//! limiter (the C# stream likewise accounted attempted bytes), but
+//! it means the displayed current speed derived from this history
+//! is approximate and can overstate the server-confirmed rate
+//! after resends.
+//!
 //! Tests first (TDD): pure-logic tests for the 3-second window sums,
 //! the cap, zero-limit, and the 15-second speed stats.
 

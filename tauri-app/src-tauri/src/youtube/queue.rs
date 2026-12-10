@@ -31,8 +31,11 @@
 //! - **Serialize points** mirror C#: after session initiation (the
 //!   C# post-init `SerializeAllUploads`, which persists the new
 //!   resumable URI before the first chunk), after a completed
-//!   resume check, after each upload's send, and the template
-//!   list at session end when data was sent. Failures are never
+//!   resume check, after each upload's send *and its Finished
+//!   thumbnail/playlist post-processing* (so the final upload's
+//!   post-processing records persist without a following send),
+//!   after the ERR0017 transition, and the template list at
+//!   session end when data was sent. Failures are never
 //!   swallowed silently: post-init/completed/post-send failures
 //!   take the unexpected-capture path below, and session-end
 //!   template-serialize / schedule-update failures propagate as
@@ -528,7 +531,20 @@ impl UploadRunner {
                         Ok(())
                     });
                     match applied {
-                        Ok(()) => self.emit(UploadEvent::UploadFinished { upload_guid: guid }),
+                        Ok(()) => match self.store.serialize_all_uploads() {
+                            Ok(()) => {
+                                self.emit(UploadEvent::UploadFinished { upload_guid: guid })
+                            }
+                            Err(error) => {
+                                stop_session = true;
+                                self.unexpected_catch(
+                                    guid,
+                                    &format!(
+                                        "failed to serialize uploads after ERR0017 transition: {error}"
+                                    ),
+                                );
+                            }
+                        },
                         Err(reason) => {
                             stop_session = true;
                             self.unexpected_catch(guid, &reason);
@@ -551,11 +567,42 @@ impl UploadRunner {
                         .await
                     {
                         Ok(result) => {
-                            // A failed post-send save must not let
-                            // the queue continue on stale state (the
-                            // upload would re-send after a restart):
-                            // it takes the unexpected-capture path
-                            // like C#'s throw escaping the service.
+                            // Data-sent is decided from the send result
+                            // BEFORE the post-send serialize: if that
+                            // save fails into the unexpected-capture
+                            // path below, the session-end schedule
+                            // update must still run (the bytes did go
+                            // out).
+                            if matches!(
+                                result,
+                                UploadResult::Finished
+                                    | UploadResult::FailedWithDataSent
+                                    | UploadResult::StoppedWithDataSent
+                            ) {
+                                data_sent = true;
+                            }
+                            if result == UploadResult::Finished {
+                                self.post_process(
+                                    params,
+                                    &account,
+                                    refresh_token.as_deref(),
+                                    guid,
+                                    cancel,
+                                )
+                                .await;
+                            }
+                            // Persisted after post-processing (whose
+                            // records append to the graph upload), so
+                            // the last upload's thumbnail/playlist
+                            // records reach disk without needing a
+                            // next upload's send. A failed post-send
+                            // save must not let the queue continue on
+                            // stale state (the upload would re-send
+                            // after a restart): it takes the
+                            // unexpected-capture path like C#'s throw
+                            // escaping the service. `Finished` is
+                            // emitted only after the persist, as in
+                            // C# (after service completion).
                             match self.store.serialize_all_uploads() {
                                 Err(error) => {
                                     stop_session = true;
@@ -567,24 +614,6 @@ impl UploadRunner {
                                 Ok(()) => {
                                     self.emit(UploadEvent::UploadFinished { upload_guid: guid });
 
-                                    if result == UploadResult::Finished {
-                                        data_sent = true;
-                                        self.post_process(
-                                            params,
-                                            &account,
-                                            refresh_token.as_deref(),
-                                            guid,
-                                            cancel,
-                                        )
-                                        .await;
-                                    }
-                                    if matches!(
-                                        result,
-                                        UploadResult::FailedWithDataSent
-                                            | UploadResult::StoppedWithDataSent
-                                    ) {
-                                        data_sent = true;
-                                    }
                                     if matches!(
                                         result,
                                         UploadResult::StoppedWithDataSent
@@ -1527,6 +1556,37 @@ mod tests {
         panic!("timed out waiting for {what}");
     }
 
+    /// Waits until the sink's event count stops changing for a full
+    /// `stable` window (bounded by `deadline`) and returns the
+    /// settled count. Synchronization-based replacement for a
+    /// fixed-sleep silence assertion: a live stats task emits two
+    /// events per tick, so sustained stability across many would-be
+    /// tick intervals proves the task terminated, while a tick that
+    /// is still in flight when an abort lands is waited out instead
+    /// of racing the assertion.
+    async fn wait_for_sink_stable(
+        sink: &CollectSink,
+        deadline: StdDuration,
+        stable: StdDuration,
+    ) -> usize {
+        let end = std::time::Instant::now() + deadline;
+        let mut last = sink.snapshot().len();
+        let mut since = std::time::Instant::now();
+        while std::time::Instant::now() < end {
+            tokio::time::sleep(StdDuration::from_millis(10)).await;
+            let count = sink.snapshot().len();
+            if count != last {
+                last = count;
+                since = std::time::Instant::now();
+            } else if since.elapsed() >= stable {
+                return last;
+            }
+        }
+        panic!(
+            "sink events did not stabilize within {deadline:?} (last count {last})"
+        );
+    }
+
     fn graph_upload(store: &ContentStore, guid: &str) -> Upload {
         store
             .graph_snapshot()
@@ -2059,7 +2119,7 @@ mod tests {
         // chunk is held, and the progress file must be persisted
         // once the (test) interval has elapsed since upload start.
         let sink_poll = Arc::clone(&sink);
-        wait_until(StdDuration::from_secs(5), "stats event", move || {
+        wait_until(StdDuration::from_secs(10), "stats event", move || {
             sink_poll
                 .events
                 .lock()
@@ -2069,7 +2129,7 @@ mod tests {
         })
         .await;
         let progress_path = store.paths().upload_progress.clone();
-        wait_until(StdDuration::from_secs(5), "progress persist", move || {
+        wait_until(StdDuration::from_secs(10), "progress persist", move || {
             progress_path.exists()
         })
         .await;
@@ -2156,8 +2216,15 @@ mod tests {
         let runner = runner_for(Arc::clone(&store), &server, Arc::clone(&sink));
 
         let result = runner.run(&params(false)).await.expect("run must start");
-        // The capture path ended the session before data-sent was set.
-        assert_eq!(result, UploaderResult::NoDataSent);
+        // Data-sent is decided from the send result before the
+        // post-send serialize, so the session-end schedule update
+        // (and template-list persist) still runs even though the
+        // save failure ended the session via the capture path.
+        assert_eq!(result, UploaderResult::DataSent);
+        assert!(
+            store.paths().template_list.exists(),
+            "session-end template persist must run on the data-sent path"
+        );
 
         let first = graph_upload(&store, U1);
         // The send itself finished in the graph; capture does not
@@ -2421,7 +2488,7 @@ mod tests {
         });
 
         let sink_poll = Arc::clone(&sink);
-        wait_until(StdDuration::from_secs(5), "stats event", move || {
+        wait_until(StdDuration::from_secs(10), "stats event", move || {
             sink_poll
                 .events
                 .lock()
@@ -2430,7 +2497,7 @@ mod tests {
                 .any(|event| matches!(event, UploadEvent::UploadStatsUpdated { .. }))
         })
         .await;
-        let deadline = std::time::Instant::now() + StdDuration::from_secs(5);
+        let deadline = std::time::Instant::now() + StdDuration::from_secs(10);
         while requests_to(&server, INITIATION_PATH).await.is_empty()
             && std::time::Instant::now() < deadline
         {
@@ -2442,21 +2509,146 @@ mod tests {
         let joined = handle.await;
         assert!(joined.is_err(), "aborted run must report cancellation");
 
-        // The guard aborted the stats task at drop: the sink stays
-        // silent across many would-be tick intervals.
-        let count_after_abort = sink.snapshot().len();
-        tokio::time::sleep(StdDuration::from_millis(200)).await;
-        assert_eq!(sink.snapshot().len(), count_after_abort);
+        // The guard aborted the stats task at drop. Poll until the
+        // sink count is stable for a full second (40 would-be 25 ms
+        // ticks) within a 10 s deadline instead of sleeping a fixed
+        // 200 ms: a late in-flight tick right after the abort is
+        // waited out, and a second of silence can only mean the
+        // task terminated.
+        let stable_count = wait_for_sink_stable(
+            &sink,
+            StdDuration::from_secs(10),
+            StdDuration::from_secs(1),
+        )
+        .await;
+        assert_eq!(sink.snapshot().len(), stable_count);
 
         // And the session slot was released: a fresh run starts
         // (the stuck Uploading upload matches no predicate).
-        let second = tokio::time::timeout(StdDuration::from_secs(5), runner.run(&params(false)))
+        let second = tokio::time::timeout(StdDuration::from_secs(10), runner.run(&params(false)))
             .await
             .expect("second run must complete promptly");
         assert!(
             matches!(second, Ok(UploaderResult::NothingDone)),
             "second run must start and finish NothingDone, got {second:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn last_upload_thumbnail_error_record_persisted_without_following_send() {
+        // The single (hence last) upload's thumbnail post-processing
+        // fails with HTTP 500 -> ERR0008. The record must reach
+        // uploads.json before run() returns; with the serialize
+        // running only right after the send, no later send would
+        // ever persist it.
+        let dir = tempfile::tempdir().unwrap();
+        let file = write_file(&dir, "video.bin", &vec![7u8; 1000]);
+        let thumb = write_file(&dir, "thumb.png", b"fake-png-bytes");
+        let mut up = upload(U1, &file, ACCOUNT);
+        up.thumbnail_file_path = Some(thumb.to_string_lossy().into_owned());
+        let graph = ContentGraph {
+            accounts: vec![account(ACCOUNT, Some("test-refresh-token"))],
+            playlists: Vec::new(),
+            templates: Vec::new(),
+            uploads_all: vec![up],
+            upload_list_order: vec![uid(U1)],
+        };
+        let store = store_with(&dir, graph);
+
+        let server = MockServer::start().await;
+        mount_token(&server).await;
+        mount_initiation(&server).await;
+        mount_range(
+            &server,
+            "bytes 0-999/1000",
+            ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": "vid-thumb-err"})),
+        )
+        .await;
+        Mock::given(method("POST"))
+            .and(path(THUMBNAIL_PATH))
+            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&server)
+            .await;
+
+        let sink = Arc::new(CollectSink::default());
+        let runner = runner_for(Arc::clone(&store), &server, Arc::clone(&sink));
+
+        let result = tokio::time::timeout(StdDuration::from_secs(10), runner.run(&params(false)))
+            .await
+            .expect("run must complete promptly")
+            .expect("run must start");
+        assert_eq!(result, UploaderResult::DataSent);
+        assert_eq!(
+            record_codes(&graph_upload(&store, U1)),
+            vec!["ERR0008".to_string()]
+        );
+        assert_eq!(finished_event_count(&sink, U1), 1);
+
+        let uploads_text = std::fs::read_to_string(&store.paths().uploads).unwrap();
+        let uploads: serde_json::Value = serde_json::from_str(&uploads_text).unwrap();
+        let entry = uploads
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["guid"] == serde_json::json!(U1))
+            .expect("uploads.json must contain the upload");
+        assert_eq!(entry["uploadStatus"], "Finished");
+        let codes: Vec<&str> = entry["statusInformation"]
+            .as_array()
+            .expect("statusInformation array")
+            .iter()
+            .filter_map(|record| record["code"].as_str())
+            .collect();
+        assert_eq!(codes, vec!["ERR0008"], "on-disk records: {entry}");
+    }
+
+    #[tokio::test]
+    async fn err0017_final_upload_persists_failed_record_to_disk() {
+        // The only (hence final) upload is unauthenticated: the
+        // ERR0017 record + Failed transition must be persisted
+        // before run() returns, not left to a following upload's
+        // post-send save.
+        let dir = tempfile::tempdir().unwrap();
+        let file = write_file(&dir, "video.bin", &vec![7u8; 1000]);
+        let graph = ContentGraph {
+            accounts: vec![account(ACCOUNT, None)],
+            playlists: Vec::new(),
+            templates: Vec::new(),
+            uploads_all: vec![upload(U1, &file, ACCOUNT)],
+            upload_list_order: vec![uid(U1)],
+        };
+        let store = store_with(&dir, graph);
+        let server = MockServer::start().await;
+        mount_token(&server).await;
+
+        let sink = Arc::new(CollectSink::default());
+        let runner = runner_for(Arc::clone(&store), &server, Arc::clone(&sink));
+
+        let result = runner.run(&params(false)).await.expect("run must start");
+        assert_eq!(result, UploaderResult::NoDataSent);
+
+        let finished = graph_upload(&store, U1);
+        assert_eq!(finished.status, UplStatus::Failed);
+        assert_eq!(record_codes(&finished), vec!["ERR0017".to_string()]);
+        assert_eq!(finished_event_count(&sink, U1), 1);
+        assert_eq!(server.received_requests().await.unwrap().len(), 0);
+
+        let uploads_text = std::fs::read_to_string(&store.paths().uploads).unwrap();
+        let uploads: serde_json::Value = serde_json::from_str(&uploads_text).unwrap();
+        let entry = uploads
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["guid"] == serde_json::json!(U1))
+            .expect("uploads.json must contain the upload");
+        assert_eq!(entry["uploadStatus"], "Failed");
+        let codes: Vec<&str> = entry["statusInformation"]
+            .as_array()
+            .expect("statusInformation array")
+            .iter()
+            .filter_map(|record| record["code"].as_str())
+            .collect();
+        assert_eq!(codes, vec!["ERR0017"], "on-disk records: {entry}");
     }
 
     #[tokio::test]

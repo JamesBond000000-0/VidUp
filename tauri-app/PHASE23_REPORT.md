@@ -499,8 +499,11 @@ and listed as such (Task 6 `kind` privatization, done in Task 7).
 - Accept-error spin loop has no backoff (deadline still bounds it);
   `pkce_challenge` hashes UTF-8 vs C# ASCII (verifiers are ASCII-only in
   practice). Owner: hardening.
-- Token-endpoint non-success→`ApiResponse` branch and the code/state-null
-  branch lack direct tests (source-verified). Owner: hardening.
+- The code/state-null branch lacks a direct test (source-verified).
+  Token-endpoint non-success→`ApiResponse` is now pinned on both sides:
+  the refresh side (Task 5) and the code-exchange side (`auth.rs`
+  sign-in branch; wiremock test `sign_in_token_endpoint_non_success_is_api_response`
+  added in the final fix wave). Owner: hardening (code/state-null pin only).
 - From the Task 4 report (not ledger-tagged, carried here for completeness):
   `MissingRefreshToken` is realised as `YoutubeError::Auth` with C#’s exact
   message (no dedicated variant exists); HTTP reason phrases come from
@@ -670,11 +673,16 @@ for `TokenResponseParserTests.cs` points here instead of duplicating them):
   raw-GUID strictness outside the loader path; culture strings kept verbatim
   with no CultureInfo-list generation/validation; duplicate-JSON-key and
   lowercase `key`/`value` alias pinning.
-- **Domain/persistence hardening (Phase 1 §B–C, unchanged):** `ScheduleTime`
-  pub fields constructible invalidly; duplicated enum-member tables;
+- **Domain/persistence hardening (Phase 1 §B–C, unchanged except the two
+  items marked closed):** ~~`ScheduleTime` pub fields constructible
+  invalidly~~ — **closed**: fields are private with `hour()`/`minute()`/
+  `second()` getters and all constructions go through validated
+  `from_hms` (`9904bc3`); duplicated enum-member tables;
   numeric-string asymmetry; int-key parse errors; missing-key/truncate test
   pins; unchecked subtractions; frequency-0 and lifted-null coverage;
-  setter-family duplication; `normalize_after_load` idempotence guard;
+  setter-family duplication; ~~`normalize_after_load` idempotence guard~~
+  — **closed**: guarded entry plus double-call test (`9904bc3`, re-verified
+  in the final fix wave);
   `publish_at`/`visibility` not stamping `last_modified`; placeholder-edge
   tests; `.`/`..` path comparison; `add_files` acknowledgement semantics;
   `is_blank` triplication; `uploadprogress` `.bak` residue; `with_graph_mut`
