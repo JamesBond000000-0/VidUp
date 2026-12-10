@@ -827,12 +827,50 @@ svg {
 }
 
 .auto-set-indicator {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   width: 24px;
   height: 24px;
   color: var(--color-text-muted);
+}
+
+/* Message reveal for the auto-set indicator: visible on hover and
+   on keyboard focus, so the text is never pointer-only (Task 9
+   fix round 1). The span itself carries the aria-label; this text
+   is the sighted equivalent. */
+.auto-set-indicator-text {
+  position: absolute;
+  bottom: calc(100% + var(--space-2));
+  inset-inline-end: 0;
+  z-index: 40;
+  width: max-content;
+  max-width: 260px;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-border-default);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-surface);
+  box-shadow: var(--shadow-toast);
+  color: var(--color-text-primary);
+  font-size: var(--text-xs);
+  line-height: 1.4;
+  text-align: start;
+  pointer-events: none;
+  opacity: 0;
+  transition-property: opacity;
+  transition-duration: 150ms;
+  transition-timing-function: ease-out;
+}
+
+.auto-set-indicator:focus-visible .auto-set-indicator-text {
+  opacity: 1;
+}
+
+@media (hover: hover) {
+  .auto-set-indicator:hover .auto-set-indicator-text {
+    opacity: 1;
+  }
 }
 
 .auto-set-indicator-active {

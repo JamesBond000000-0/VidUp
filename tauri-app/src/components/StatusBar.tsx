@@ -200,7 +200,7 @@ export function StatusBar(props: StatusBarProps) {
     .map((account: AccountView) => ({ value: account.guid, label: account.name }));
 
   return (
-    <footer className="statusbar" aria-label="Status bar">
+    <footer className="statusbar" aria-label="Status bar" data-drawer-background>
       <div className="statusbar-row statusbar-row-controls">
         <span className="status-item">
           <span className="status-label">App Status:</span>
@@ -283,13 +283,20 @@ export function StatusBar(props: StatusBarProps) {
 
         <MaxUploadKbpsField networkPackageSizeInBytes={props.networkPackageSizeInBytes} onError={props.onError} />
 
+        {/* Keyboard-reachable (focus round 1): the indicator is a
+            tab stop with the global focus ring, and the message
+            reveals visibly on hover/focus (`.auto-set-indicator-text`)
+            instead of living only in a mouse-hover `title`. */}
         <span
           role="img"
+          tabIndex={0}
           className={props.autoSettingPlaylists ? "auto-set-indicator auto-set-indicator-active" : "auto-set-indicator"}
-          title={props.autoSettingPlaylistsMessage}
           aria-label={`Auto-setting playlists indicator: ${props.autoSettingPlaylistsMessage}`}
         >
           <ListChecks aria-hidden="true" strokeWidth={1.5} size={16} />
+          <span className="auto-set-indicator-text" aria-hidden="true">
+            {props.autoSettingPlaylistsMessage}
+          </span>
         </span>
       </div>
 

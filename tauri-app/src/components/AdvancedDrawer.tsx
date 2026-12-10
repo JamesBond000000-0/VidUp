@@ -136,16 +136,90 @@ export function AdvancedDrawer({
 
   const closeRef = useRef<HTMLButtonElement>(null);
 
+  // At the overlay breakpoint (<=720px, where `.drawer` is
+  // `position: fixed`) the drawer is modal: everything behind it is
+  // `inert` while open so Tab can only land inside the drawer
+  // (Task 9 fix round 1). Desktop keeps the side-by-side layout
+  // non-inert. Declared before the focus effect so inert is applied
+  // before focus moves into the drawer.
+  useEffect(() => {
+    if (!open) return;
+    const query = window.matchMedia("(max-width: 720px)");
+    const applied: HTMLElement[] = [];
+    function applyInert() {
+      if (query.matches) {
+        document.querySelectorAll<HTMLElement>("[data-drawer-background]").forEach((element) => {
+          if (!element.inert) applied.push(element);
+          element.inert = true;
+        });
+      } else {
+        applied.forEach((element) => {
+          element.inert = false;
+        });
+        applied.length = 0;
+      }
+    }
+    applyInert();
+    query.addEventListener("change", applyInert);
+    return () => {
+      query.removeEventListener("change", applyInert);
+      applied.forEach((element) => {
+        element.inert = false;
+      });
+    };
+  }, [open]);
+
   // The drawer mounts only while open: move focus into it on open
   // (measured: focus previously stayed on <body>) and return focus
-  // to the ribbon toggle when closed from inside the drawer.
+  // when closed from inside the drawer.
   useEffect(() => {
     if (open) closeRef.current?.focus();
   }, [open]);
 
+  const drawerRef = useRef<HTMLElement>(null);
+
+  // Strict Tab cycle inside the overlay drawer at <=720px: inert
+  // alone still lets sequential focus wrap through <body> once per
+  // cycle (measured). Desktop (side-by-side) is untouched, and an
+  // open ConfirmDialog traps Tab itself.
+  useEffect(() => {
+    if (!open) return;
+    function onTab(event: KeyboardEvent) {
+      if (event.key !== "Tab" || confirm !== null) return;
+      if (!window.matchMedia("(max-width: 720px)").matches) return;
+      const root = drawerRef.current;
+      if (!root) return;
+      const focusables = [...root.querySelectorAll<HTMLElement>(
+        'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
+      )].filter((element) => element.offsetParent !== null || element === document.activeElement);
+      if (focusables.length === 0) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+      if (event.shiftKey && (active === first || !root.contains(active))) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && (active === last || !root.contains(active))) {
+        event.preventDefault();
+        first.focus();
+      }
+    }
+    document.addEventListener("keydown", onTab);
+    return () => document.removeEventListener("keydown", onTab);
+  }, [open, confirm]);
+
   function handleClose() {
     onClose();
-    document.getElementById("ribbon-advanced-options")?.focus();
+    // Defer until the drawer has unmounted and any overlay inert
+    // has been removed — focusing into an inert subtree is a no-op.
+    // The ribbon toggle exists only on the Upload tab (the drawer
+    // persists across tabs), so fall back to the active tab rather
+    // than dropping focus to <body>.
+    window.setTimeout(() => {
+      const toggle = document.getElementById("ribbon-advanced-options");
+      const activeTab = document.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
+      (toggle ?? activeTab)?.focus();
+    }, 0);
   }
 
   useEffect(() => {
@@ -233,7 +307,7 @@ export function AdvancedDrawer({
 
   return (
     <>
-      <aside className="drawer" aria-label="Advanced options">
+      <aside ref={drawerRef} className="drawer" aria-label="Advanced options">
         <div className="drawer-header">
           <h2 className="drawer-title">Advanced</h2>
           <button type="button" ref={closeRef} className="icon-btn" aria-label="Close advanced menu" title="Close advanced menu." onClick={handleClose}>

@@ -162,7 +162,7 @@ export function Ribbon(props: RibbonProps) {
   }
 
   return (
-    <div className="ribbon-shell">
+    <div className="ribbon-shell" data-drawer-background>
       <div className="tablist-wrap">
         <div role="tablist" aria-label="Main sections" className="tablist">
           {MAIN_TABS.map((tab, index) => {

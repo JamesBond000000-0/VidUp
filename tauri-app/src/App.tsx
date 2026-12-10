@@ -764,11 +764,11 @@ export default function App() {
 
   return (
     <div className="app">
-      <a className="skip-link" href="#main">
+      <a className="skip-link" href="#main" data-drawer-background>
         Skip to content
       </a>
 
-      <header className="app-header">
+      <header className="app-header" data-drawer-background>
         <h1 className="app-title">{APP_TITLE}</h1>
       </header>
 
@@ -825,7 +825,7 @@ export default function App() {
           />
         ) : null}
 
-        <main id="main" className="app-main" data-loaded={loaded} tabIndex={-1}>
+        <main id="main" className="app-main" data-loaded={loaded} tabIndex={-1} data-drawer-background>
           {/* Each tab's `aria-controls` (Ribbon) targets this section;
               only the active tab's panel is mounted (automatic
               activation), replaced by the real screens in Tasks 7-8. */}
