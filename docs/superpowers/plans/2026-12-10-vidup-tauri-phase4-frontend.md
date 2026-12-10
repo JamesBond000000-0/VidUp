@@ -21,6 +21,7 @@
 - **Save-trigger mapping (binding):** upload/template field edits → debounced schedule saves (template/account changes also schedule template list); settings edits, window bounds, account name, playlist title → immediate serialize; discrete structural ops (add/delete/reorder/bulk) → synchronous saves per the research table in the plan's task specs; app exit flushes pending debounced saves (`stop()` on the store during window close — wire via Tauri `ExitRequested`/close handler, falling back to flush-on-drop only if the event API proves awkward, documented).
 - **Validation mirrors the card only where C# had it:** title/description/tags `<`/`>` rejection and the 100/5000/500 character counters with over-limit reddening live on upload cards (not on template fields, matching C# asymmetry). File-size limit uses the injected/metadata length server-side via the existing `*_with_length` domain setters.
 - Upload progress semantics are server-confirmed offsets (Phase 2+3 deviation); the UI must not present throttle-recorded positions as sent bytes.
+- **UI polish skills (jakubkrehel/skills, installed globally):** frontend tasks must load and follow `better-ui` (concentric radii, shadow-vs-border treatment, image outlines, hover media queries, overscroll containment, `currentColor` icons), `better-colors` (semantic tokens + contrast), `better-typography` (type scale, tabular numbers for counters/stats), `better-layout`, `better-accessibility`, `better-motion` (respect `prefers-reduced-motion`), and `better-writing` (copy/tooltips/errors) as applicable per task. A dedicated polish/review pass is Task 9 using `better-interface` orchestration. Do not use the `upskill`/`viewport-audit` skills (flagged high-risk by the installer audit).
 - Dialogs beyond Confirm (new template/copy/new playlist/new account/schedule editor/display schedule) are Phase 5. Phase 4 provides the Confirm dialog component, toast/error surface, and file/folder pickers. About/Donate are simple static dialogs included in the shell task (they were counted in the shell's VIDUP tab).
 
 ## Review Focus
@@ -47,7 +48,8 @@ Frontend (`tauri-app/src/`):
 - `types.ts` — frontend DTO types mirroring `dto.rs`.
 - `components/StatusBar.tsx`, `components/Ribbon.tsx` (per-tab toolbars), `components/AdvancedDrawer.tsx`, `components/ConfirmDialog.tsx`, `components/Toast.tsx`, `components/PathField.tsx`, `components/Selectors.tsx` (account/template/playlist/language/category/visibility combos), `components/CharCounter.tsx`.
 - `screens/UploadScreen.tsx` (+ `UploadCard.tsx`, `UploadList.tsx`), `screens/TemplateScreen.tsx`, `screens/PlaylistScreen.tsx`, `screens/SettingsScreen.tsx`.
-- `styles.css` — design system (modern redesign per design §6.1: info architecture preserved, visuals renewed; dark-mode-ready CSS variables).
+- `styles.css` — design system built on semantic tokens (better-colors/better-typography rules: type scale, tabular nums for counters/stats, contrast-checked tokens; modern redesign per design §6.1: info architecture preserved, visuals renewed; dark-mode-ready CSS variables).
+- Icons: `lucide-react` (single icon library, `currentColor`, stroke weight matched to adjacent text per better-ui).
 - State: React `useState`/`useReducer` in App + screen-local state; no external store library (keep bundle light).
 
 ---
@@ -145,7 +147,7 @@ Frontend (`tauri-app/src/`):
 - Consumes: Task 2/3/5 commands + events. Produces the shell: 5 tabs with per-tab ribbons (VIDUP tab: About/Donate buttons opening simple static dialogs), left drawer with the 4 expanders wired to bulk commands (confirmations via ConfirmDialog per C# rules: reset-status/reset-attribute always confirm; delete-side confirms only when `status != Finished` or `status == All`; recalculate no confirm), status bar (AppStatus from session events, account filter select, post-upload action select + postpone toggle/process-name (process name persisted via update_settings patch; action/postpone are session state only), max-upload kbps input (500ms debounce, clamps mirrored), autoset-playlists indicator placeholder tied to `auto-setting-playlists-changed` event reserved for Phase 6 — ribbon toggle for AutoSetPlaylists persists setting via update_settings but the timer itself is Phase 6; manual `run_auto_set_playlists` command is Phase 6 too — in Phase 4 the PLAYLISTS ribbon shows the toggle bound to settings and the Set Playlists button disabled with a "Phase 6" tooltip? **Decision:** implement manual run in Task 8 if time-boxed there; otherwise button present but wired in Task 8 — do not ship a dead button claiming function), stats line from `upload:stats-updated` (7 items, "n/a" when idle except totals computed from loaded state), title = product + version from initial state?, window drag-drop for files anywhere on the shell (Tauri drag-drop event → add_files command), ConfirmDialog + Toast/error surface, PathField (display + clear + browse via dialog plugin), Selectors (account/template/playlist/language/category/visibility with account-scoped filtering and dummy All/None handling per screen), CharCounter (100/5000/500 limits, tag count rule incl. quoted-space +2, red over limit).
 
 - [ ] **Step 1: Write failing tests** — frontend has no test runner today; add vitest? **Decision:** skip introducing a frontend test framework in this phase; verification = `npm run build` (tsc strict) + a manual launch checklist recorded in the report (launch built app via `npm run tauri dev`? dev server + webview on this machine may work — attempt and record). Component logic that is pure (counters, filter derivation, clamp) gets unit coverage by extracting to `src/logic.ts` with plain node-run assertions? Keep scope honest: add `logic.ts` pure helpers + a small `node --experimental-strip-types`? Simpler: no new test infra; rely on tsc + manual checklist + Rust-side tests. Document this tradeoff in the report.
-- [ ] **Step 2: Implement shell.**
+- [ ] **Step 2: Implement shell.** Apply the better-ui/better-colors/better-typography rules from the start: concentric border-radius (outer = inner + padding), shadow rings with transparent border fallback for forced-colors mode, `overscroll-behavior: contain` on drawer/dialog/list scroll containers, hover styles only under `@media (hover: hover)`, lucide icons via `currentColor` only, semantic color tokens with checked contrast, tabular numbers for stats/counters, visible focus rings and accessible names on icon-only buttons, drawer/expander transitions honoring `prefers-reduced-motion`.
 - [ ] **Step 3: `npm run build` green; attempt dev launch and record outcome honestly.**
 - [ ] **Step 4: Commit** — `feat(tauri): add app shell, status bar, drawer, and dialogs base`
 
@@ -175,7 +177,22 @@ Frontend (`tauri-app/src/`):
 - [ ] **Step 2: Manual launch check** each screen basic interactions (recorded).
 - [ ] **Step 3: Commit** — `feat(tauri): add template, playlist, and settings screens`
 
-### Task 9: Phase 4 report and coverage update
+### Task 9: UI polish and interface review pass (better-ui / better-interface)
+
+**Files:**
+- Modify: `tauri-app/src/styles.css`, `tauri-app/src/components/**`, `tauri-app/src/screens/**` (polish fixes only)
+- Create: findings recorded in `tauri-app/PHASE4_REPORT.md` inputs (Task 10 writes the report; this task records its findings into the task report file for Task 10 to roll up)
+
+**Interfaces:**
+- Consumes: Tasks 6–8 screens as built.
+- Produces: a `better-interface` orchestration review (all seven better-* domains, ranked HIGH/MEDIUM/LOW, evidence-based with file:line and rendered-state checks where possible via dev launch screenshots) and fixes applied for HIGH/MEDIUM findings, with LOW fixes at implementer discretion. Escalation triggers from better-interface (no accessible name, no visible focus, pointer-only reachability, reduced-motion violations, 320px/200% clipping, contrast failures, color-only state, unconfirmed destructive actions, truncated content without recovery path, undiscoverable disclosure, errors naming no recovery, semantic color misuse, motion-only state) are must-fix. Apply better-ui exact values (concentric radii, shadow recipes, image outlines, icon stroke/currentColor, hover media, overscroll containment) across surfaces.
+
+- [ ] **Step 1: Run the better-interface review** over all four screens + shell (load better-accessibility, better-layout, better-writing, better-typography, better-colors, better-ui, better-motion in that order; mark any domain Not reviewed with reason instead of guessing). Capture rendered evidence via dev launch screenshots for each screen where feasible.
+- [ ] **Step 2: Fix HIGH and MEDIUM findings** in the screens/styles (prefer deletion/native-element/token fixes per better-interface's cheaper-fix ladder); re-check each fix in the rendered app.
+- [ ] **Step 3: `npm run build` green; record before/after notes + remaining LOW findings in the task report.**
+- [ ] **Step 4: Commit** — `feat(tauri): polish UI surfaces and fix interface review findings`
+
+### Task 10: Phase 4 report and coverage update
 
 **Files:**
 - Create: `tauri-app/PHASE4_REPORT.md`
