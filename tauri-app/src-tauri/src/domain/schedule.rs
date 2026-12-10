@@ -38,7 +38,7 @@ pub enum ScheduleError {
 }
 
 /// .NET `DateTime.MinValue` as a naive value (`0001-01-01T00:00:00`).
-fn dotnet_min_naive() -> NaiveDateTime {
+pub(crate) fn dotnet_min_naive() -> NaiveDateTime {
     NaiveDate::from_ymd_opt(1, 1, 1)
         .expect("year 1 is a valid chrono date")
         .and_hms_opt(0, 0, 0)
