@@ -44,7 +44,8 @@ use uuid::Uuid;
 
 /// Monotonic reserialize latches (C# `ReSerialize`): the `mark_*`
 /// methods only ever set their flag to `true`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ReserializeFlags {
     pub all_uploads: bool,
     pub upload_list: bool,
