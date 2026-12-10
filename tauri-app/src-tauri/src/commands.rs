@@ -2452,6 +2452,32 @@ pub async fn add_playlists(
     add_playlists_impl(state.inner(), account_id, ids).await
 }
 
+// ---------------------------------------------------------------------------
+// Image rendering (Task 4)
+// ---------------------------------------------------------------------------
+
+/// Resolves and renders a banner image (see `image_render`): GUID targets
+/// never fail and fall back to the bundled default image; path targets are
+/// guarded (png/jpg/jpeg, existing file, <= 32 MiB) and guard failures are
+/// errors. The wire carries raw bytes only; every result is encoded PNG.
+pub fn get_render_image_impl(
+    state: &AppState,
+    target: crate::image_render::ImageTarget,
+) -> Result<crate::image_render::RenderedImage, String> {
+    let graph = state.store.graph_snapshot();
+    crate::image_render::render_for_target(&graph, &state.image_cache, target)
+}
+
+/// `get_render_image` command: raw PNG bytes via `tauri::ipc::Response`.
+#[tauri::command]
+pub fn get_render_image(
+    state: tauri::State<AppState>,
+    target: crate::image_render::ImageTarget,
+) -> Result<tauri::ipc::Response, String> {
+    get_render_image_impl(state.inner(), target)
+        .map(|rendered| tauri::ipc::Response::new(rendered.bytes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2499,6 +2525,7 @@ mod tests {
                 backup_recovered_files: Vec::new(),
             },
             token_service: Arc::new(TokenService::new()),
+            image_cache: crate::image_render::new_image_cache(),
         }
     }
 
@@ -3108,6 +3135,7 @@ mod task3_tests {
                 backup_recovered_files: Vec::new(),
             },
             token_service: Arc::new(TokenService::new()),
+            image_cache: crate::image_render::new_image_cache(),
         }
     }
 
@@ -4324,5 +4352,42 @@ mod task3_tests {
         .unwrap();
         assert!(!disabled.use_publish_at_schedule);
         assert_eq!(disabled.visibility, Visibility::Public);
+    }
+
+    #[test]
+    fn get_render_image_impl_resolves_template_banner_through_app_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let image_path = tmp.path().join("banner.png");
+        let buffer = image::RgbImage::from_fn(2000, 1000, |x, y| {
+            image::Rgb([(x % 251) as u8, (y % 241) as u8, 10])
+        });
+        image::DynamicImage::ImageRgb8(buffer)
+            .save_with_format(&image_path, image::ImageFormat::Png)
+            .unwrap();
+        let template_guid = Uuid::new_v4();
+        let mut graph = state.store.graph_snapshot();
+        let mut banner_template = template(template_guid, None);
+        banner_template.image_file_path = Some(image_path.to_string_lossy().into_owned());
+        graph.templates.push(banner_template);
+        state.store.replace_graph(graph);
+
+        let rendered = get_render_image_impl(
+            &state,
+            crate::image_render::ImageTarget::Entity(crate::image_render::EntityTarget {
+                kind: crate::image_render::EntityKind::Template,
+                guid: template_guid,
+            }),
+        )
+        .unwrap();
+        assert_eq!(rendered.mime, crate::image_render::PNG_MIME);
+        assert_eq!(
+            image::guess_format(&rendered.bytes).unwrap(),
+            image::ImageFormat::Png
+        );
+        assert_eq!(
+            image::load_from_memory(&rendered.bytes).unwrap().width(),
+            crate::image_render::RENDER_WIDTH
+        );
     }
 }

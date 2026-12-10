@@ -2,6 +2,7 @@ pub mod commands;
 pub mod cultures;
 pub mod domain;
 pub mod dto;
+pub mod image_render;
 pub mod os_windows;
 pub mod persistence;
 pub mod tracer;
@@ -40,6 +41,8 @@ pub struct AppState {
     pub tracer: Arc<Tracer>,
     pub load_outcome: LoadOutcomeSummary,
     pub token_service: Arc<TokenService>,
+    /// Rendered banner cache shared by `get_render_image` calls.
+    pub image_cache: crate::image_render::ImageCache,
 }
 
 /// Resolves the data directory the C# way: `appsettings.json`
@@ -123,6 +126,7 @@ pub fn run() {
                 tracer,
                 load_outcome: summary,
                 token_service: Arc::new(TokenService::new()),
+                image_cache: crate::image_render::new_image_cache(),
             });
             Ok(())
         })
@@ -156,6 +160,7 @@ pub fn run() {
             commands::delete_playlist,
             commands::fetch_youtube_playlists,
             commands::add_playlists,
+            commands::get_render_image,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
