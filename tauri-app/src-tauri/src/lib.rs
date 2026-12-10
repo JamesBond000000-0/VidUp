@@ -100,14 +100,6 @@ fn reserialize_repaired_files(store: &ContentStore, flags: &ReserializeFlags, tr
     }
 }
 
-// Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-// Scaffold demo kept registered (and still called by the template
-// App.tsx) until Task 6 replaces the frontend shell.
-#[tauri::command]
-fn greet(name: &str) -> String {
-    format!("Hello, {}! You've been greeted from Rust!", name)
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -167,7 +159,6 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            greet,
             commands::get_initial_state,
             commands::get_settings,
             commands::update_settings,
