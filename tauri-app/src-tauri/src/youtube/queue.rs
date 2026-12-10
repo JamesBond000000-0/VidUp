@@ -12,9 +12,12 @@
 //! Binding semantics / documented deviations from C#:
 //!
 //! - **Session token:** [`UploadRunner::run`] installs a fresh
-//!   [`CancellationToken`] per session and clears it at session
-//!   end; [`UploadRunner::stop`] cancels only the current one
-//!   (C# BUG-09). A second concurrent `run` is rejected with
+//!   [`CancellationToken`] per session under an RAII
+//!   `SessionGuard`; [`UploadRunner::stop`] cancels only the
+//!   current one (C# BUG-09). The guard releases the slot
+//!   (identity-checked by session id) and aborts the stats task on
+//!   normal completion, panic unwind, and future drop/abort alike.
+//!   A second concurrent `run` is rejected with
 //!   [`UploadRunnerError::AlreadyRunning`] (C# had no guard; the
 //!   Phase 4 command layer is expected to serialize sessions, and
 //!   rejecting is safer than orphaning a session's token).
@@ -27,19 +30,25 @@
 //!   while `Failed` keeps them.
 //! - **Serialize points** mirror C#: after session initiation (the
 //!   C# post-init `SerializeAllUploads`, which persists the new
-//!   resumable URI before the first chunk), after each upload's
-//!   send (success, failure, and best-effort in the unexpected
-//!   path), and the template list at session end when data was
-//!   sent. Serialize errors are swallowed (logged nowhere, like
-//!   the store's own `schedule_*` policy) instead of escaping like
-//!   C# throws — documented deviation.
+//!   resumable URI before the first chunk), after a completed
+//!   resume check, after each upload's send, and the template
+//!   list at session end when data was sent. Failures are never
+//!   swallowed silently: post-init/completed/post-send failures
+//!   take the unexpected-capture path below, and session-end
+//!   template-serialize / schedule-update failures propagate as
+//!   [`UploadRunnerError::PersistFailed`] /
+//!   [`UploadRunnerError::ScheduleFailed`]. The only remaining
+//!   swallows are C#'s own: the capture path's best-effort save
+//!   and the stats tick's progress persist.
 //! - **Unexpected errors** (upload/account vanished from the
-//!   graph, file metadata unreadable after the exists check) end
-//!   the session like C#'s `Uploader` catch: mark `Failed` only
-//!   if still `Uploading`, best-effort serialize, `Finished`
-//!   event, stop. No ERR0028 record is added here: in C# that
-//!   record came from the *service's* catch, whose failure modes
-//!   are all typed values in this port.
+//!   graph, file metadata unreadable after the exists check, a
+//!   serialize failure, or a verification-rejected status
+//!   transition) end the session like C#'s `Uploader` catch plus
+//!   the upload service catch's ERR0028 record (with the reason):
+//!   append ERR0028, mark `Failed` only if still `Uploading`
+//!   (direct assignment — capture is the last resort and must not
+//!   fail on the setter gate), best-effort serialize, `Finished`
+//!   event, stop.
 //! - **Stats thread** replaces the C# `System.Threading.Timer`:
 //!   a spawned task ticking every 2 s (immediate first tick), each
 //!   tick refreshing the graph's `bytes_sent` from the
@@ -55,8 +64,9 @@
 //!   `Template::set_schedule_progress_with_now` with the real
 //!   clock over the template's finished uploads passing the C#
 //!   pre-filter (see the domain method's docs); schedule errors
-//!   are ignored after partial advances persist (C# propagated
-//!   them out of `UploadAsync` — documented deviation).
+//!   propagate as [`UploadRunnerError::ScheduleFailed`] after any
+//!   partial advances persist, like C#'s throw out of
+//!   `UploadAsync`.
 //! - **Account snapshot:** each upload's account (refresh token
 //!   selection via the session's custom-credentials flag) is read
 //!   once at upload start; C# re-read it per request. Credentials
@@ -64,7 +74,7 @@
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -74,10 +84,13 @@ use uuid::Uuid;
 
 use crate::domain::YoutubeAccount;
 use crate::domain::enums::{StatusInformationType, UplStatus};
+use crate::domain::schedule::ScheduleError;
 use crate::domain::status_information::StatusInformation;
 use crate::domain::upload::Upload;
+use crate::persistence::PersistenceError;
 use crate::persistence::raw::progress::UploadProgressRaw;
 use crate::persistence::{ContentGraph, ContentStore};
+use crate::youtube::error::YoutubeError;
 use crate::youtube::stats::{UploadStatView, UploadStats, UploadStatsSnapshot};
 use crate::youtube::throttle::Throttle;
 use crate::youtube::thumbnail::ThumbnailData;
@@ -101,11 +114,19 @@ pub enum UploaderResult {
     DataSent,
 }
 
-/// Errors returned before a session starts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+/// Errors returned by a session run: starting a second concurrent
+/// session, failing to persist the template list at session end,
+/// or failing a schedule update. Per-upload save failures do not
+/// surface here — they take the unexpected-capture path inside the
+/// loop (ERR0028 + session end) instead.
+#[derive(Debug, thiserror::Error)]
 pub enum UploadRunnerError {
     #[error("an upload session is already running")]
     AlreadyRunning,
+    #[error("failed to persist the template list at session end: {0}")]
+    PersistFailed(#[from] PersistenceError),
+    #[error("failed to update a template schedule: {0}")]
+    ScheduleFailed(#[from] ScheduleError),
 }
 
 /// One runner event, mirroring the C# `Uploader` events. Phase 4
@@ -180,8 +201,61 @@ pub struct UploadRunner {
     throttle: Arc<Throttle>,
     sink: Arc<dyn UploadEventSink>,
     endpoints: UploadEndpoints,
-    session_token: Mutex<Option<CancellationToken>>,
+    /// `(session id, token)` of the running session; shared with
+    /// the RAII session guard, whose id check lets it release only
+    /// its own slot.
+    session_token: Arc<Mutex<Option<(u64, CancellationToken)>>>,
+    session_counter: AtomicU64,
     upload_stopped: AtomicBool,
+}
+
+/// RAII session guard: owns the session-slot identity and the
+/// stats-task handle slot. Dropping it — on normal completion,
+/// panic unwind, or the `run()` future being dropped/aborted —
+/// releases the session slot only if it still holds this session's
+/// id and aborts the stats task if it is still registered. The
+/// normal path takes the handle back out for an awaited drain;
+/// whatever remains in the slot at drop is aborted here.
+struct SessionGuard {
+    slot: Arc<Mutex<Option<(u64, CancellationToken)>>>,
+    id: u64,
+    stats_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+}
+
+impl SessionGuard {
+    fn set_stats_handle(&self, handle: tokio::task::JoinHandle<()>) {
+        *self
+            .stats_handle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
+    }
+
+    fn take_stats_handle(&self) -> Option<tokio::task::JoinHandle<()>> {
+        self.stats_handle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        // Identity-checked release: a newer session's slot (only
+        // possible if this guard somehow outlived a takeover) is
+        // never cleared by a stale guard.
+        {
+            let mut slot = self
+                .slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if slot.as_ref().map(|(id, _)| *id) == Some(self.id) {
+                *slot = None;
+            }
+        }
+        if let Some(handle) = self.take_stats_handle() {
+            handle.abort();
+        }
+    }
 }
 
 impl UploadRunner {
@@ -213,7 +287,8 @@ impl UploadRunner {
             throttle,
             sink,
             endpoints,
-            session_token: Mutex::new(None),
+            session_token: Arc::new(Mutex::new(None)),
+            session_counter: AtomicU64::new(0),
             upload_stopped: AtomicBool::new(false),
         }
     }
@@ -231,10 +306,37 @@ impl UploadRunner {
             .session_token
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
+            .as_ref()
+            .map(|(_, token)| token.clone());
         if let Some(token) = token {
             token.cancel();
         }
+    }
+
+    /// Claims the session slot with a fresh token (BUG-09 baseline
+    /// reset), returning the cancel token plus the RAII guard that
+    /// releases it. `AlreadyRunning` when a session holds the slot.
+    fn acquire_session(&self) -> Result<(SessionGuard, CancellationToken), UploadRunnerError> {
+        let mut slot = self
+            .session_token
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.is_some() {
+            return Err(UploadRunnerError::AlreadyRunning);
+        }
+        let id = self.session_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let token = CancellationToken::new();
+        *slot = Some((id, token.clone()));
+        drop(slot);
+        self.upload_stopped.store(false, Ordering::SeqCst);
+        Ok((
+            SessionGuard {
+                slot: Arc::clone(&self.session_token),
+                id,
+                stats_handle: Arc::new(Mutex::new(None)),
+            },
+            token,
+        ))
     }
 
     /// C# `UploadStopped`: whether the last session ended via stop.
@@ -258,34 +360,12 @@ impl UploadRunner {
         stats_interval: Duration,
         progress_interval: Duration,
     ) -> Result<UploaderResult, UploadRunnerError> {
-        // Fresh token per session (BUG-09); a concurrent session is
-        // rejected rather than orphaning the running one's token.
-        let cancel = {
-            let mut slot = self
-                .session_token
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if slot.is_some() {
-                return Err(UploadRunnerError::AlreadyRunning);
-            }
-            let token = CancellationToken::new();
-            *slot = Some(token.clone());
-            token
-        };
-        self.upload_stopped.store(false, Ordering::SeqCst);
-
-        let result = self
-            .run_session(params, &cancel, stats_interval, progress_interval)
-            .await;
-
-        {
-            let mut slot = self
-                .session_token
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *slot = None;
-        }
-        result
+        // Fresh token per session (BUG-09) under the RAII guard:
+        // the slot release and stats-task abort run on normal
+        // completion, panic unwind, and future drop alike.
+        let (guard, cancel) = self.acquire_session()?;
+        self.run_session(params, &guard, &cancel, stats_interval, progress_interval)
+            .await
     }
 
     /// C# `UploadAsync` body (the predicates, loop, quota/stop
@@ -293,6 +373,7 @@ impl UploadRunner {
     async fn run_session(
         &self,
         params: &UploadSessionParams,
+        guard: &SessionGuard,
         cancel: &CancellationToken,
         stats_interval: Duration,
         progress_interval: Duration,
@@ -349,6 +430,10 @@ impl UploadRunner {
                 }
             })
         };
+        // Registered with the guard so a dropped/aborted run
+        // future still aborts the task; the normal path takes it
+        // back out below for an awaited drain.
+        guard.set_stats_handle(stats_handle);
 
         let mut uploads_of_session: Vec<Uuid> = Vec::new();
         let mut data_sent = false;
@@ -360,22 +445,35 @@ impl UploadRunner {
 
             let file_length = file_length_of(&snapshot.file_path);
             let now = now_local();
-            let upload_now = self.store.with_graph_mut(|graph| {
-                graph
-                    .uploads_all
-                    .iter_mut()
-                    .find(|upload| upload.guid == guid)
-                    .map(|upload| {
-                        apply_status(upload, UplStatus::Uploading, now, file_length);
-                        upload.clone()
-                    })
-            });
-            let Some(upload_now) = upload_now else {
-                // Vanished mid-session: mirror the unexpected catch
-                // minus the event/serialize (there is nothing left
-                // to mark); the session ends.
-                break;
-            };
+            let upload_now =
+                match self
+                    .store
+                    .with_graph_mut(|graph| -> Result<Option<Upload>, String> {
+                        match graph
+                            .uploads_all
+                            .iter_mut()
+                            .find(|upload| upload.guid == guid)
+                        {
+                            Some(upload) => {
+                                apply_status(upload, UplStatus::Uploading, now, file_length)?;
+                                Ok(Some(upload.clone()))
+                            }
+                            None => Ok(None),
+                        }
+                    }) {
+                    Err(reason) => {
+                        self.unexpected_catch(guid, &reason);
+                        break;
+                    }
+                    Ok(None) => {
+                        self.unexpected_catch(
+                            guid,
+                            "upload vanished from the graph before its Uploading transition",
+                        );
+                        break;
+                    }
+                    Ok(Some(upload_now)) => upload_now,
+                };
 
             // Keep the previous upload's final bytes in the stats
             // before the rollover reads them (C# live-object reads).
@@ -407,22 +505,35 @@ impl UploadRunner {
                     // C# dereferenced the account in the loop head;
                     // a missing account lands in the unexpected catch.
                     stop_session = true;
-                    self.unexpected_catch(guid, file_length);
+                    self.unexpected_catch(
+                        guid,
+                        &format!(
+                            "YouTube account {} not found in the graph",
+                            upload_now.youtube_account_id
+                        ),
+                    );
                 }
                 Some(account)
                     if !account.is_authenticated(params.use_custom_youtube_api_credentials) =>
                 {
-                    self.store.with_graph_mut(|graph| {
+                    let applied = self.store.with_graph_mut(|graph| -> Result<(), String> {
                         if let Some(upload) = graph.uploads_all.iter_mut().find(|u| u.guid == guid) {
                             upload.status_information.push(plain_record(
                                 "ERR0017",
                                 "Account is not signed in. Sign in at Settings->YouTube Account->Kebab Menu.",
                                 StatusInformationType::AuthenticationError,
                             ));
-                            apply_status(upload, UplStatus::Failed, now_local(), file_length);
+                            apply_status(upload, UplStatus::Failed, now_local(), file_length)?;
                         }
+                        Ok(())
                     });
-                    self.emit(UploadEvent::UploadFinished { upload_guid: guid });
+                    match applied {
+                        Ok(()) => self.emit(UploadEvent::UploadFinished { upload_guid: guid }),
+                        Err(reason) => {
+                            stop_session = true;
+                            self.unexpected_catch(guid, &reason);
+                        }
+                    }
                 }
                 Some(account) => {
                     let refresh_token = account
@@ -440,46 +551,61 @@ impl UploadRunner {
                         .await
                     {
                         Ok(result) => {
-                            let _ = self.store.serialize_all_uploads();
-                            self.emit(UploadEvent::UploadFinished { upload_guid: guid });
+                            // A failed post-send save must not let
+                            // the queue continue on stale state (the
+                            // upload would re-send after a restart):
+                            // it takes the unexpected-capture path
+                            // like C#'s throw escaping the service.
+                            match self.store.serialize_all_uploads() {
+                                Err(error) => {
+                                    stop_session = true;
+                                    self.unexpected_catch(
+                                        guid,
+                                        &format!("failed to serialize uploads after send: {error}"),
+                                    );
+                                }
+                                Ok(()) => {
+                                    self.emit(UploadEvent::UploadFinished { upload_guid: guid });
 
-                            if result == UploadResult::Finished {
-                                data_sent = true;
-                                self.post_process(
-                                    params,
-                                    &account,
-                                    refresh_token.as_deref(),
-                                    guid,
-                                    cancel,
-                                )
-                                .await;
-                            }
-                            if matches!(
-                                result,
-                                UploadResult::FailedWithDataSent
-                                    | UploadResult::StoppedWithDataSent
-                            ) {
-                                data_sent = true;
-                            }
-                            if matches!(
-                                result,
-                                UploadResult::StoppedWithDataSent
-                                    | UploadResult::StoppedWithoutDataSent
-                            ) {
-                                self.upload_stopped.store(true, Ordering::SeqCst);
-                                stop_session = true;
-                            } else if cancel.is_cancelled() {
-                                // A stop during thumbnail/playlist (or
-                                // right after the final PUT) ends the
-                                // session here instead of trying every
-                                // remaining upload (C-1).
-                                self.upload_stopped.store(true, Ordering::SeqCst);
-                                stop_session = true;
+                                    if result == UploadResult::Finished {
+                                        data_sent = true;
+                                        self.post_process(
+                                            params,
+                                            &account,
+                                            refresh_token.as_deref(),
+                                            guid,
+                                            cancel,
+                                        )
+                                        .await;
+                                    }
+                                    if matches!(
+                                        result,
+                                        UploadResult::FailedWithDataSent
+                                            | UploadResult::StoppedWithDataSent
+                                    ) {
+                                        data_sent = true;
+                                    }
+                                    if matches!(
+                                        result,
+                                        UploadResult::StoppedWithDataSent
+                                            | UploadResult::StoppedWithoutDataSent
+                                    ) {
+                                        self.upload_stopped.store(true, Ordering::SeqCst);
+                                        stop_session = true;
+                                    } else if cancel.is_cancelled() {
+                                        // A stop during thumbnail/playlist (or
+                                        // right after the final PUT) ends the
+                                        // session here instead of trying every
+                                        // remaining upload (C-1).
+                                        self.upload_stopped.store(true, Ordering::SeqCst);
+                                        stop_session = true;
+                                    }
+                                }
                             }
                         }
-                        Err(_unexpected) => {
+                        Err(unexpected) => {
                             stop_session = true;
-                            self.unexpected_catch(guid, file_length);
+                            self.unexpected_catch(guid, &unexpected);
                         }
                     }
                 }
@@ -516,31 +642,46 @@ impl UploadRunner {
             );
         }
 
-        stats_handle.abort();
-        let _ = stats_handle.await;
-
-        if data_sent {
-            self.update_schedules(&uploads_of_session);
-            let _ = self.store.serialize_template_list();
+        if let Some(handle) = guard.take_stats_handle() {
+            handle.abort();
+            let _ = handle.await;
         }
 
         stats.set_upload_finished(true);
-        Ok(if data_sent {
-            UploaderResult::DataSent
+
+        if data_sent {
+            // Schedule/persist failures at session end propagate:
+            // the caller must not see a clean success while the
+            // template list on disk is stale.
+            self.update_schedules(&uploads_of_session)?;
+            self.store.serialize_template_list()?;
+            Ok(UploaderResult::DataSent)
         } else {
-            UploaderResult::NoDataSent
-        })
+            Ok(UploaderResult::NoDataSent)
+        }
     }
 
-    /// C#'s unexpected-exception catch: mark `Failed` only if still
-    /// `Uploading`, persist best-effort, emit `Finished`; the caller
-    /// ends the session.
-    fn unexpected_catch(&self, guid: Uuid, file_length: u64) {
+    /// C#'s unexpected-exception catch, plus the upload service
+    /// catch's ERR0028 record (with `reason`): append ERR0028,
+    /// mark `Failed` only if still `Uploading`, persist
+    /// best-effort (the one C#-matching save swallow), emit
+    /// `Finished`; the caller ends the session. A vanished upload
+    /// has nothing to mark or record, but the save attempt and the
+    /// event still run.
+    fn unexpected_catch(&self, guid: Uuid, reason: &str) {
+        let record = YoutubeError::Transport(reason.to_string())
+            .to_status_information("ERR0028", "Upload failed.");
         self.store.with_graph_mut(|graph| {
-            if let Some(upload) = graph.uploads_all.iter_mut().find(|u| u.guid == guid)
-                && upload.status == UplStatus::Uploading
-            {
-                apply_status(upload, UplStatus::Failed, now_local(), file_length);
+            if let Some(upload) = graph.uploads_all.iter_mut().find(|u| u.guid == guid) {
+                upload.status_information.push(record);
+                if upload.status == UplStatus::Uploading {
+                    // Direct assignment: the capture path is the
+                    // last resort and must not fail on the setter's
+                    // verification gate (Failed has no other setter
+                    // side effects).
+                    upload.status = UplStatus::Failed;
+                    upload.last_modified = now_local();
+                }
             }
         });
         let _ = self.store.serialize_all_uploads();
@@ -570,16 +711,17 @@ impl UploadRunner {
             // C# ERR0020 (the queue predicates already require the
             // file; this covers a deletion after selection).
             let file_length = file_length_of(&upload.file_path);
-            self.store.with_graph_mut(|graph| {
+            self.store.with_graph_mut(|graph| -> Result<(), String> {
                 if let Some(current) = graph.uploads_all.iter_mut().find(|u| u.guid == guid) {
                     current.status_information.push(plain_record(
                         "ERR0020",
                         "File does not exist.",
                         StatusInformationType::Other,
                     ));
-                    apply_status(current, UplStatus::Failed, now_local(), file_length);
+                    apply_status(current, UplStatus::Failed, now_local(), file_length)?;
                 }
-            });
+                Ok(())
+            })?;
             return Ok(UploadResult::FailedWithoutDataSent);
         }
 
@@ -625,12 +767,12 @@ impl UploadRunner {
                         uri
                     }
                     Err(failure) => {
-                        return Ok(self.apply_init_failure(
+                        return self.apply_init_failure(
                             guid,
                             failure,
                             initial_before_init,
                             file_length,
-                        ));
+                        );
                     }
                 }
             }
@@ -647,7 +789,7 @@ impl UploadRunner {
                 .await
                 {
                     Ok(ResumeOutcome::Completed { video_id }) => {
-                        self.store.with_graph_mut(|graph| {
+                        self.store.with_graph_mut(|graph| -> Result<(), String> {
                             if let Some(current) =
                                 graph.uploads_all.iter_mut().find(|u| u.guid == guid)
                             {
@@ -658,10 +800,15 @@ impl UploadRunner {
                                     UplStatus::Finished,
                                     now_local(),
                                     file_length,
-                                );
+                                )?;
                             }
-                        });
-                        let _ = self.store.serialize_all_uploads();
+                            Ok(())
+                        })?;
+                        if let Err(error) = self.store.serialize_all_uploads() {
+                            return Err(format!(
+                                "failed to serialize uploads after completed resume check: {error}"
+                            ));
+                        }
                         return Ok(UploadResult::Finished);
                     }
                     Ok(ResumeOutcome::Resume { bytes_sent }) => {
@@ -677,12 +824,12 @@ impl UploadRunner {
                         uri.to_string()
                     }
                     Err(failure) => {
-                        return Ok(self.apply_init_failure(
+                        return self.apply_init_failure(
                             guid,
                             failure,
                             initial_before_init,
                             file_length,
-                        ));
+                        );
                     }
                 }
             }
@@ -690,7 +837,13 @@ impl UploadRunner {
 
         // C#: SerializeAllUploads after initialization, before the
         // first chunk (persists the session URI / resume offset).
-        let _ = self.store.serialize_all_uploads();
+        // A failure here goes through the unexpected-capture path
+        // in the caller, never silently onward.
+        if let Err(error) = self.store.serialize_all_uploads() {
+            return Err(format!(
+                "failed to serialize uploads after session initiation: {error}"
+            ));
+        }
 
         let initial = self
             .store
@@ -735,7 +888,7 @@ impl UploadRunner {
         let outcome_bytes = outcome.bytes_sent;
         let outcome_video_id = outcome.video_id.clone();
         let outcome_records = outcome.records.clone();
-        self.store.with_graph_mut(|graph| {
+        self.store.with_graph_mut(|graph| -> Result<(), String> {
             if let Some(current) = graph.uploads_all.iter_mut().find(|u| u.guid == guid) {
                 // Records first, terminal status second — exactly
                 // the C# order, so the Stopped set clears them.
@@ -744,9 +897,10 @@ impl UploadRunner {
                 if let Some(video_id) = outcome_video_id {
                     current.video_id = Some(video_id);
                 }
-                apply_status(current, target_status, now_local(), file_length);
+                apply_status(current, target_status, now_local(), file_length)?;
             }
-        });
+            Ok(())
+        })?;
         ctx.set_bytes(guid, i64::try_from(outcome_bytes).unwrap_or(i64::MAX));
         ctx.stats
             .update_current_bytes_sent(i64::try_from(outcome_bytes).unwrap_or(i64::MAX));
@@ -756,13 +910,15 @@ impl UploadRunner {
     /// Applies an initiation/resume-query failure (C#'s
     /// `stoppedAsync` / Failed sets inside those helpers): records
     /// are appended, then the status set decides whether they stay.
+    /// A verification-rejected transition propagates as `Err` into
+    /// the caller's unexpected-capture path.
     fn apply_init_failure(
         &self,
         guid: Uuid,
         failure: UploadFailure,
         initial_before_init: u64,
         file_length: u64,
-    ) -> UploadResult {
+    ) -> Result<UploadResult, String> {
         let stopped = failure.kind == UploadFailureKind::Stopped;
         let target = if stopped {
             UplStatus::Stopped
@@ -770,12 +926,13 @@ impl UploadRunner {
             UplStatus::Failed
         };
         let records = failure.records;
-        self.store.with_graph_mut(|graph| {
+        self.store.with_graph_mut(|graph| -> Result<(), String> {
             if let Some(current) = graph.uploads_all.iter_mut().find(|u| u.guid == guid) {
                 current.status_information.extend(records);
-                apply_status(current, target, now_local(), file_length);
+                apply_status(current, target, now_local(), file_length)?;
             }
-        });
+            Ok(())
+        })?;
         if stopped {
             let bytes_now = self
                 .store
@@ -783,9 +940,10 @@ impl UploadRunner {
                 .upload_by_id(&guid)
                 .map(|current| current.bytes_sent.max(0) as u64)
                 .unwrap_or(initial_before_init);
-            get_result(bytes_now, initial_before_init, true)
+            // Task 9 signature: get_result(initial, final, stopped).
+            Ok(get_result(initial_before_init, bytes_now, true))
         } else {
-            UploadResult::FailedWithoutDataSent
+            Ok(UploadResult::FailedWithoutDataSent)
         }
     }
 
@@ -846,7 +1004,10 @@ impl UploadRunner {
 
     /// C# `updateSchedules`: distinct templates of the session
     /// uploads advance over their finished uploads' schedule slots.
-    fn update_schedules(&self, uploads_of_session: &[Uuid]) {
+    /// A schedule error aborts the update and propagates to the
+    /// caller (advances written before the error persist, as the
+    /// domain method documents for C#).
+    fn update_schedules(&self, uploads_of_session: &[Uuid]) -> Result<(), ScheduleError> {
         let graph = self.store.graph_snapshot();
         let mut template_ids: Vec<Uuid> = Vec::new();
         for guid in uploads_of_session {
@@ -886,12 +1047,17 @@ impl UploadRunner {
                 .filter_map(|upload| upload.publish_at)
                 .collect();
             let now = now_local();
-            self.store.with_graph_mut(|graph| {
-                if let Some(template) = graph.templates.iter_mut().find(|t| t.guid == template_id) {
-                    let _ = template.set_schedule_progress_with_now(&finished_publish_ats, now);
-                }
-            });
+            self.store
+                .with_graph_mut(|graph| -> Result<(), ScheduleError> {
+                    match graph.templates.iter_mut().find(|t| t.guid == template_id) {
+                        Some(template) => {
+                            template.set_schedule_progress_with_now(&finished_publish_ats, now)
+                        }
+                        None => Ok(()),
+                    }
+                })?;
         }
+        Ok(())
     }
 
     /// Emits one event, isolating panicking sinks (C# H-4 policy).
@@ -1028,41 +1194,22 @@ fn plain_record(code: &str, message: &str, kind: StatusInformationType) -> Statu
 }
 
 /// Applies a status transition through the domain setter (with its
-/// verification gate and side effects); if verification rejects
-/// the transition, falls back to the setter's own side effects
-/// applied directly — the documented deviation for uploads that
-/// no longer verify (C# threw out of the setter).
-fn apply_status(upload: &mut Upload, status: UplStatus, now: NaiveDateTime, file_length: u64) {
-    if upload
+/// verification gate and side effects). A verification rejection
+/// propagates as `Err(reason)`; callers route it into the
+/// unexpected-capture path (ERR0028 + Failed-if-Uploading +
+/// Finished event + session end) instead of proceeding — C#
+/// threw out of the setter into the same catch. The setter checks
+/// verification before mutating, so a rejected transition leaves
+/// the upload untouched.
+fn apply_status(
+    upload: &mut Upload,
+    status: UplStatus,
+    now: NaiveDateTime,
+    file_length: u64,
+) -> Result<(), String> {
+    upload
         .set_status_with_length(status, now, file_length)
-        .is_ok()
-    {
-        return;
-    }
-    upload.status = status;
-    match status {
-        UplStatus::ReadyForUpload => {
-            upload.resumable_session_uri = None;
-            upload.bytes_sent = 0;
-            upload.upload_start = None;
-            upload.upload_end = None;
-            upload.status_information.clear();
-        }
-        UplStatus::Uploading => {
-            if upload.upload_start.is_none() {
-                upload.upload_start = Some(now);
-            }
-            upload.status_information.clear();
-        }
-        UplStatus::Finished => {
-            upload.upload_end = Some(now);
-        }
-        UplStatus::Stopped => {
-            upload.status_information.clear();
-        }
-        UplStatus::Paused | UplStatus::Failed => {}
-    }
-    upload.last_modified = now;
+        .map_err(|error| format!("status transition to {status} rejected: {error}"))
 }
 
 fn file_length_of(file_path: &str) -> u64 {
@@ -1191,11 +1338,7 @@ mod tests {
         }
 
         fn index_of(&self, predicate: impl Fn(&UploadEvent) -> bool) -> Option<usize> {
-            self.events
-                .lock()
-                .unwrap()
-                .iter()
-                .position(predicate)
+            self.events.lock().unwrap().iter().position(predicate)
         }
     }
 
@@ -1398,6 +1541,117 @@ mod tests {
             .iter()
             .map(|record: &StatusInformation| record.code.clone())
             .collect()
+    }
+
+    fn runner_for_sink(
+        store: Arc<ContentStore>,
+        server: &MockServer,
+        sink: Arc<dyn UploadEventSink>,
+    ) -> Arc<UploadRunner> {
+        Arc::new(UploadRunner::new_with_endpoints(
+            store,
+            Arc::new(TokenService::with_token_endpoint(format!(
+                "{}/token",
+                server.uri()
+            ))),
+            Arc::new(Throttle::new(Arc::new(AtomicU64::new(0)))),
+            sink,
+            UploadEndpoints {
+                upload: format!("{}{INITIATION_PATH}", server.uri()),
+                thumbnail: format!("{}{THUMBNAIL_PATH}", server.uri()),
+                playlist_items: format!("{}{PLAYLIST_ITEMS_PATH}", server.uri()),
+            },
+        ))
+    }
+
+    /// Replaces `uploads.json` with a directory so every later
+    /// serialize fails at the atomic rename (disk-failure
+    /// injection through the real store paths).
+    fn sabotage_uploads_file_as_dir(data_dir: &std::path::Path) {
+        let target = data_dir.join("uploads.json");
+        let _ = std::fs::remove_file(&target);
+        let _ = std::fs::create_dir(&target);
+    }
+
+    /// Wiremock responder that sabotages `uploads.json` when the
+    /// request arrives, then answers normally — the failure lands
+    /// deterministically at the serialize after that request.
+    struct SabotageResponder {
+        data_dir: std::path::PathBuf,
+        status: u16,
+        location: Option<String>,
+        video_id: Option<String>,
+    }
+
+    impl wiremock::Respond for SabotageResponder {
+        fn respond(&self, _request: &Request) -> ResponseTemplate {
+            sabotage_uploads_file_as_dir(&self.data_dir);
+            let mut template = ResponseTemplate::new(self.status);
+            if let Some(location) = &self.location {
+                template = template.insert_header("location", location.as_str());
+            }
+            if let Some(video_id) = &self.video_id {
+                template = template.set_body_json(serde_json::json!({"id": video_id}));
+            }
+            template
+        }
+    }
+
+    /// Sink that makes the upload unverifiable (over-long title)
+    /// the moment it starts, so the terminal status transition is
+    /// rejected by the domain setter's verification gate.
+    struct TitleTamperSink {
+        collected: Arc<CollectSink>,
+        store: Arc<ContentStore>,
+    }
+
+    impl UploadEventSink for TitleTamperSink {
+        fn emit(&self, event: UploadEvent) {
+            let guid = match &event {
+                UploadEvent::UploadStarting { upload_guid } => Some(*upload_guid),
+                _ => None,
+            };
+            self.collected.emit(event);
+            if let Some(guid) = guid {
+                self.store.with_graph_mut(|graph| {
+                    if let Some(upload) = graph.uploads_all.iter_mut().find(|u| u.guid == guid) {
+                        upload.title = "a".repeat(101);
+                    }
+                });
+            }
+        }
+    }
+
+    /// Sink that replaces `templatelist.json` with a directory on
+    /// the first Finished event, so the session-end template
+    /// serialize fails.
+    struct FinishedSabotageSink {
+        collected: Arc<CollectSink>,
+        data_dir: std::path::PathBuf,
+        done: AtomicBool,
+    }
+
+    impl UploadEventSink for FinishedSabotageSink {
+        fn emit(&self, event: UploadEvent) {
+            let finished = matches!(event, UploadEvent::UploadFinished { .. });
+            self.collected.emit(event);
+            if finished && !self.done.swap(true, Ordering::SeqCst) {
+                let target = self.data_dir.join("templatelist.json");
+                let _ = std::fs::remove_file(&target);
+                let _ = std::fs::create_dir(&target);
+            }
+        }
+    }
+
+    fn finished_event_count(sink: &CollectSink, guid: &str) -> usize {
+        sink.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| {
+                matches!(event, UploadEvent::UploadFinished { upload_guid } if *upload_guid == uid(guid))
+            })
+            .count()
     }
 
     #[tokio::test]
@@ -1865,5 +2119,364 @@ mod tests {
         assert_eq!(result, UploaderResult::NothingDone);
         assert!(sink.snapshot().is_empty());
         assert_eq!(server.received_requests().await.unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn post_send_serialize_failure_captures_err0028_and_ends_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_a = write_file(&dir, "a.bin", &vec![1u8; 1000]);
+        let file_b = write_file(&dir, "b.bin", &vec![2u8; 1000]);
+        let graph = ContentGraph {
+            accounts: vec![account(ACCOUNT, Some("test-refresh-token"))],
+            playlists: Vec::new(),
+            templates: Vec::new(),
+            uploads_all: vec![upload(U1, &file_a, ACCOUNT), upload(U2, &file_b, ACCOUNT)],
+            upload_list_order: vec![uid(U1), uid(U2)],
+        };
+        let store = store_with(&dir, graph);
+
+        let server = MockServer::start().await;
+        mount_token(&server).await;
+        mount_initiation(&server).await;
+        // The chunk succeeds on the wire, but its arrival makes
+        // uploads.json unwritable, so the post-send serialize fails.
+        Mock::given(method("PUT"))
+            .and(path(SESSION_PATH))
+            .and(header("content-range", "bytes 0-999/1000"))
+            .respond_with(SabotageResponder {
+                data_dir: dir.path().to_path_buf(),
+                status: 201,
+                location: None,
+                video_id: Some("vid-x".to_string()),
+            })
+            .mount(&server)
+            .await;
+
+        let sink = Arc::new(CollectSink::default());
+        let runner = runner_for(Arc::clone(&store), &server, Arc::clone(&sink));
+
+        let result = runner.run(&params(false)).await.expect("run must start");
+        // The capture path ended the session before data-sent was set.
+        assert_eq!(result, UploaderResult::NoDataSent);
+
+        let first = graph_upload(&store, U1);
+        // The send itself finished in the graph; capture does not
+        // downgrade a terminal status, it only records ERR0028.
+        assert_eq!(first.status, UplStatus::Finished);
+        assert_eq!(first.video_id.as_deref(), Some("vid-x"));
+        assert_eq!(record_codes(&first), vec!["ERR0028".to_string()]);
+        assert!(
+            first.status_information[0]
+                .message
+                .contains("failed to serialize uploads after send"),
+            "{}",
+            first.status_information[0].message
+        );
+        assert_eq!(finished_event_count(&sink, U1), 1);
+
+        let second = graph_upload(&store, U2);
+        assert_eq!(second.status, UplStatus::ReadyForUpload);
+        assert!(second.status_information.is_empty());
+        assert_eq!(sink.starting_guids(), vec![uid(U1)]);
+        assert_eq!(requests_to(&server, INITIATION_PATH).await.len(), 1);
+        assert_eq!(requests_to(&server, SESSION_PATH).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn post_init_serialize_failure_captures_err0028_and_ends_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_a = write_file(&dir, "a.bin", &vec![1u8; 1000]);
+        let file_b = write_file(&dir, "b.bin", &vec![2u8; 1000]);
+        let graph = ContentGraph {
+            accounts: vec![account(ACCOUNT, Some("test-refresh-token"))],
+            playlists: Vec::new(),
+            templates: Vec::new(),
+            uploads_all: vec![upload(U1, &file_a, ACCOUNT), upload(U2, &file_b, ACCOUNT)],
+            upload_list_order: vec![uid(U1), uid(U2)],
+        };
+        let store = store_with(&dir, graph);
+
+        let server = MockServer::start().await;
+        mount_token(&server).await;
+        // Initiation succeeds, but uploads.json is a directory by
+        // the time the post-init serialize runs.
+        Mock::given(method("POST"))
+            .and(path(INITIATION_PATH))
+            .respond_with(SabotageResponder {
+                data_dir: dir.path().to_path_buf(),
+                status: 200,
+                location: Some(session_uri(&server)),
+                video_id: None,
+            })
+            .mount(&server)
+            .await;
+
+        let sink = Arc::new(CollectSink::default());
+        let runner = runner_for(Arc::clone(&store), &server, Arc::clone(&sink));
+
+        let result = runner.run(&params(false)).await.expect("run must start");
+        assert_eq!(result, UploaderResult::NoDataSent);
+
+        let first = graph_upload(&store, U1);
+        // Still Uploading at capture time → marked Failed.
+        assert_eq!(first.status, UplStatus::Failed);
+        assert_eq!(record_codes(&first), vec!["ERR0028".to_string()]);
+        assert!(
+            first.status_information[0]
+                .message
+                .contains("failed to serialize uploads after session initiation"),
+            "{}",
+            first.status_information[0].message
+        );
+        assert_eq!(finished_event_count(&sink, U1), 1);
+
+        let second = graph_upload(&store, U2);
+        assert_eq!(second.status, UplStatus::ReadyForUpload);
+        assert_eq!(requests_to(&server, SESSION_PATH).await.len(), 0);
+        assert_eq!(sink.starting_guids(), vec![uid(U1)]);
+    }
+
+    #[tokio::test]
+    async fn template_list_serialize_failure_propagates_as_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = write_file(&dir, "video.bin", &vec![7u8; 1000]);
+        let graph = ContentGraph {
+            accounts: vec![account(ACCOUNT, Some("test-refresh-token"))],
+            playlists: Vec::new(),
+            templates: Vec::new(),
+            uploads_all: vec![upload(U1, &file, ACCOUNT)],
+            upload_list_order: vec![uid(U1)],
+        };
+        let store = store_with(&dir, graph);
+
+        let server = MockServer::start().await;
+        mount_token(&server).await;
+        mount_initiation(&server).await;
+        mount_range(
+            &server,
+            "bytes 0-999/1000",
+            ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": "vid-t"})),
+        )
+        .await;
+
+        let collected = Arc::new(CollectSink::default());
+        let sink = Arc::new(FinishedSabotageSink {
+            collected: Arc::clone(&collected),
+            data_dir: dir.path().to_path_buf(),
+            done: AtomicBool::new(false),
+        });
+        let runner = runner_for_sink(
+            Arc::clone(&store),
+            &server,
+            sink as Arc<dyn UploadEventSink>,
+        );
+
+        let result = runner.run(&params(false)).await;
+        assert!(
+            matches!(result, Err(UploadRunnerError::PersistFailed(_))),
+            "template-list failure must propagate, got {result:?}"
+        );
+        assert_eq!(graph_upload(&store, U1).status, UplStatus::Finished);
+        assert_eq!(finished_event_count(&collected, U1), 1);
+    }
+
+    #[tokio::test]
+    async fn init_stop_get_result_uses_initial_then_final_order() {
+        // Regression: get_result(initial, final, stopped) — with
+        // 3 MiB already sent, a stop during initiation is
+        // StoppedWithDataSent only in the correct argument order.
+        let dir = tempfile::tempdir().unwrap();
+        let file = write_file(&dir, "video.bin", &vec![7u8; 1000]);
+        let mut up = upload(U1, &file, ACCOUNT);
+        up.bytes_sent = (3 * MIB) as i64;
+        up.status = UplStatus::Uploading;
+        let graph = ContentGraph {
+            accounts: vec![account(ACCOUNT, Some("test-refresh-token"))],
+            playlists: Vec::new(),
+            templates: Vec::new(),
+            uploads_all: vec![up],
+            upload_list_order: vec![uid(U1)],
+        };
+        let store = store_with(&dir, graph);
+        let server = MockServer::start().await;
+        let sink = Arc::new(CollectSink::default());
+        let runner = runner_for(Arc::clone(&store), &server, Arc::clone(&sink));
+
+        let stopped = || UploadFailure {
+            records: Vec::new(),
+            kind: UploadFailureKind::Stopped,
+        };
+        let result = runner
+            .apply_init_failure(uid(U1), stopped(), 0, 1000)
+            .expect("apply must succeed");
+        assert_eq!(result, UploadResult::StoppedWithDataSent);
+        assert_eq!(graph_upload(&store, U1).status, UplStatus::Stopped);
+
+        // Zero delta (initial == final) stays WithoutDataSent.
+        let result = runner
+            .apply_init_failure(uid(U1), stopped(), 3 * MIB, 1000)
+            .expect("apply must succeed");
+        assert_eq!(result, UploadResult::StoppedWithoutDataSent);
+    }
+
+    #[tokio::test]
+    async fn verify_failure_at_terminal_set_captures_err0028() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_a = write_file(&dir, "a.bin", &vec![1u8; 1000]);
+        let file_b = write_file(&dir, "b.bin", &vec![2u8; 1000]);
+        let graph = ContentGraph {
+            accounts: vec![account(ACCOUNT, Some("test-refresh-token"))],
+            playlists: Vec::new(),
+            templates: Vec::new(),
+            uploads_all: vec![upload(U1, &file_a, ACCOUNT), upload(U2, &file_b, ACCOUNT)],
+            upload_list_order: vec![uid(U1), uid(U2)],
+        };
+        let store = store_with(&dir, graph);
+
+        let server = MockServer::start().await;
+        mount_token(&server).await;
+        mount_initiation(&server).await;
+        mount_range(
+            &server,
+            "bytes 0-999/1000",
+            ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": "vid-v"})),
+        )
+        .await;
+
+        let collected = Arc::new(CollectSink::default());
+        let sink = Arc::new(TitleTamperSink {
+            collected: Arc::clone(&collected),
+            store: Arc::clone(&store),
+        });
+        let runner = runner_for_sink(
+            Arc::clone(&store),
+            &server,
+            sink as Arc<dyn UploadEventSink>,
+        );
+
+        let result = runner.run(&params(false)).await.expect("run must start");
+        assert_eq!(result, UploaderResult::NoDataSent);
+
+        let first = graph_upload(&store, U1);
+        // The Finished transition was verification-rejected, so
+        // capture marked the still-Uploading upload Failed and
+        // recorded ERR0028 (the video id set before the rejected
+        // transition stays).
+        assert_eq!(first.status, UplStatus::Failed);
+        assert_eq!(first.video_id.as_deref(), Some("vid-v"));
+        assert_eq!(record_codes(&first), vec!["ERR0028".to_string()]);
+        assert!(
+            first.status_information[0]
+                .message
+                .contains("status transition to Finished rejected"),
+            "{}",
+            first.status_information[0].message
+        );
+        assert_eq!(finished_event_count(&collected, U1), 1);
+
+        let second = graph_upload(&store, U2);
+        assert_eq!(second.status, UplStatus::ReadyForUpload);
+        assert!(second.status_information.is_empty());
+        assert_eq!(collected.starting_guids(), vec![uid(U1)]);
+    }
+
+    #[tokio::test]
+    async fn aborted_run_releases_slot_and_stops_stats_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = write_file(&dir, "video.bin", &vec![7u8; 1000]);
+        let graph = ContentGraph {
+            accounts: vec![account(ACCOUNT, Some("test-refresh-token"))],
+            playlists: Vec::new(),
+            templates: Vec::new(),
+            uploads_all: vec![upload(U1, &file, ACCOUNT)],
+            upload_list_order: vec![uid(U1)],
+        };
+        let store = store_with(&dir, graph);
+
+        let server = MockServer::start().await;
+        mount_token(&server).await;
+        // Initiation held open: the run stays in flight until aborted.
+        Mock::given(method("POST"))
+            .and(path(INITIATION_PATH))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("location", session_uri(&server).as_str())
+                    .set_delay(StdDuration::from_secs(10)),
+            )
+            .mount(&server)
+            .await;
+
+        let sink = Arc::new(CollectSink::default());
+        let runner = runner_for(Arc::clone(&store), &server, Arc::clone(&sink));
+        let run_params = params(false);
+        let spawned_runner = Arc::clone(&runner);
+        let handle = tokio::spawn(async move {
+            spawned_runner
+                .run_impl(
+                    &run_params,
+                    StdDuration::from_millis(25),
+                    StdDuration::from_secs(30),
+                )
+                .await
+        });
+
+        let sink_poll = Arc::clone(&sink);
+        wait_until(StdDuration::from_secs(5), "stats event", move || {
+            sink_poll
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| matches!(event, UploadEvent::UploadStatsUpdated { .. }))
+        })
+        .await;
+        let deadline = std::time::Instant::now() + StdDuration::from_secs(5);
+        while requests_to(&server, INITIATION_PATH).await.is_empty()
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(StdDuration::from_millis(10)).await;
+        }
+        assert_eq!(requests_to(&server, INITIATION_PATH).await.len(), 1);
+
+        handle.abort();
+        let joined = handle.await;
+        assert!(joined.is_err(), "aborted run must report cancellation");
+
+        // The guard aborted the stats task at drop: the sink stays
+        // silent across many would-be tick intervals.
+        let count_after_abort = sink.snapshot().len();
+        tokio::time::sleep(StdDuration::from_millis(200)).await;
+        assert_eq!(sink.snapshot().len(), count_after_abort);
+
+        // And the session slot was released: a fresh run starts
+        // (the stuck Uploading upload matches no predicate).
+        let second = tokio::time::timeout(StdDuration::from_secs(5), runner.run(&params(false)))
+            .await
+            .expect("second run must complete promptly");
+        assert!(
+            matches!(second, Ok(UploaderResult::NothingDone)),
+            "second run must start and finish NothingDone, got {second:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unexpected_catch_for_missing_upload_still_saves_and_emits_finished() {
+        // The loop-head disappearance case: nothing to mark or
+        // record, but the best-effort save and Finished event run.
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with(&dir, ContentGraph::default());
+        let server = MockServer::start().await;
+        let sink = Arc::new(CollectSink::default());
+        let runner = runner_for(Arc::clone(&store), &server, Arc::clone(&sink));
+
+        runner.unexpected_catch(uid(U1), "upload vanished from the graph");
+
+        assert_eq!(
+            sink.snapshot(),
+            vec![UploadEvent::UploadFinished {
+                upload_guid: uid(U1)
+            }]
+        );
+        assert!(store.paths().uploads.exists());
     }
 }

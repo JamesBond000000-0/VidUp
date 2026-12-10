@@ -131,7 +131,7 @@ pub struct UploadStatsSnapshot {
     pub current_speed_in_kilo_bytes_per_second: i64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct StatsInner {
     upload_finished: bool,
     resume_uploads: bool,
@@ -144,24 +144,6 @@ struct StatsInner {
     total_bytes_sent: i64,
     current_remaining_left: i64,
     current_speed: i64,
-}
-
-impl Default for StatsInner {
-    fn default() -> Self {
-        Self {
-            upload_finished: false,
-            resume_uploads: false,
-            current: None,
-            current_initial: 0,
-            uploaded: Vec::new(),
-            total_file_length_to_send: 0,
-            total_remaining: 0,
-            total_processed: 0,
-            total_bytes_sent: 0,
-            current_remaining_left: 0,
-            current_speed: 0,
-        }
-    }
 }
 
 /// Port of C# `UploadStats`. The C# `SemaphoreSlim statsGate` (shared
