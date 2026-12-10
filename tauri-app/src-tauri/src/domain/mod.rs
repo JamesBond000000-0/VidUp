@@ -11,6 +11,7 @@ pub mod status_information;
 pub mod template;
 pub mod upload;
 pub mod user_settings;
+pub mod wall_time;
 
 pub use account::YoutubeAccount;
 pub use automation_settings::AutomationSettings;

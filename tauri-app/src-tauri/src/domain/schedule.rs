@@ -229,18 +229,37 @@ where
 /// empty collections, `uploadedUntil` = `DateTime.MinValue`,
 /// `ignoreUploadsBefore` = `null`); the monthly-relative day-times use
 /// `None` for absent/`null` vs `Some(vec![])` for a present empty list.
+/// The four datetime fields use the wall-clock serde helpers
+/// (`domain::wall_time`): real .NET files carry UTC offsets there,
+/// which are dropped on read and never written back.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Schedule {
     #[serde(default = "default_schedule_frequency")]
     pub schedule_frequency: ScheduleFrequency,
-    #[serde(default)]
+    #[serde(
+        default,
+        serialize_with = "crate::domain::wall_time::serialize_opt_wall_clock",
+        deserialize_with = "crate::domain::wall_time::deserialize_opt_wall_clock"
+    )]
     pub ignore_uploads_before: Option<NaiveDateTime>,
-    #[serde(default = "dotnet_min_naive")]
+    #[serde(
+        default = "dotnet_min_naive",
+        serialize_with = "crate::domain::wall_time::serialize_wall_clock",
+        deserialize_with = "crate::domain::wall_time::deserialize_wall_clock"
+    )]
     pub start_date: NaiveDateTime,
-    #[serde(default = "dotnet_min_naive")]
+    #[serde(
+        default = "dotnet_min_naive",
+        serialize_with = "crate::domain::wall_time::serialize_wall_clock",
+        deserialize_with = "crate::domain::wall_time::deserialize_wall_clock"
+    )]
     pub uploaded_until: NaiveDateTime,
-    #[serde(default = "dotnet_min_naive")]
+    #[serde(
+        default = "dotnet_min_naive",
+        serialize_with = "crate::domain::wall_time::serialize_wall_clock",
+        deserialize_with = "crate::domain::wall_time::deserialize_wall_clock"
+    )]
     pub specific_date_date_time: NaiveDateTime,
 
     #[serde(default)]

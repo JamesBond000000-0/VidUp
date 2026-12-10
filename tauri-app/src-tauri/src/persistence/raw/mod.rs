@@ -505,6 +505,54 @@ mod tests {
     }
 
     #[test]
+    fn schedule_datetimes_accept_offsets_and_serialize_offset_less() {
+        // Fix round 1 (Critical): real .NET files carry Local
+        // datetimes with offsets inside publishAtSchedule. All four
+        // Schedule datetime fields must accept offset/Z/fractional
+        // forms, keep wall-clock values, and write back offset-less
+        // with tick trimming (same as every other DTO datetime).
+        let text = r#"{"templates":[{"guid":"61ed37cf-2e7c-4f98-8348-9b469a76fc66","name":"T","publishAtSchedule":{
+            "ignoreUploadsBefore":"2026-01-01T10:00:00+02:00",
+            "startDate":"2026-01-02T11:00:00Z",
+            "uploadedUntil":"0001-01-01T00:00:00.1234567+02:00",
+            "specificDateDateTime":"2026-06-01T12:30:45-05:00"
+        }}]}"#;
+        let list: TemplateListRaw = serde_json::from_str(text).unwrap();
+        let schedule = list.templates.unwrap()[0]
+            .publish_at_schedule
+            .clone()
+            .unwrap();
+
+        let naive = |text: &str| parse_wall_clock(text).unwrap();
+        assert_eq!(
+            schedule.ignore_uploads_before,
+            Some(naive("2026-01-01T10:00:00"))
+        );
+        assert_eq!(schedule.start_date, naive("2026-01-02T11:00:00"));
+        assert_eq!(
+            schedule.uploaded_until,
+            naive("0001-01-01T00:00:00.1234567")
+        );
+        assert_eq!(
+            schedule.specific_date_date_time,
+            naive("2026-06-01T12:30:45")
+        );
+
+        let written = serde_json::to_value(&schedule).unwrap();
+        assert_eq!(written["ignoreUploadsBefore"], "2026-01-01T10:00:00");
+        assert_eq!(written["startDate"], "2026-01-02T11:00:00");
+        assert_eq!(written["uploadedUntil"], "0001-01-01T00:00:00.1234567");
+        assert_eq!(written["specificDateDateTime"], "2026-06-01T12:30:45");
+
+        // And through the full TemplateListRaw write side.
+        let list2: TemplateListRaw = serde_json::from_str(text).unwrap();
+        let written = serde_json::to_value(&list2).unwrap();
+        let schedule_json = &written["templates"][0]["publishAtSchedule"];
+        assert_eq!(schedule_json["ignoreUploadsBefore"], "2026-01-01T10:00:00");
+        assert_eq!(schedule_json["startDate"], "2026-01-02T11:00:00");
+    }
+
+    #[test]
     fn schedule_raw_alias_parses_real_schedule_object() {
         // The domain Schedule serde is the single source of truth;
         // raw::schedule::ScheduleRaw aliases it. Pin against the

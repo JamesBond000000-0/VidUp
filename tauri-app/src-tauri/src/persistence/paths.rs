@@ -53,12 +53,18 @@ pub fn bak_path(path: &Path) -> PathBuf {
 /// `Documents\VidUp{suffix}` — the C# storage folder
 /// (`Environment.SpecialFolder.MyDocuments` + `VidUp{suffix}`).
 ///
-/// Deviation: without a known-folders API the Documents folder is
-/// derived from `USERPROFILE` (falling back to `HOME`, then a
-/// relative `Documents`), so a OneDrive-redirected Documents folder
-/// would not be found. Tests pass an explicit dir via
+/// The Documents folder comes from the Known Folder API
+/// (`SHGetKnownFolderPath(FOLDERID_Documents)` in
+/// `os_windows::documents_known_folder`, mirroring .NET's
+/// `Environment.GetFolderPath(SpecialFolder.MyDocuments)`, so
+/// redirects are honored); only on failure does it fall back to
+/// deriving from `USERPROFILE` (then `HOME`, then a relative
+/// `Documents`). Tests pass an explicit dir via
 /// [`StoragePaths::from_dir`] instead.
 pub fn documents_data_dir(suffix: &str) -> PathBuf {
+    if let Some(documents) = crate::os_windows::documents_known_folder() {
+        return documents.join(format!("VidUp{suffix}"));
+    }
     documents_data_dir_from(
         suffix,
         std::env::var_os("USERPROFILE").map(PathBuf::from),
