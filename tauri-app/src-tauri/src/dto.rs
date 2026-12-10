@@ -294,6 +294,34 @@ pub struct FetchYoutubePlaylistsView {
     pub status_information: Option<StatusInformationView>,
 }
 
+/// Outcome of `run_auto_set_playlists` (manual trigger; C#
+/// `PlaylistRibbonViewModel.autoSetPlaylistsAsync`): whether the run
+/// completed without removals/failures, per-outcome counts, the
+/// `StatusInformation` messages the run produced (INF/ERR codes as in
+/// C#), and the new `last_auto_add_to_playlist` timestamp persisted by
+/// the run. Secret-free: messages are the services' curated texts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AutoSetPlaylistsResultView {
+    pub success: bool,
+    pub added_count: usize,
+    pub already_in_playlist_count: usize,
+    pub not_public_count: usize,
+    pub removed_playlist_count: usize,
+    pub not_existing_upload_count: usize,
+    pub failed_add_count: usize,
+    pub messages: Vec<StatusInformationView>,
+    pub last_auto_add_to_playlist: NaiveDateTime,
+}
+
+/// Counts removed by `delete_account`'s cascade (the account's
+/// uploads, templates and playlists). Secret-free.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DeleteAccountResultView {
+    pub removed_uploads: usize,
+    pub removed_templates: usize,
+    pub removed_playlists: usize,
+}
+
 impl PlaylistView {
     pub fn from_playlist(playlist: &Playlist) -> Self {
         Self {

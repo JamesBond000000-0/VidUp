@@ -55,6 +55,9 @@ pub struct AppState {
     /// `start_uploads`, released exactly once when the spawned session
     /// ends or unwinds. Independent backstop remains in `UploadRunner`.
     pub session_claim: Arc<AtomicBool>,
+    /// Re-entry guard for the manual `run_auto_set_playlists` command
+    /// (C# `autoSettingPlaylists` flag): held for the whole run.
+    pub auto_set_running: Arc<AtomicBool>,
     /// Non-persistent session default for the frontend resume toggle.
     /// `start_uploads(resume_uploads)` overrides it per run. Seeded
     /// from C# `UploadRibbonViewModel.resumeUploads = true`.
@@ -154,6 +157,7 @@ pub fn run() {
                 runner,
                 sign_in_cancel: Mutex::new(HashMap::new()),
                 session_claim: Arc::new(AtomicBool::new(false)),
+                auto_set_running: Arc::new(AtomicBool::new(false)),
                 resume_uploads: AtomicBool::new(true),
             });
             Ok(())
@@ -191,6 +195,10 @@ pub fn run() {
             commands::sign_in,
             commands::cancel_sign_in,
             commands::sign_out,
+            commands::create_account,
+            commands::update_account_name,
+            commands::delete_account,
+            commands::run_auto_set_playlists,
             commands::start_uploads,
             commands::stop_uploads,
             commands::set_max_upload_kbps,

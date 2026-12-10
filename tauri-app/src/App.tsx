@@ -9,6 +9,9 @@ import { Ribbon, MAIN_TABS } from "./components/Ribbon";
 import { StatusBar } from "./components/StatusBar";
 import { Toast, type ToastItem, type ToastKind } from "./components/Toast";
 import { UploadScreen } from "./screens/UploadScreen";
+import { PlaylistScreen } from "./screens/PlaylistScreen";
+import { NewAccountDialog, SettingsScreen } from "./screens/SettingsScreen";
+import { NewTemplateDialog, TemplateScreen } from "./screens/TemplateScreen";
 import {
   filterPlaylistsByAccount,
   filterTemplatesByAccount,
@@ -18,7 +21,9 @@ import {
   type AccountFilter,
 } from "./logic";
 import type {
+  AccountView,
   AppStatus,
+  AutoSetPlaylistsResultView,
   InitialState,
   PlaylistView,
   PostUploadAction,
@@ -65,9 +70,9 @@ const TAB_SCREENS = [
     heading: "Uploads",
     note: "Upload list and cards.",
   },
-  { heading: "Templates", note: "The templates screen lands in Task 8." },
-  { heading: "Playlists", note: "The playlists screen lands in Task 8." },
-  { heading: "Settings", note: "The settings screen lands in Task 8." },
+  { heading: "Templates", note: "Template editor." },
+  { heading: "Playlists", note: "Playlist editor and import." },
+  { heading: "Settings", note: "Accounts and general settings." },
   { heading: "VidUp", note: "About and Donate are available from the ribbon above." },
 ] as const;
 
@@ -195,6 +200,16 @@ export default function App() {
   // Live per-upload overlays live at shell level so switching tabs never
   // loses starting/resumable-session state (Task 7 fix round 1).
   const [uploadOverlays, setUploadOverlays] = useState<Record<Uuid, UploadOverlay>>({});
+
+  // --- Task 8 screen selections + dialogs (ribbon selects drive the
+  // single-item editors, C# SelectedTemplate/SelectedPlaylist parity) ---
+  const [selectedTemplateGuid, setSelectedTemplateGuid] = useState<Uuid | null>(null);
+  const [selectedPlaylistId, setSelectedPlaylistId] = useState<string | null>(null);
+  const [newTemplateOpen, setNewTemplateOpen] = useState(false);
+  const [newAccountOpen, setNewAccountOpen] = useState(false);
+  const [playlistImportOpen, setPlaylistImportOpen] = useState(false);
+  const [setPlaylistsBusy, setSetPlaylistsBusy] = useState(false);
+  const [autoSetResult, setAutoSetResult] = useState<AutoSetPlaylistsResultView | null>(null);
 
   // --- refs for stable event handlers ---
   const appStatusRef = useRef(appStatus);
@@ -334,6 +349,55 @@ export default function App() {
     });
   }, []);
 
+  // --- Task 8 list mutations flowing back from the new screens ---
+
+  /** Upsert: returned DTO replaces the entry, or appends (create/copy). */
+  const replaceTemplate = useCallback((view: TemplateView) => {
+    setTemplates((current) => {
+      const index = current.findIndex((template) => template.guid === view.guid);
+      if (index < 0) return [...current, view];
+      const next = current.slice();
+      next[index] = view;
+      return next;
+    });
+  }, []);
+
+  const removeTemplate = useCallback((guid: Uuid) => {
+    setTemplates((current) => current.filter((template) => template.guid !== guid));
+  }, []);
+
+  const replacePlaylist = useCallback((view: PlaylistView) => {
+    setPlaylists((current) => {
+      const index = current.findIndex((playlist) => playlist.id === view.id);
+      if (index < 0) return [...current, view];
+      const next = current.slice();
+      next[index] = view;
+      return next;
+    });
+  }, []);
+
+  const removePlaylist = useCallback((id: string) => {
+    setPlaylists((current) => current.filter((playlist) => playlist.id !== id));
+  }, []);
+
+  const addPlaylistsLocal = useCallback((views: PlaylistView[]) => {
+    if (views.length === 0) return;
+    setPlaylists((current) => {
+      const known = new Set(current.map((playlist) => playlist.id));
+      return [...current, ...views.filter((view) => !known.has(view.id))];
+    });
+  }, []);
+
+  const replaceAccount = useCallback((view: AccountView) => {
+    setAccounts((current) => {
+      const index = current.findIndex((account) => account.guid === view.guid);
+      if (index < 0) return [...current, view];
+      const next = current.slice();
+      next[index] = view;
+      return next;
+    });
+  }, []);
+
   const applySettingsPatch = useCallback(
     async (patch: SettingsPatch): Promise<SettingsView | null> => {
       try {
@@ -418,6 +482,36 @@ export default function App() {
       pushError(`Could not open file picker. ${errorMessage(error)}`);
     }
   }, [addFiles, pushError]);
+
+  /** Manual "Set Playlists" (Task 8): run the orchestration, toast a
+   * summary, reload authoritative state; failures open the message
+   * dialog with the run's INF/ERR messages. */
+  const runSetPlaylists = useCallback(async () => {
+    if (setPlaylistsBusy) return;
+    setSetPlaylistsBusy(true);
+    try {
+      const result = await api.runAutoSetPlaylists();
+      await refresh(); // includes the new last_auto_add_to_playlist stamp
+      const parts: string[] = [];
+      if (result.added_count > 0) parts.push(`${result.added_count} added`);
+      if (result.already_in_playlist_count > 0) parts.push(`${result.already_in_playlist_count} already in playlist`);
+      if (result.not_public_count > 0) parts.push(`${result.not_public_count} still private`);
+      if (result.failed_add_count > 0) parts.push(`${result.failed_add_count} could not be added`);
+      if (result.removed_playlist_count > 0) parts.push(`${result.removed_playlist_count} playlists removed on YouTube`);
+      if (result.not_existing_upload_count > 0) parts.push(`${result.not_existing_upload_count} videos removed on YouTube`);
+      const summary = parts.length > 0 ? parts.join(", ") : "nothing to add";
+      if (result.success) {
+        pushToast("success", `Playlists set: ${summary}.`);
+      } else {
+        pushToast("error", `Set playlists finished with problems: ${summary}.`);
+        setAutoSetResult(result);
+      }
+    } catch (error) {
+      pushError(`Could not set playlists. ${errorMessage(error)}`);
+    } finally {
+      setSetPlaylistsBusy(false);
+    }
+  }, [pushError, pushToast, refresh, setPlaylistsBusy]);
 
   const removeFinishedUploads = useCallback(async () => {
     const spec = {
@@ -636,6 +730,24 @@ export default function App() {
     }
   }, [accounts, accountFilter]);
 
+  // Keep template/playlist selections valid under the account filter:
+  // fall back to the first visible item (C# selection-on-filter-change).
+  useEffect(() => {
+    const visible = filterTemplatesByAccount(templates, accountFilter);
+    if (selectedTemplateGuid === null || !visible.some((template) => template.guid === selectedTemplateGuid)) {
+      const first = visible[0]?.guid ?? null;
+      if (first !== selectedTemplateGuid) setSelectedTemplateGuid(first);
+    }
+  }, [templates, accountFilter, selectedTemplateGuid]);
+
+  useEffect(() => {
+    const visible = filterPlaylistsByAccount(playlists, accountFilter);
+    if (selectedPlaylistId === null || !visible.some((playlist) => playlist.id === selectedPlaylistId)) {
+      const first = visible[0]?.id ?? null;
+      if (first !== selectedPlaylistId) setSelectedPlaylistId(first);
+    }
+  }, [playlists, accountFilter, selectedPlaylistId]);
+
   // Account-scoped derivation (`filterUploadsByAccount`, `filterTemplatesByAccount`,
   // `filterPlaylistsByAccount` in logic.ts); rendered screens (Tasks 7-8) reuse it.
   const filteredUploads = filterUploadsByAccount(uploads, accountFilter);
@@ -673,8 +785,17 @@ export default function App() {
         accounts={accounts}
         accountFilter={accountFilter}
         onAccountFilterChange={setAccountFilter}
+        onNewAccount={() => setNewAccountOpen(true)}
         templates={templates}
+        selectedTemplateGuid={selectedTemplateGuid}
+        onSelectedTemplateChange={setSelectedTemplateGuid}
+        onNewTemplate={() => setNewTemplateOpen(true)}
         playlists={playlists}
+        selectedPlaylistId={selectedPlaylistId}
+        onSelectedPlaylistChange={setSelectedPlaylistId}
+        onImportPlaylists={() => setPlaylistImportOpen(true)}
+        onSetPlaylists={() => void runSetPlaylists()}
+        setPlaylistsBusy={setPlaylistsBusy}
         autoSetPlaylists={settings?.auto_set_playlists ?? false}
         onAutoSetPlaylistsChange={(value) => void applySettingsPatch({ auto_set_playlists: value })} // persisted; timer is Phase 6
         onOpenAbout={() => setDialog("about")}
@@ -724,6 +845,50 @@ export default function App() {
                 onRemoveUpload={removeUpload}
                 onReorderUploads={reorderUploadsLocal}
                 onError={pushError}
+              />
+            ) : activeTab === 1 ? (
+              <TemplateScreen
+                templates={templates}
+                playlists={playlists}
+                accounts={accounts}
+                accountFilter={accountFilter}
+                selectedGuid={selectedTemplateGuid}
+                onSelectGuid={setSelectedTemplateGuid}
+                onReplaceTemplate={replaceTemplate}
+                onRemoveTemplate={removeTemplate}
+                onRefresh={() => void refresh()}
+                onNewTemplate={() => setNewTemplateOpen(true)}
+                onError={pushError}
+                onInfo={(message) => pushToast("info", message)}
+              />
+            ) : activeTab === 2 ? (
+              <PlaylistScreen
+                playlists={playlists}
+                accounts={accounts}
+                accountFilter={accountFilter}
+                selectedId={selectedPlaylistId}
+                onSelectId={setSelectedPlaylistId}
+                onReplacePlaylist={replacePlaylist}
+                onRemovePlaylist={removePlaylist}
+                onAddPlaylists={addPlaylistsLocal}
+                onRefresh={() => void refresh()}
+                importOpen={playlistImportOpen}
+                onImportOpenChange={setPlaylistImportOpen}
+                onError={pushError}
+                onInfo={(message) => pushToast("info", message)}
+              />
+            ) : activeTab === 3 ? (
+              <SettingsScreen
+                accounts={accounts}
+                settings={settings}
+                uploads={uploads}
+                templates={templates}
+                playlists={playlists}
+                onReplaceAccount={replaceAccount}
+                onSettingsPatch={applySettingsPatch}
+                onRefresh={() => void refresh()}
+                onError={pushError}
+                onInfo={(message) => pushToast("info", message)}
               />
             ) : (
               <>
@@ -777,6 +942,49 @@ export default function App() {
         showCancel={false}
         onConfirm={() => setDialog(null)}
         onCancel={() => setDialog(null)}
+      />
+
+      <NewTemplateDialog
+        open={newTemplateOpen}
+        accounts={accounts}
+        accountFilter={accountFilter}
+        onClose={() => setNewTemplateOpen(false)}
+        onCreated={(view) => {
+          replaceTemplate(view);
+          setSelectedTemplateGuid(view.guid);
+          pushToast("success", `Template “${view.name}” created.`);
+        }}
+        onError={pushError}
+      />
+      <NewAccountDialog
+        open={newAccountOpen}
+        onClose={() => setNewAccountOpen(false)}
+        onCreated={(view) => {
+          replaceAccount(view);
+          pushToast("success", `Account “${view.name}” added. Sign in under Settings → YouTube accounts.`);
+        }}
+        onError={pushError}
+      />
+      <ConfirmDialog
+        open={autoSetResult !== null}
+        title="Set playlists finished with problems"
+        message={
+          autoSetResult ? (
+            <ul>
+              {autoSetResult.messages.map((message, index) => (
+                <li key={`${message.code}-${index}`}>
+                  <strong>{message.code}:</strong> {message.message}
+                </li>
+              ))}
+            </ul>
+          ) : (
+            ""
+          )
+        }
+        confirmLabel="Close"
+        showCancel={false}
+        onConfirm={() => setAutoSetResult(null)}
+        onCancel={() => setAutoSetResult(null)}
       />
 
       <Toast toasts={toasts} onDismiss={dismissToast} />

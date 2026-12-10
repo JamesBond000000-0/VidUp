@@ -18,7 +18,7 @@ import {
 } from "lucide-react";
 
 import { filterTemplatesByAccount } from "../logic";
-import type { AccountView, PlaylistView, TemplateView } from "../types";
+import type { AccountView, PlaylistView, TemplateView, Uuid } from "../types";
 import type { AccountFilter } from "../logic";
 import type { AppStatus } from "../types";
 import { AccountSelect, PlaylistSelect, TemplateSelect } from "./Selectors";
@@ -51,10 +51,19 @@ export interface RibbonProps {
   accounts: AccountView[];
   accountFilter: AccountFilter;
   onAccountFilterChange: (value: AccountFilter) => void;
+  onNewAccount: () => void;
   // TEMPLATES
   templates: TemplateView[];
+  selectedTemplateGuid: Uuid | null;
+  onSelectedTemplateChange: (guid: Uuid | null) => void;
+  onNewTemplate: () => void;
   // PLAYLISTS
   playlists: PlaylistView[];
+  selectedPlaylistId: string | null;
+  onSelectedPlaylistChange: (id: string | null) => void;
+  onImportPlaylists: () => void;
+  onSetPlaylists: () => void;
+  setPlaylistsBusy: boolean;
   autoSetPlaylists: boolean;
   onAutoSetPlaylistsChange: (value: boolean) => void;
   // VIDUP
@@ -263,14 +272,17 @@ function renderUpload(props: RibbonProps) {
 function renderTemplates(props: RibbonProps) {
   const filtered = filterTemplatesByAccount(props.templates, props.accountFilter);
   const firstValue = filtered[0] ? ({ Guid: filtered[0].guid } as const) : ("All" as const);
+  const value = props.selectedTemplateGuid ? ({ Guid: props.selectedTemplateGuid } as const) : firstValue;
+  const noAccounts = props.accounts.length === 0;
   return (
     <div className="ribbon-groups">
       <div className="ribbon-group">
         <RibbonButton
           icon={Plus}
           label="New Template"
-          disabled
-          title="New Template — template screen (Task 8)"
+          onClick={props.onNewTemplate}
+          disabled={noAccounts}
+          title={noAccounts ? "New Template — add a YouTube account first" : "Create a new template"}
         />
       </div>
       <Separator />
@@ -280,11 +292,13 @@ function renderTemplates(props: RibbonProps) {
           templates={props.templates}
           accounts={props.accounts}
           accountFilter={props.accountFilter}
-          value={firstValue}
-          onChange={() => undefined}
+          value={value}
+          onChange={(selected) =>
+            props.onSelectedTemplateChange(selected === "All" || selected === "None" ? null : selected.Guid)
+          }
           includeAll={false}
           includeNone={false}
-          disabled
+          disabled={filtered.length === 0}
         />
       </div>
       <Separator />
@@ -301,10 +315,17 @@ function renderTemplates(props: RibbonProps) {
 }
 
 function renderPlaylists(props: RibbonProps) {
+  const noAccounts = props.accounts.length === 0;
   return (
     <div className="ribbon-groups">
       <div className="ribbon-group">
-        <RibbonButton icon={ListMusic} label="Import Playlist" disabled title="Import Playlist — Phase 5" />
+        <RibbonButton
+          icon={ListMusic}
+          label="Import Playlist"
+          onClick={props.onImportPlaylists}
+          disabled={noAccounts}
+          title={noAccounts ? "Import Playlist — add a YouTube account first" : "Import playlists from YouTube"}
+        />
       </div>
       <Separator />
       <div className="ribbon-group ribbon-group-wide">
@@ -313,9 +334,10 @@ function renderPlaylists(props: RibbonProps) {
           playlists={props.playlists}
           accounts={props.accounts}
           accountFilter={props.accountFilter}
-          value={null}
-          onChange={() => undefined}
-          disabled
+          value={props.selectedPlaylistId}
+          onChange={props.onSelectedPlaylistChange}
+          includeNone={false}
+          disabled={props.playlists.length === 0}
         />
       </div>
       <Separator />
@@ -323,8 +345,15 @@ function renderPlaylists(props: RibbonProps) {
         <RibbonButton
           icon={ListChecks}
           label="Set Playlists"
-          disabled
-          title="Set Playlists runs in Task 8 / Phase 6; not available in Phase 4 shell"
+          onClick={props.onSetPlaylists}
+          disabled={props.setPlaylistsBusy || noAccounts}
+          title={
+            props.setPlaylistsBusy
+              ? "Setting playlists is running…"
+              : noAccounts
+                ? "Set Playlists — add a YouTube account first"
+                : "Add published videos to their template playlists"
+          }
         />
         <label className="toggle toggle-stacked">
           <input
@@ -344,7 +373,12 @@ function renderSettings(props: RibbonProps) {
   return (
     <div className="ribbon-groups">
       <div className="ribbon-group">
-        <RibbonButton icon={UserPlus} label="New YT Account" disabled title="New YT Account — accounts screen (Task 8)" />
+        <RibbonButton
+          icon={UserPlus}
+          label="New YT Account"
+          onClick={props.onNewAccount}
+          title="Add a new YouTube account"
+        />
       </div>
       <Separator />
       <div className="ribbon-group ribbon-group-wide">

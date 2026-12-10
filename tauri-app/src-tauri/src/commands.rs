@@ -7,10 +7,11 @@
 use crate::AppState;
 use crate::domain::enums::TraceLevel;
 use crate::dto::{
-    AccountView, AddFilesOutput, AddFilesResultView, CategoryView, CultureView,
-    FetchYoutubePlaylistsView, InitialState, PlaylistView, ResumableSessionUriSetDto,
-    SessionStartedDto, SettingsView, TemplateFinishedUploadView, TemplateView, UploadBytesSentDto,
-    UploadFinishedDto, UploadStartingDto, UploadStatsDto, UploadView,
+    AccountView, AddFilesOutput, AddFilesResultView, AutoSetPlaylistsResultView, CategoryView,
+    CultureView, DeleteAccountResultView, FetchYoutubePlaylistsView, InitialState, PlaylistView,
+    ResumableSessionUriSetDto, SessionStartedDto, SettingsView, StatusInformationView,
+    TemplateFinishedUploadView, TemplateView, UploadBytesSentDto, UploadFinishedDto,
+    UploadStartingDto, UploadStatsDto, UploadView,
 };
 pub use crate::dto::{StartUploadsAck, UploaderResultDto, UploaderResultKind};
 use chrono::NaiveDateTime;
@@ -544,6 +545,13 @@ fn serialize_playlist_list(state: &AppState) -> Result<(), String> {
     state
         .store
         .serialize_playlist_list()
+        .map_err(persistence_error)
+}
+
+fn serialize_youtube_account_list(state: &AppState) -> Result<(), String> {
+    state
+        .store
+        .serialize_youtube_account_list()
         .map_err(persistence_error)
 }
 
@@ -2457,6 +2465,875 @@ pub async fn add_playlists(
 }
 
 // ---------------------------------------------------------------------------
+// Accounts + auto-set playlists (Task 8)
+// ---------------------------------------------------------------------------
+
+/// `create_account` core, mirroring C# `SettingsRibbonViewModel`
+/// `openNewYoutubeAccountDialogCore` (98-116) with
+/// `NewYoutubeAccountViewModel` name validity (12-35): a non-blank
+/// name creates a fresh account (new GUID, no refresh tokens) and
+/// the account list is serialized immediately.
+pub fn create_account_impl(state: &AppState, name: String) -> Result<AccountView, String> {
+    if name.trim().is_empty() {
+        return Err("Account name must not be null or empty.".to_string());
+    }
+    let use_custom = state.store.settings_snapshot().use_custom_youtube_api_credentials;
+    let account = crate::domain::account::YoutubeAccount {
+        guid: uuid::Uuid::new_v4(),
+        name,
+        refresh_token: None,
+        refresh_token_custom_api_credentials: None,
+    };
+    let view = AccountView::from_account(&account, use_custom);
+    with_graph_transaction(state, |graph| {
+        graph.accounts.push(account);
+        Ok(view.clone())
+    })?;
+    serialize_youtube_account_list(state)?;
+    Ok(view)
+}
+
+/// `create_account` command: adds a YouTube account by display name.
+#[tauri::command]
+pub fn create_account(
+    state: tauri::State<AppState>,
+    name: String,
+) -> Result<AccountView, String> {
+    create_account_impl(state.inner(), name)
+}
+
+/// `update_account_name` core, mirroring C# `YoutubeAccount.Name`
+/// setter (`VidUp.Business/YoutubeAccount.cs:67-74`, a plain assign
+/// with no validation) as driven by `SettingsViewModel.
+/// YoutubeAccountName` (53-64): assign + immediate account-list
+/// serialize. Returns the secret-free `AccountView`.
+pub fn update_account_name_impl(
+    state: &AppState,
+    guid: uuid::Uuid,
+    name: String,
+) -> Result<AccountView, String> {
+    let use_custom = state.store.settings_snapshot().use_custom_youtube_api_credentials;
+    let view = with_graph_transaction(state, |graph| {
+        let account = graph
+            .accounts
+            .iter_mut()
+            .find(|account| account.guid == guid)
+            .ok_or_else(|| format!("YouTube account {guid} not found"))?;
+        account.name = name;
+        Ok(AccountView::from_account(account, use_custom))
+    })?;
+    serialize_youtube_account_list(state)?;
+    Ok(view)
+}
+
+/// `update_account_name` command: renames an account (immediate save).
+#[tauri::command]
+pub fn update_account_name(
+    state: tauri::State<AppState>,
+    guid: uuid::Uuid,
+    name: String,
+) -> Result<AccountView, String> {
+    update_account_name_impl(state.inner(), guid, name)
+}
+
+/// `delete_account` core, transcribing the C# cascade:
+/// `SettingsRibbonViewModel.deleteYoutubeAccountCore` (133-168:
+/// last-account refusal, warning confirm is frontend-side, then
+/// publishes `BeforeYoutubeAccountDeleteMessage`), whose handlers run
+/// `UploadRibbonViewModel.beforeYoutubeAccountDelete` (471-474:
+/// delete the account's uploads from the upload list),
+/// `TemplateRibbonViewModel.beforeYoutubeAccountDelete` (141-155:
+/// delete the account's templates), `PlaylistRibbonViewModel.
+/// beforeYoutubeAccountDelete` (219-223: delete the account's
+/// playlists) and `MainWindowViewModel.beforeYoutubeAccountDelete`
+/// (743-749: selection reset, frontend-side). The account row itself
+/// is removed last (`youtubeAccountList.Delete`, 161). Saves are
+/// synchronous for every affected list (all uploads, upload list,
+/// template list, playlist list, account list — controller ruling).
+/// The cached access token is dropped (`token_service.remove`).
+/// External Google token revocation stays out (documented residual).
+pub fn delete_account_impl(
+    state: &AppState,
+    account_guid: uuid::Uuid,
+) -> Result<DeleteAccountResultView, String> {
+    use std::collections::HashSet;
+    let now = now_wall_clock();
+    let (result, removed_images) = with_graph_transaction(state, |graph| {
+        if graph.account_by_id(&account_guid).is_none() {
+            return Err(format!("YouTube account {account_guid} not found"));
+        }
+        if graph.accounts.len() <= 1 {
+            return Err(
+                "You cannot delete the last YouTube account; at least one account must remain."
+                    .to_string(),
+            );
+        }
+        let removed_playlist_ids: HashSet<String> = graph
+            .playlists
+            .iter()
+            .filter(|playlist| playlist.youtube_account_id == account_guid)
+            .map(|playlist| playlist.playlist_id.clone())
+            .collect();
+        let removed_template_guids: HashSet<uuid::Uuid> = graph
+            .templates
+            .iter()
+            .filter(|template| template.youtube_account_id == account_guid)
+            .map(|template| template.guid)
+            .collect();
+        let removed_images: Vec<(Option<String>, TemplateImageKind)> = graph
+            .templates
+            .iter()
+            .filter(|template| template.youtube_account_id == account_guid)
+            .flat_map(|template| {
+                [
+                    (template.image_file_path.clone(), TemplateImageKind::Banner),
+                    (
+                        template.thumbnail_fallback_file_path.clone(),
+                        TemplateImageKind::FallbackThumbnail,
+                    ),
+                ]
+            })
+            .collect();
+
+        // Uploads first, via the domain list deletion (pool resync
+        // included), matching UploadRibbonViewModel:473.
+        let removed_uploads =
+            graph.delete_uploads(|upload| upload.youtube_account_id == account_guid, false);
+        // Templates (TemplateRibbonViewModel:141-155), then playlists
+        // (PlaylistRibbonViewModel:219-223), then the account row.
+        graph
+            .templates
+            .retain(|template| template.youtube_account_id != account_guid);
+        graph
+            .playlists
+            .retain(|playlist| playlist.youtube_account_id != account_guid);
+        graph.accounts.retain(|account| account.guid != account_guid);
+
+        // Pool invariant rebuild (as in `delete_template_impl` and
+        // `ContentStore::resync_upload_pool`): keep upload-list
+        // entries plus uploads referenced by surviving templates, and
+        // clear dangling template/playlist references on survivors.
+        let list_guids: HashSet<uuid::Uuid> =
+            graph.upload_list_order.iter().copied().collect();
+        let referenced: HashSet<uuid::Uuid> = graph
+            .templates
+            .iter()
+            .flat_map(|template| template.upload_ids.iter().copied())
+            .collect();
+        graph.uploads_all.retain(|upload| {
+            list_guids.contains(&upload.guid) || referenced.contains(&upload.guid)
+        });
+        for upload in graph.uploads_all.iter_mut() {
+            let mut touched = false;
+            if upload
+                .template_id
+                .map(|template_id| removed_template_guids.contains(&template_id))
+                .unwrap_or(false)
+            {
+                upload.template_id = None;
+                touched = true;
+            }
+            if upload
+                .playlist_id
+                .as_deref()
+                .map(|playlist_id| removed_playlist_ids.contains(playlist_id))
+                .unwrap_or(false)
+            {
+                upload.playlist_id = None;
+                touched = true;
+            }
+            if touched {
+                upload.last_modified = now;
+            }
+        }
+
+        Ok((
+            DeleteAccountResultView {
+                removed_uploads: removed_uploads.len(),
+                removed_templates: removed_template_guids.len(),
+                removed_playlists: removed_playlist_ids.len(),
+            },
+            removed_images,
+        ))
+    })?;
+
+    cancel_sign_in_impl(state, account_guid);
+    state.token_service.remove(account_guid);
+
+    serialize_all_uploads(state)?;
+    serialize_upload_list(state)?;
+    serialize_template_list(state)?;
+    serialize_playlist_list(state)?;
+    serialize_youtube_account_list(state)?;
+
+    // Unreferenced template images of the deleted templates (C#
+    // `TemplateList.Delete` image cleanup, Task 3 parity).
+    for (path, kind) in &removed_images {
+        delete_image_if_possible(state, path.as_deref(), *kind)?;
+    }
+    Ok(result)
+}
+
+/// `delete_account` command: cascades over the account's uploads,
+/// templates and playlists; refuses the last remaining account.
+#[tauri::command]
+pub fn delete_account(
+    state: tauri::State<AppState>,
+    account_guid: uuid::Uuid,
+) -> Result<DeleteAccountResultView, String> {
+    delete_account_impl(state.inner(), account_guid)
+}
+
+/// RAII claim for one `run_auto_set_playlists` execution (C#
+/// `autoSettingPlaylists` guard): construction fails when a run is
+/// already in progress; drop releases the claim exactly once.
+struct AutoSetRunGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl AutoSetRunGuard {
+    fn claim(flag: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<Self, String> {
+        use std::sync::atomic::Ordering;
+        flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .map(|_| AutoSetRunGuard(flag.clone()))
+            .map_err(|_| {
+                format!("{ALREADY_RUNNING_ERROR_PREFIX}: auto setting playlists is already running")
+            })
+    }
+}
+
+impl Drop for AutoSetRunGuard {
+    fn drop(&mut self) {
+        self.0
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn auto_set_message(
+    now: NaiveDateTime,
+    code: &str,
+    message: impl Into<String>,
+) -> crate::domain::status_information::StatusInformation {
+    crate::domain::status_information::StatusInformation {
+        date_time: now,
+        code: code.to_string(),
+        message: message.into(),
+        status_information_type: crate::domain::enums::StatusInformationType::Other,
+    }
+}
+
+/// `run_auto_set_playlists` core: manual transcription of C#
+/// `PlaylistRibbonViewModel.autoSetPlaylistsAsync` (304-581) and its
+/// helpers `getUploadsByPlaylistByAccount` (609-643),
+/// `getPlaylistsAndRemoveNotExistingPlaylistsAsync` (647-678),
+/// `removeUploadsAlreadyInPlaylist` (682-721),
+/// `getPublicVideosAndRemoveNotExistingUploadsAsync` (723-800) and
+/// `addUploadsToPlaylistIfPublicAsync` (802-851), composing the Task 3
+/// `youtube::playlists` / `youtube::videos` services. Credentials come
+/// from `CredentialSnapshot`/`resolve_credentials` plus each account's
+/// `active_refresh_token` (as in `fetch_youtube_playlists_impl`).
+/// `settings.last_auto_add_to_playlist` is stamped and serialized
+/// immediately when the run executes (C# 541-542), trigger or timer.
+/// The automatic timer re-arming (C# 544-556, 867-886) is Phase 6:
+/// when auto-set is enabled the INF0018 text says so honestly instead
+/// of naming a scheduled time. One documented deviation: on a quota
+/// abort the upload whose add just failed has its tentative playlist
+/// assignment rolled back (C# keeps it set when returning early);
+/// successful adds before the abort stay assigned, as in C#.
+pub async fn run_auto_set_playlists_with_endpoints(
+    state: &AppState,
+    playlist_items_endpoint: &str,
+    videos_endpoint: &str,
+    add_endpoint: &str,
+) -> Result<AutoSetPlaylistsResultView, String> {
+    use std::collections::{HashMap, HashSet};
+
+    let _guard = AutoSetRunGuard::claim(&state.auto_set_running)?;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let now = now_wall_clock();
+
+    // --- grouping (C# getUploadsByPlaylistByAccount) from a snapshot ---
+    let graph = state.store.graph_snapshot();
+    let settings_snapshot = state.store.settings_snapshot();
+    let credential_snapshot =
+        crate::youtube::credentials::CredentialSnapshot::from_settings(&settings_snapshot);
+    let credentials = crate::youtube::credentials::resolve_credentials(&credential_snapshot);
+
+    // (account, playlist) -> upload guids, first-seen order preserved.
+    let mut account_order: Vec<uuid::Uuid> = Vec::new();
+    let mut playlist_order: HashMap<uuid::Uuid, Vec<String>> = HashMap::new();
+    let mut grouped: HashMap<(uuid::Uuid, String), Vec<uuid::Uuid>> = HashMap::new();
+    let mut grouped_seen: HashSet<(String, uuid::Uuid)> = HashSet::new();
+    let mut upload_info: HashMap<uuid::Uuid, (String, String)> = HashMap::new(); // guid -> (video_id, title)
+    for template in &graph.templates {
+        if !template.set_playlist_after_publication {
+            continue;
+        }
+        let Some(playlist_id) = template.playlist_id.as_deref() else {
+            continue;
+        };
+        let Some(playlist) = graph.playlist_by_id(playlist_id) else {
+            continue;
+        };
+        if playlist.not_exists_on_youtube {
+            continue;
+        }
+        for upload_id in &template.upload_ids {
+            let Some(upload) = graph.upload_by_id(upload_id) else {
+                continue;
+            };
+            if upload.status != crate::domain::enums::UplStatus::Finished
+                || upload
+                    .video_id
+                    .as_deref()
+                    .map(|video_id| video_id.trim().is_empty())
+                    .unwrap_or(true)
+                || upload.playlist_id.is_some()
+                || upload.not_exists_on_youtube
+            {
+                continue;
+            }
+            if !grouped_seen.insert((playlist_id.to_string(), *upload_id)) {
+                continue;
+            }
+            let key = (template.youtube_account_id, playlist_id.to_string());
+            if !grouped.contains_key(&key) {
+                if !account_order.contains(&template.youtube_account_id) {
+                    account_order.push(template.youtube_account_id);
+                }
+                playlist_order
+                    .entry(template.youtube_account_id)
+                    .or_default()
+                    .push(playlist_id.to_string());
+                grouped.insert(key.clone(), Vec::new());
+            }
+            grouped.get_mut(&key).unwrap().push(*upload_id);
+            upload_info.insert(
+                *upload_id,
+                (
+                    upload.video_id.clone().unwrap_or_default(),
+                    upload.title.clone(),
+                ),
+            );
+        }
+    }
+
+    let mut messages: Vec<crate::domain::status_information::StatusInformation> = Vec::new();
+    let mut success = true;
+    let mut added_count = 0usize;
+    let mut already_in_playlist_count = 0usize;
+    let mut not_public_count = 0usize;
+    let mut removed_playlist_count = 0usize;
+    let mut not_existing_upload_count = 0usize;
+    let mut failed_add_count = 0usize;
+
+    let push = |messages: &mut Vec<crate::domain::status_information::StatusInformation>,
+                    code: &str,
+                    text: String| {
+        messages.push(auto_set_message(now, code, text));
+    };
+    push(&mut messages, "INF0002", "Starting autosetting playlists.".to_string());
+
+    if grouped.is_empty() {
+        push(&mut messages, "INF0016", "No videos to add to playlists.".to_string());
+    } else {
+        push(
+            &mut messages,
+            "INF0003",
+            "Try adding videos to playlists, potential uploads without playlist found.".to_string(),
+        );
+
+        for account_id in &account_order {
+            let account_name = graph
+                .account_by_id(account_id)
+                .map(|account| account.name.clone())
+                .unwrap_or_else(|| account_id.to_string());
+            push(
+                &mut messages,
+                "INF0004",
+                format!("Processing account {account_name}."),
+            );
+            // Working map for this account: playlist id -> upload guids,
+            // in first-seen template order (C# dictionary insertion).
+            let mut working: Vec<(String, Vec<uuid::Uuid>)> = Vec::new();
+            if let Some(order) = playlist_order.get(account_id) {
+                for playlist_id in order {
+                    working.push((
+                        playlist_id.clone(),
+                        grouped[&(*account_id, playlist_id.clone())].clone(),
+                    ));
+                }
+            }
+
+            let refresh_token = graph
+                .account_by_id(account_id)
+                .and_then(|account| {
+                    account.active_refresh_token(settings_snapshot.use_custom_youtube_api_credentials)
+                })
+                .map(str::to_string);
+
+            // --- playlist existence + items (C# 647-678) ---
+            push(
+                &mut messages,
+                "INF0005",
+                "Receiving current playlist content.".to_string(),
+            );
+            let inputs: Vec<crate::youtube::PlaylistItemsInput> = working
+                .iter()
+                .map(|(playlist_id, _)| crate::youtube::PlaylistItemsInput {
+                    playlist_id: playlist_id.clone(),
+                    account_id: *account_id,
+                    refresh_token: refresh_token.clone(),
+                    credentials: credentials.clone(),
+                    already_not_found: false,
+                })
+                .collect();
+            let items_outcome = crate::youtube::playlists::get_playlist_items_with_endpoint(
+                state.token_service.as_ref(),
+                &inputs,
+                playlist_items_endpoint,
+                cancel.clone(),
+            )
+            .await;
+            let items = match items_outcome {
+                Err(error) => {
+                    success = false;
+                    let detail =
+                        error.to_status_information("ERR0002", "Could not receive playlist content.");
+                    push(
+                        &mut messages,
+                        "ERR0002",
+                        format!("Could not receive playlist content:\n{}", detail.message),
+                    );
+                    continue;
+                }
+                Ok(outcome) if outcome.status_information.is_some() => {
+                    success = false;
+                    let detail = outcome.status_information.unwrap();
+                    push(
+                        &mut messages,
+                        "ERR0002",
+                        format!("Could not receive playlist content:\n{}", detail.message),
+                    );
+                    continue;
+                }
+                Ok(outcome) => outcome,
+            };
+
+            let playlist_title = |playlist_id: &str| {
+                graph
+                    .playlist_by_id(playlist_id)
+                    .map(|playlist| playlist.title.clone())
+                    .unwrap_or_default()
+            };
+            let original_playlist_count = working.len();
+            let mut removed_playlists: Vec<String> = Vec::new();
+            working.retain(|(playlist_id, _)| {
+                let exists = items.items_by_playlist.contains_key(playlist_id);
+                if !exists {
+                    removed_playlists.push(playlist_id.clone());
+                }
+                exists
+            });
+            if !removed_playlists.is_empty() {
+                for playlist_id in &removed_playlists {
+                    let marked_id = playlist_id.clone();
+                    state.store.with_graph_mut(|live| {
+                        if let Some(playlist) = live
+                            .playlists
+                            .iter_mut()
+                            .find(|playlist| playlist.playlist_id == marked_id)
+                        {
+                            playlist.not_exists_on_youtube = true;
+                            playlist.last_modified = now;
+                        }
+                    });
+                }
+                serialize_playlist_list(state)?;
+                removed_playlist_count += removed_playlists.len();
+            }
+            if original_playlist_count != working.len() {
+                success = false;
+                let lines: Vec<String> = removed_playlists
+                    .iter()
+                    .map(|playlist_id| format!("{} ({playlist_id})", playlist_title(playlist_id)))
+                    .collect();
+                push(
+                    &mut messages,
+                    "INF0006",
+                    format!("These playlists were removed on Youtube:\n{}", lines.join("\n")),
+                );
+            }
+            if working.is_empty() {
+                success = false;
+                push(
+                    &mut messages,
+                    "INF0015",
+                    "All playlists with videos to add were removed on Youtube.".to_string(),
+                );
+                serialize_all_uploads(state)?;
+                continue;
+            }
+
+            // --- already-in-playlist removal (C# 682-721) ---
+            push(
+                &mut messages,
+                "INF0007",
+                "Checking if videos are already in playlists.".to_string(),
+            );
+            let mut already_blocks: Vec<String> = Vec::new();
+            for (playlist_id, upload_guids) in working.iter_mut() {
+                let Some(existing) = items.items_by_playlist.get(playlist_id) else {
+                    continue;
+                };
+                let existing_set: HashSet<&str> = existing.iter().map(String::as_str).collect();
+                let mut remaining: Vec<uuid::Uuid> = Vec::new();
+                let mut block_lines: Vec<String> = Vec::new();
+                for guid in upload_guids.drain(..) {
+                    let (video_id, title) = upload_info.get(&guid).cloned().unwrap_or_default();
+                    if existing_set.contains(video_id.as_str()) {
+                        let marked_guid = guid;
+                        let marked_playlist = playlist_id.clone();
+                        state.store.with_graph_mut(|live| {
+                            if let Some(upload) =
+                                live.uploads_all.iter_mut().find(|u| u.guid == marked_guid)
+                            {
+                                upload.playlist_id = Some(marked_playlist);
+                                upload.last_modified = now;
+                            }
+                        });
+                        block_lines.push(format!("   {title} ({video_id})"));
+                        already_in_playlist_count += 1;
+                    } else {
+                        remaining.push(guid);
+                    }
+                }
+                if !block_lines.is_empty() {
+                    already_blocks.push(format!(
+                        "{} ({playlist_id})\n{}",
+                        playlist_title(playlist_id),
+                        block_lines.join("\n")
+                    ));
+                }
+                *upload_guids = remaining;
+            }
+            if !already_blocks.is_empty() {
+                success = false;
+                push(
+                    &mut messages,
+                    "INF0008",
+                    format!(
+                        "These videos were already in playlist on Youtube:\n{}",
+                        already_blocks.join("\n")
+                    ),
+                );
+            }
+            working.retain(|(_, guids)| !guids.is_empty());
+            if working.is_empty() {
+                success = false;
+                push(
+                    &mut messages,
+                    "INF0014",
+                    "All videos to add to playlists were already in playlist.".to_string(),
+                );
+                serialize_all_uploads(state)?;
+                continue;
+            }
+
+            // --- public / existence check (C# 723-800) ---
+            push(
+                &mut messages,
+                "INF0009",
+                "Checking if videos are public.".to_string(),
+            );
+            let video_ids: Vec<String> = working
+                .iter()
+                .flat_map(|(_, guids)| guids.iter())
+                .filter_map(|guid| upload_info.get(guid).map(|(video_id, _)| video_id.clone()))
+                .collect();
+            let public_outcome = crate::youtube::videos::is_public_with_endpoint(
+                state.token_service.as_ref(),
+                *account_id,
+                refresh_token.as_deref(),
+                (&credentials.0, &credentials.1),
+                &video_ids,
+                videos_endpoint,
+                cancel.clone(),
+            )
+            .await;
+            let public_map = match public_outcome {
+                Err(error) => {
+                    success = false;
+                    let detail =
+                        error.to_status_information("ERR0003", "Could not check if videos are public.");
+                    push(
+                        &mut messages,
+                        "ERR0003",
+                        format!("Could not check if videos are public:\n{}", detail.message),
+                    );
+                    serialize_all_uploads(state)?;
+                    continue;
+                }
+                Ok(outcome) if outcome.status_information.is_some() => {
+                    success = false;
+                    let detail = outcome.status_information.unwrap();
+                    push(
+                        &mut messages,
+                        "ERR0003",
+                        format!("Could not check if videos are public:\n{}", detail.message),
+                    );
+                    serialize_all_uploads(state)?;
+                    continue;
+                }
+                Ok(outcome) => outcome.is_public_by_video_id,
+            };
+
+            let mut not_existing_lines: Vec<String> = Vec::new();
+            for (playlist_id, upload_guids) in working.iter_mut() {
+                let mut remaining: Vec<uuid::Uuid> = Vec::new();
+                for guid in upload_guids.drain(..) {
+                    let (video_id, title) = upload_info.get(&guid).cloned().unwrap_or_default();
+                    if public_map.contains_key(&video_id) {
+                        remaining.push(guid);
+                    } else {
+                        let marked_guid = guid;
+                        state.store.with_graph_mut(|live| {
+                            if let Some(upload) =
+                                live.uploads_all.iter_mut().find(|u| u.guid == marked_guid)
+                            {
+                                upload.not_exists_on_youtube = true;
+                                upload.last_modified = now;
+                            }
+                        });
+                        not_existing_lines.push(format!(
+                            "{} ({playlist_id})\n   {title} ({video_id})",
+                            playlist_title(playlist_id)
+                        ));
+                        not_existing_upload_count += 1;
+                    }
+                }
+                *upload_guids = remaining;
+            }
+            if !not_existing_lines.is_empty() {
+                success = false;
+                push(
+                    &mut messages,
+                    "INF0010",
+                    format!(
+                        "These videos were removed on Youtube:\n{}",
+                        not_existing_lines.join("\n")
+                    ),
+                );
+            }
+            working.retain(|(_, guids)| !guids.is_empty());
+            if working.is_empty() {
+                success = false;
+                push(
+                    &mut messages,
+                    "INF0013",
+                    "All videos to add to playlists were removed on Youtube.".to_string(),
+                );
+                serialize_all_uploads(state)?;
+                continue;
+            }
+
+            let mut account_not_public = 0usize;
+            for (_, guids) in &working {
+                for guid in guids {
+                    let (video_id, _) = upload_info.get(guid).cloned().unwrap_or_default();
+                    if public_map.get(&video_id) == Some(&false) {
+                        account_not_public += 1;
+                    }
+                }
+            }
+            not_public_count += account_not_public;
+
+            if !public_map.is_empty() && public_map.values().all(|public| !public) {
+                push(
+                    &mut messages,
+                    "INF0011",
+                    "All videos without playlist are still private.".to_string(),
+                );
+                serialize_all_uploads(state)?;
+                continue;
+            }
+
+            // --- adds (C# 802-851) ---
+            push(
+                &mut messages,
+                "INF0001",
+                "Adding videos to playlists.".to_string(),
+            );
+            let mut added_lines: Vec<String> = Vec::new();
+            let mut failed_lines: Vec<String> = Vec::new();
+            'add_loop: for (playlist_id, upload_guids) in &working {
+                for guid in upload_guids {
+                    let (video_id, title) = upload_info.get(guid).cloned().unwrap_or_default();
+                    if public_map.get(&video_id) != Some(&true) {
+                        continue;
+                    }
+                    let outcome = crate::youtube::playlists::add_to_playlist_with_endpoint(
+                        state.token_service.as_ref(),
+                        *account_id,
+                        refresh_token.as_deref(),
+                        (&credentials.0, &credentials.1),
+                        Some(&video_id),
+                        Some(playlist_id),
+                        add_endpoint,
+                        cancel.clone(),
+                    )
+                    .await;
+                    if !outcome.upload_records.is_empty() {
+                        let records = outcome.upload_records.clone();
+                        let marked_guid = *guid;
+                        let push_now = now;
+                        state.store.with_graph_mut(|live| {
+                            if let Some(upload) =
+                                live.uploads_all.iter_mut().find(|u| u.guid == marked_guid)
+                            {
+                                for record in &records {
+                                    let mut record = record.clone();
+                                    record.date_time = push_now;
+                                    upload.status_information.push(record);
+                                }
+                                upload.last_modified = push_now;
+                            }
+                        });
+                    }
+                    if outcome.success {
+                        let marked_guid = *guid;
+                        let marked_playlist = playlist_id.clone();
+                        state.store.with_graph_mut(|live| {
+                            if let Some(upload) =
+                                live.uploads_all.iter_mut().find(|u| u.guid == marked_guid)
+                            {
+                                upload.playlist_id = Some(marked_playlist);
+                                upload.last_modified = now;
+                            }
+                        });
+                        added_lines.push(format!(
+                            "{} ({playlist_id})\n   {title} ({video_id})",
+                            playlist_title(playlist_id)
+                        ));
+                        added_count += 1;
+                    } else {
+                        failed_add_count += 1;
+                        let record_text = outcome
+                            .upload_records
+                            .iter()
+                            .map(|record| record.message.clone())
+                            .collect::<Vec<String>>()
+                            .join("; ");
+                        failed_lines.push(format!(
+                            "{} ({playlist_id})\n   {title} ({video_id}): {record_text}",
+                            playlist_title(playlist_id)
+                        ));
+                    }
+                    if let Some(status) = &outcome.status_information {
+                        if status.is_quota_error() {
+                            success = false;
+                            push(
+                                &mut messages,
+                                "ERR0004",
+                                format!(
+                                    "Could not add public videos to playlists:\n{}",
+                                    status.message
+                                ),
+                            );
+                            break 'add_loop;
+                        }
+                    }
+                }
+            }
+            if !failed_lines.is_empty() {
+                success = false;
+                push(
+                    &mut messages,
+                    "ERR0005",
+                    format!(
+                        "These videos could not be added to playlist:\n{}",
+                        failed_lines.join("\n")
+                    ),
+                );
+            }
+            if !added_lines.is_empty() {
+                push(
+                    &mut messages,
+                    "INF0012",
+                    format!(
+                        "Added these videos to playlists:\n{}",
+                        added_lines.join("\n")
+                    ),
+                );
+            }
+            serialize_all_uploads(state)?;
+        }
+    }
+
+    // --- finish (C# 541-556): stamp + immediate settings serialize ---
+    let finished_at = now_wall_clock();
+    {
+        let mut settings = state.store.settings_snapshot();
+        settings.last_auto_add_to_playlist = finished_at;
+        state.store.set_settings(settings);
+    }
+    state
+        .store
+        .serialize_settings()
+        .map_err(|error| error.to_string())?;
+    if settings_snapshot.auto_set_playlists {
+        push(
+            &mut messages,
+            "INF0018",
+            "Auto setting playlists is enabled; the automatic timer arrives in a later phase."
+                .to_string(),
+        );
+    } else {
+        push(
+            &mut messages,
+            "INF0019",
+            "Autosetting playlists is disabled.".to_string(),
+        );
+    }
+    Ok(AutoSetPlaylistsResultView {
+        success,
+        added_count,
+        already_in_playlist_count,
+        not_public_count,
+        removed_playlist_count,
+        not_existing_upload_count,
+        failed_add_count,
+        messages: messages
+            .iter()
+            .map(StatusInformationView::from_status_information)
+            .collect(),
+        last_auto_add_to_playlist: finished_at,
+    })
+}
+
+/// `run_auto_set_playlists` core on the production endpoints.
+pub async fn run_auto_set_playlists_impl(
+    state: &AppState,
+) -> Result<AutoSetPlaylistsResultView, String> {
+    run_auto_set_playlists_with_endpoints(
+        state,
+        crate::youtube::PLAYLIST_ITEMS_ENDPOINT,
+        crate::youtube::VIDEOS_ENDPOINT,
+        crate::youtube::PLAYLIST_ITEMS_ENDPOINT,
+    )
+    .await
+}
+
+/// `run_auto_set_playlists` command: manual auto-set pass over all
+/// accounts (timer is Phase 6); stamps
+/// `settings.last_auto_add_to_playlist` and returns a secret-free
+/// outcome summary.
+#[tauri::command]
+pub async fn run_auto_set_playlists(
+    state: tauri::State<'_, AppState>,
+) -> Result<AutoSetPlaylistsResultView, String> {
+    run_auto_set_playlists_impl(state.inner()).await
+}
+
+// ---------------------------------------------------------------------------
 // Auth + upload runner (Task 5)
 // ---------------------------------------------------------------------------
 
@@ -2996,6 +3873,7 @@ mod tests {
             runner,
             sign_in_cancel: std::sync::Mutex::new(std::collections::HashMap::new()),
             session_claim: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            auto_set_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             resume_uploads: std::sync::atomic::AtomicBool::new(true),
         }
     }
@@ -3200,6 +4078,460 @@ mod tests {
 
         let session_claim = app.state::<AppState>().session_claim.clone();
         assert!(!session_claim.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    // --- Task 8: accounts + auto-set playlists ---
+
+    fn task8_account(guid: &str, name: &str) -> YoutubeAccount {
+        YoutubeAccount {
+            guid: Uuid::parse_str(guid).unwrap(),
+            name: name.to_string(),
+            refresh_token: Some("test-refresh-token".to_string()),
+            refresh_token_custom_api_credentials: None,
+        }
+    }
+
+    fn task8_template(
+        guid: &str,
+        account: Uuid,
+        playlist_id: Option<&str>,
+        set_after: bool,
+        upload_ids: Vec<Uuid>,
+    ) -> crate::domain::template::Template {
+        crate::domain::template::Template {
+            guid: Uuid::parse_str(guid).unwrap(),
+            created: stamp(),
+            last_modified: stamp(),
+            name: format!("Template {guid}"),
+            title: None,
+            description: None,
+            tags: Vec::new(),
+            visibility: Visibility::Private,
+            upload_ids,
+            image_file_path: None,
+            template_mode: crate::domain::enums::TemplateMode::FolderBased,
+            root_folder_path: None,
+            part_of_file_name: None,
+            thumbnail_folder_path: None,
+            thumbnail_fallback_file_path: None,
+            is_default: false,
+            placeholder_folder_path: None,
+            playlist_id: playlist_id.map(str::to_string),
+            use_publish_at_schedule: false,
+            publish_at_schedule: None,
+            set_playlist_after_publication: set_after,
+            video_language: None,
+            description_language: None,
+            category_id: None,
+            youtube_account_id: account,
+            enable_automation: false,
+            automation_settings: None,
+        }
+    }
+
+    fn task8_upload(
+        guid: &str,
+        account: Uuid,
+        template_id: Option<Uuid>,
+        status: UplStatus,
+        video_id: Option<&str>,
+        playlist_id: Option<&str>,
+    ) -> Upload {
+        Upload {
+            guid: Uuid::parse_str(guid).unwrap(),
+            title: format!("Upload {guid}"),
+            status,
+            video_id: video_id.map(str::to_string),
+            playlist_id: playlist_id.map(str::to_string),
+            template_id,
+            youtube_account_id: account,
+            ..sample_upload()
+        }
+    }
+
+    #[test]
+    fn task8_create_and_rename_account_persist_immediately() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        assert!(create_account_impl(&state, "   ".to_string()).is_err());
+
+        let created = create_account_impl(&state, "New Acc".to_string()).unwrap();
+        assert_eq!(created.name, "New Acc");
+        assert!(!created.is_authenticated);
+        let account_file = std::fs::read_to_string(tmp.path().join("accountlist.json")).unwrap();
+        assert!(account_file.contains("New Acc"), "{account_file}");
+
+        let renamed =
+            update_account_name_impl(&state, created.guid, "Renamed Acc".to_string()).unwrap();
+        assert_eq!(renamed.name, "Renamed Acc");
+        assert_eq!(renamed.guid, created.guid);
+        let account_file = std::fs::read_to_string(tmp.path().join("accountlist.json")).unwrap();
+        assert!(account_file.contains("Renamed Acc"), "{account_file}");
+        assert!(!account_file.contains("New Acc"), "{account_file}");
+
+        assert!(update_account_name_impl(&state, Uuid::new_v4(), "X".to_string()).is_err());
+    }
+
+    #[test]
+    fn task8_delete_account_cascades_and_persists_survivor_sets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let victim = Uuid::parse_str("aaaaaaaa-1111-4111-8111-111111111111").unwrap();
+        let survivor = Uuid::parse_str("bbbbbbbb-2222-4222-8222-222222222222").unwrap();
+        let t_victim = task8_template(
+            "cccccccc-1111-4111-8111-111111111111",
+            victim,
+            Some("PL-VICTIM"),
+            false,
+            vec![
+                Uuid::parse_str("dddddddd-1111-4111-8111-111111111111").unwrap(),
+                Uuid::parse_str("dddddddd-2222-4222-8222-222222222222").unwrap(),
+            ],
+        );
+        let t_survivor_guid = Uuid::parse_str("cccccccc-2222-4222-8222-222222222222").unwrap();
+        let u_survivor = Uuid::parse_str("dddddddd-3333-4333-8333-333333333333").unwrap();
+        let graph = ContentGraph {
+            accounts: vec![
+                task8_account(&victim.to_string(), "Victim"),
+                task8_account(&survivor.to_string(), "Survivor"),
+            ],
+            playlists: vec![
+                Playlist {
+                    playlist_id: "PL-VICTIM".to_string(),
+                    title: "Victim Playlist".to_string(),
+                    created: stamp(),
+                    last_modified: stamp(),
+                    not_exists_on_youtube: false,
+                    youtube_account_id: victim,
+                },
+                Playlist {
+                    playlist_id: "PL-SURVIVOR".to_string(),
+                    title: "Survivor Playlist".to_string(),
+                    created: stamp(),
+                    last_modified: stamp(),
+                    not_exists_on_youtube: false,
+                    youtube_account_id: survivor,
+                },
+            ],
+            templates: vec![
+                t_victim.clone(),
+                task8_template(
+                    &t_survivor_guid.to_string(),
+                    survivor,
+                    Some("PL-SURVIVOR"),
+                    false,
+                    vec![u_survivor],
+                ),
+            ],
+            uploads_all: vec![
+                task8_upload(
+                    "dddddddd-1111-4111-8111-111111111111",
+                    victim,
+                    Some(t_victim.guid),
+                    UplStatus::Finished,
+                    Some("vid-victim-1"),
+                    None,
+                ),
+                task8_upload(
+                    "dddddddd-2222-4222-8222-222222222222",
+                    victim,
+                    Some(t_victim.guid),
+                    UplStatus::ReadyForUpload,
+                    None,
+                    None,
+                ),
+                task8_upload(
+                    &u_survivor.to_string(),
+                    survivor,
+                    Some(t_survivor_guid),
+                    UplStatus::ReadyForUpload,
+                    None,
+                    Some("PL-SURVIVOR"),
+                ),
+            ],
+            upload_list_order: vec![
+                Uuid::parse_str("dddddddd-1111-4111-8111-111111111111").unwrap(),
+                Uuid::parse_str("dddddddd-2222-4222-8222-222222222222").unwrap(),
+                u_survivor,
+            ],
+        };
+        state.store.replace_graph(graph);
+
+        let result = delete_account_impl(&state, victim).unwrap();
+        assert_eq!(result.removed_uploads, 2);
+        assert_eq!(result.removed_templates, 1);
+        assert_eq!(result.removed_playlists, 1);
+
+        let after = state.store.graph_snapshot();
+        assert_eq!(after.accounts.len(), 1);
+        assert_eq!(after.accounts[0].guid, survivor);
+        assert_eq!(after.templates.len(), 1);
+        assert_eq!(after.templates[0].guid, t_survivor_guid);
+        assert_eq!(after.playlists.len(), 1);
+        assert_eq!(after.playlists[0].playlist_id, "PL-SURVIVOR");
+        assert_eq!(after.uploads_all.len(), 1);
+        assert_eq!(after.uploads_all[0].guid, u_survivor);
+        assert_eq!(after.upload_list_order, vec![u_survivor]);
+
+        // all affected lists persisted synchronously
+        let accounts_file = std::fs::read_to_string(tmp.path().join("accountlist.json")).unwrap();
+        assert!(!accounts_file.contains("Victim"), "{accounts_file}");
+        assert!(accounts_file.contains("Survivor"), "{accounts_file}");
+        let templates_file = std::fs::read_to_string(tmp.path().join("templatelist.json")).unwrap();
+        assert!(!templates_file.contains(&t_victim.guid.to_string()), "{templates_file}");
+        assert!(templates_file.contains(&t_survivor_guid.to_string()), "{templates_file}");
+        let playlists_file = std::fs::read_to_string(tmp.path().join("playlistlist.json")).unwrap();
+        assert!(!playlists_file.contains("PL-VICTIM"), "{playlists_file}");
+        assert!(playlists_file.contains("PL-SURVIVOR"), "{playlists_file}");
+        let uploads_file = std::fs::read_to_string(tmp.path().join("uploads.json")).unwrap();
+        assert!(!uploads_file.contains("vid-victim-1"), "{uploads_file}");
+        let list_file = std::fs::read_to_string(tmp.path().join("uploadlist.json")).unwrap();
+        assert!(list_file.contains(&u_survivor.to_string()), "{list_file}");
+        assert!(
+            !list_file.contains("dddddddd-1111-4111-8111-111111111111"),
+            "{list_file}"
+        );
+
+        // last-account refusal + unknown account
+        let last_error = delete_account_impl(&state, survivor).unwrap_err();
+        assert!(last_error.contains("last"), "{last_error}");
+        assert!(delete_account_impl(&state, Uuid::new_v4()).is_err());
+    }
+
+    #[tokio::test]
+    async fn task8_run_auto_set_playlists_groups_skips_gates_and_adds() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = test_state(tmp.path());
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "ya29.query-token",
+                "expires_in": 3600,
+                "token_type": "Bearer"
+            })))
+            .mount(&server)
+            .await;
+        // PL1 currently contains only vid-already on YouTube.
+        Mock::given(method("GET"))
+            .and(path("/playlistItems"))
+            .and(query_param("playlistId", "PL1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "items": [{ "snippet": { "resourceId": { "videoId": "vid-already" } } }]
+            })))
+            .mount(&server)
+            .await;
+        // vid-added is public, vid-private is not.
+        Mock::given(method("GET"))
+            .and(path("/videos"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "items": [
+                    { "id": "vid-added", "status": { "privacyStatus": "public" } },
+                    { "id": "vid-private", "status": { "privacyStatus": "private" } }
+                ]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/playlistItems"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .mount(&server)
+            .await;
+        state.token_service = Arc::new(crate::youtube::TokenService::with_token_endpoint(
+            format!("{}/token", server.uri()),
+        ));
+
+        let account = Uuid::parse_str(ACCT).unwrap();
+        let t_main = Uuid::parse_str(T1).unwrap();
+        let t_other = Uuid::parse_str("61ed37cf-2e7c-4f98-8348-9b469a76fc67").unwrap();
+        let guids = [
+            "11111111-0000-4000-8000-000000000001",
+            "11111111-0000-4000-8000-000000000002",
+            "11111111-0000-4000-8000-000000000003",
+            "11111111-0000-4000-8000-000000000004",
+            "11111111-0000-4000-8000-000000000005",
+            "11111111-0000-4000-8000-000000000006",
+        ];
+        let parsed: Vec<Uuid> = guids.iter().map(|g| Uuid::parse_str(g).unwrap()).collect();
+        let graph = ContentGraph {
+            accounts: vec![task8_account(ACCT, "Main")],
+            playlists: vec![Playlist {
+                playlist_id: "PL1".to_string(),
+                title: "Main Playlist".to_string(),
+                created: stamp(),
+                last_modified: stamp(),
+                not_exists_on_youtube: false,
+                youtube_account_id: account,
+            }],
+            templates: vec![
+                task8_template(&t_main.to_string(), account, Some("PL1"), true, parsed[..4].to_vec()),
+                task8_template(&t_other.to_string(), account, Some("PL1"), false, vec![parsed[5]]),
+            ],
+            uploads_all: vec![
+                task8_upload(&guids[0], account, Some(t_main), UplStatus::Finished, Some("vid-already"), None),
+                task8_upload(&guids[1], account, Some(t_main), UplStatus::Finished, Some("vid-added"), None),
+                task8_upload(&guids[2], account, Some(t_main), UplStatus::Finished, Some("vid-private"), None),
+                task8_upload(&guids[3], account, Some(t_main), UplStatus::ReadyForUpload, Some("vid-unfinished"), None),
+                task8_upload(&guids[4], account, Some(t_main), UplStatus::Finished, Some("vid-hasplaylist"), Some("PL1")),
+                task8_upload(&guids[5], account, Some(t_other), UplStatus::Finished, Some("vid-other-template"), None),
+            ],
+            upload_list_order: parsed.clone(),
+        };
+        state.store.replace_graph(graph);
+        let before_stamp = state.store.settings_snapshot().last_auto_add_to_playlist;
+
+        let result = run_auto_set_playlists_with_endpoints(
+            &state,
+            &format!("{}/playlistItems", server.uri()),
+            &format!("{}/videos", server.uri()),
+            &format!("{}/playlistItems", server.uri()),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.added_count, 1, "{result:?}");
+        assert_eq!(result.already_in_playlist_count, 1, "{result:?}");
+        assert_eq!(result.not_public_count, 1, "{result:?}");
+        assert_eq!(result.failed_add_count, 0, "{result:?}");
+        assert!(!result.success, "already-in removal clears success: {result:?}");
+        let codes: Vec<&str> = result.messages.iter().map(|m| m.code.as_str()).collect();
+        assert!(codes.contains(&"INF0008"), "{codes:?}");
+        assert!(codes.contains(&"INF0012"), "{codes:?}");
+
+        let after = state.store.graph_snapshot();
+        let playlist_of = |guid: Uuid| {
+            after
+                .uploads_all
+                .iter()
+                .find(|u| u.guid == guid)
+                .unwrap()
+                .playlist_id
+                .clone()
+        };
+        assert_eq!(playlist_of(parsed[0]).as_deref(), Some("PL1")); // already-in assigned
+        assert_eq!(playlist_of(parsed[1]).as_deref(), Some("PL1")); // added
+        assert_eq!(playlist_of(parsed[2]), None); // private: gated, no add
+        assert_eq!(playlist_of(parsed[3]), None); // unfinished: not grouped
+        assert_eq!(playlist_of(parsed[5]), None); // template not eligible
+
+        // exactly one add POST (for vid-added)
+        let requests = server.received_requests().await.unwrap();
+        let adds = requests
+            .iter()
+            .filter(|r| r.method == wiremock::http::Method::POST && r.url.path() == "/playlistItems")
+            .count();
+        assert_eq!(adds, 1, "{requests:?}");
+
+        // last-auto-add stamped + persisted
+        let settings_after = state.store.settings_snapshot();
+        assert_ne!(settings_after.last_auto_add_to_playlist, before_stamp);
+        assert_eq!(result.last_auto_add_to_playlist, settings_after.last_auto_add_to_playlist);
+        assert!(tmp.path().join("settings.json").exists());
+        assert!(!state.auto_set_running.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn task8_run_auto_set_playlists_playlist_404_marks_not_exists() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = test_state(tmp.path());
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "ya29.query-token",
+                "expires_in": 3600,
+                "token_type": "Bearer"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/playlistItems"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("gone"))
+            .mount(&server)
+            .await;
+        state.token_service = Arc::new(crate::youtube::TokenService::with_token_endpoint(
+            format!("{}/token", server.uri()),
+        ));
+
+        let account = Uuid::parse_str(ACCT).unwrap();
+        let upload_guid = Uuid::parse_str("11111111-0000-4000-8000-000000000007").unwrap();
+        let graph = ContentGraph {
+            accounts: vec![task8_account(ACCT, "Main")],
+            playlists: vec![Playlist {
+                playlist_id: "PL-GONE".to_string(),
+                title: "Gone Playlist".to_string(),
+                created: stamp(),
+                last_modified: stamp(),
+                not_exists_on_youtube: false,
+                youtube_account_id: account,
+            }],
+            templates: vec![task8_template(
+                T1,
+                account,
+                Some("PL-GONE"),
+                true,
+                vec![upload_guid],
+            )],
+            uploads_all: vec![task8_upload(
+                &upload_guid.to_string(),
+                account,
+                Some(Uuid::parse_str(T1).unwrap()),
+                UplStatus::Finished,
+                Some("vid-x"),
+                None,
+            )],
+            upload_list_order: vec![upload_guid],
+        };
+        state.store.replace_graph(graph);
+
+        let result = run_auto_set_playlists_with_endpoints(
+            &state,
+            &format!("{}/playlistItems", server.uri()),
+            &format!("{}/videos", server.uri()),
+            &format!("{}/playlistItems", server.uri()),
+        )
+        .await
+        .unwrap();
+
+        assert!(!result.success);
+        assert_eq!(result.removed_playlist_count, 1, "{result:?}");
+        assert_eq!(result.added_count, 0);
+        let codes: Vec<&str> = result.messages.iter().map(|m| m.code.as_str()).collect();
+        assert!(codes.contains(&"INF0006"), "{codes:?}");
+        assert!(codes.contains(&"INF0015"), "{codes:?}");
+        let after = state.store.graph_snapshot();
+        assert!(after.playlists[0].not_exists_on_youtube);
+        assert_eq!(after.uploads_all[0].playlist_id, None);
+    }
+
+    #[tokio::test]
+    async fn task8_run_auto_set_playlists_no_eligible_uploads_no_http() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let before_stamp = state.store.settings_snapshot().last_auto_add_to_playlist;
+        // unreachable endpoints: any HTTP attempt would fail the run
+        let result = run_auto_set_playlists_with_endpoints(
+            &state,
+            "http://127.0.0.1:1/playlistItems",
+            "http://127.0.0.1:1/videos",
+            "http://127.0.0.1:1/playlistItems",
+        )
+        .await
+        .unwrap();
+        assert!(result.success);
+        assert_eq!(result.added_count, 0);
+        let codes: Vec<&str> = result.messages.iter().map(|m| m.code.as_str()).collect();
+        assert!(codes.contains(&"INF0016"), "{codes:?}");
+        assert_ne!(
+            state.store.settings_snapshot().last_auto_add_to_playlist,
+            before_stamp
+        );
     }
 
     #[test]
@@ -3798,6 +5130,7 @@ mod task3_tests {
             runner,
             sign_in_cancel: std::sync::Mutex::new(std::collections::HashMap::new()),
             session_claim: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            auto_set_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             resume_uploads: std::sync::atomic::AtomicBool::new(true),
         }
     }

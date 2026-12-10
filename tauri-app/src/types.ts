@@ -213,6 +213,26 @@ export interface FetchYoutubePlaylistsView {
   status_information: StatusInformationView | null;
 }
 
+/** `run_auto_set_playlists` outcome (manual trigger; timer is Phase 6). */
+export interface AutoSetPlaylistsResultView {
+  success: boolean;
+  added_count: number;
+  already_in_playlist_count: number;
+  not_public_count: number;
+  removed_playlist_count: number;
+  not_existing_upload_count: number;
+  failed_add_count: number;
+  messages: StatusInformationView[];
+  last_auto_add_to_playlist: NaiveDateTime;
+}
+
+/** Counts removed by the `delete_account` cascade. */
+export interface DeleteAccountResultView {
+  removed_uploads: number;
+  removed_templates: number;
+  removed_playlists: number;
+}
+
 // ---------------------------------------------------------------------------
 // Settings (17 fields minus client_secret + has_client_secret)
 // ---------------------------------------------------------------------------

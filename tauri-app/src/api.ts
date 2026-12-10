@@ -9,13 +9,16 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type Event } from "@tauri-apps/api/event";
 
 import type {
+  AccountView,
   AddFilesOutput,
+  AutoSetPlaylistsResultView,
   BulkDeleteSpec,
   BulkResetAttributesSpec,
   BulkResetStatusSpec,
   CategoryView,
   CreateTemplateInput,
   CultureView,
+  DeleteAccountResultView,
   FetchYoutubePlaylistsView,
   ImageTarget,
   InitialState,
@@ -225,6 +228,11 @@ export function addPlaylists(accountId: Uuid, ids: string[]): Promise<PlaylistVi
   return invoke<PlaylistView[]>("add_playlists", { accountId, ids });
 }
 
+/** Manual auto-set pass (C# `autoSetPlaylistsAsync`); timer is Phase 6. */
+export function runAutoSetPlaylists(): Promise<AutoSetPlaylistsResultView> {
+  return invoke<AutoSetPlaylistsResultView>("run_auto_set_playlists");
+}
+
 // ---------------------------------------------------------------------------
 // Image rendering
 // ---------------------------------------------------------------------------
@@ -254,6 +262,18 @@ export function cancelSignIn(accountGuid: Uuid): Promise<void> {
 
 export function signOut(accountGuid: Uuid): Promise<void> {
   return invoke<void>("sign_out", { accountGuid });
+}
+
+export function createAccount(name: string): Promise<AccountView> {
+  return invoke<AccountView>("create_account", { name });
+}
+
+export function updateAccountName(guid: Uuid, name: string): Promise<AccountView> {
+  return invoke<AccountView>("update_account_name", { guid, name });
+}
+
+export function deleteAccount(accountGuid: Uuid): Promise<DeleteAccountResultView> {
+  return invoke<DeleteAccountResultView>("delete_account", { accountGuid });
 }
 
 export function startUploads(resumeUploads: boolean): Promise<StartUploadsAck> {
