@@ -140,3 +140,5 @@ TOOLCHAIN.md 手順（GNU + MinGW、検証用 RUSTFLAGS）で `cargo test` を�
 | `ensure_first_write_backup`（`json_compat.rs` 内） | **昇格** | 初回書き戻し前バックアップのテスト2件を含む `json_compat` 6件が合格している（「テスト結果」参照）。Phase 1以降の基盤として残す。 |
 | `upload_spike.rs` | **再設計の素地として残す（現形のまま昇格しない）** | 使える形状があるため破棄とはしない。`evaluate_resume` はゴールデンテスト8件付きの判定ロジックであり Phase 3 へ持ち込める。`send_file_chunked` の送信ループ（chunk単位のPUT、`Content-Range`、308継続／200・201完了判定、累積送信バイト数に対するスロットル待ち）は Phase 3設計の素地として残す。ただし現形はモック検証用であり、そのままでは実配線に使えない: セッション開始POSTを含まない、308応答のRangeヘッダによる送信位置の再同期を行わない、デフォルトのリダイレクト方針では308＋Location応答を追従してしまう危険がある（本格配線では `redirect::Policy::none()` が必要）、同期ファイル読みとバッファコピーを前提とし、進捗イベント・キャンセル・キュー統括を含まない。Phase 3で再設計し、実E2Eで検証する。 |
 | `os_windows::ExecutionStateGuard` | **昇格** | 状態遷移テスト2件合格（「テスト結果」参照）。同一スレッド制約は `!Send` のマーカーでコンパイル時に強制されており、`.NET` 側と同一フラグで `SetThreadExecutionState` を呼ぶ実装である。昇格はコード採用の決定であり、基準3のOSレベル効果検証の合格を意味しない（管理者確認が残る点は基準別判定3および上記残件を参照）。 |
+
+> 注記（Phase 1 修正）: 上記の `json_compat.rs`（および同モジュール内の `ensure_first_write_backup`）は Phase 1 で削除され、`domain/` + `persistence/` に置き換わった（バックアップは `persistence/backup.rs`）。上記のモジュール処遇の記述は Phase 0 時点の歴史的記録であり、現行コードの所在を示すものではない。

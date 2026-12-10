@@ -97,12 +97,15 @@ struct ReadResult {
     outcome: ReadOutcome,
     /// A main file (or a used `.bak`) existed, even if corrupt.
     existed: bool,
-    used_bak: bool,
 }
 
 fn try_parse_json_file(path: &Path) -> Option<Value> {
     let text = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&text).ok()
+    // C# StreamReader strips a UTF-8 BOM; serde_json rejects it, so
+    // trim a leading BOM on every parse entry path (main, `.bak`,
+    // settings all funnel through here).
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    serde_json::from_str(text).ok()
 }
 
 fn record_recovery(recovered: &mut Vec<String>, path: &Path) {
@@ -125,7 +128,6 @@ fn read_value_file(path: &Path, recovered: &mut Vec<String>) -> ReadResult {
             return ReadResult {
                 outcome: ReadOutcome::Value(value),
                 existed: true,
-                used_bak: false,
             };
         }
         if bak.exists() {
@@ -134,14 +136,12 @@ fn read_value_file(path: &Path, recovered: &mut Vec<String>) -> ReadResult {
                 return ReadResult {
                     outcome: ReadOutcome::Value(value),
                     existed: true,
-                    used_bak: true,
                 };
             }
         }
         return ReadResult {
             outcome: ReadOutcome::Corrupt,
             existed: true,
-            used_bak: false,
         };
     }
     // Improvement over C#: a missing main with a parseable `.bak`
@@ -152,14 +152,12 @@ fn read_value_file(path: &Path, recovered: &mut Vec<String>) -> ReadResult {
             return ReadResult {
                 outcome: ReadOutcome::Value(value),
                 existed: true,
-                used_bak: true,
             };
         }
     }
     ReadResult {
         outcome: ReadOutcome::Missing,
         existed: false,
-        used_bak: false,
     }
 }
 
@@ -195,20 +193,24 @@ fn repair_playlist_value(obj: &mut Map<String, Value>, known: &HashSet<String>) 
     unknown
 }
 
-/// Category converter repair: an unknown numeric category id
-/// becomes null; reports whether that happened. (Culture strings
-/// are kept verbatim, unknown included — documented deviation, no
-/// flag.)
+/// Category converter repair: any non-null `category` that is not
+/// a known integer category id becomes null (unknown integer,
+/// out-of-range integer, float, string, or any other JSON type);
+/// reports whether that happened. (Culture strings are kept
+/// verbatim, unknown included — documented deviation, no flag.)
 fn repair_category_value(obj: &mut Map<String, Value>) -> bool {
-    let unknown = match obj.get("category") {
-        Some(Value::Number(number)) => match number.as_i64() {
-            Some(id) => i32::try_from(id)
-                .map(|id| Category::by_id(id).is_none())
-                .unwrap_or(true),
-            None => false,
-        },
-        _ => false,
+    let known = match obj.get("category") {
+        None | Some(Value::Null) => true,
+        Some(Value::Number(number)) => {
+            !number.is_f64()
+                && number
+                    .as_i64()
+                    .and_then(|id| i32::try_from(id).ok())
+                    .is_some_and(|id| Category::by_id(id).is_some())
+        }
+        Some(_) => false,
     };
+    let unknown = !known;
     if unknown {
         obj.insert("category".to_string(), Value::Null);
     }
@@ -381,6 +383,7 @@ pub fn load_content(dir: &Path) -> LoadOutcome {
     let mut category_missing = false;
     if let ReadOutcome::Value(Value::Array(items)) = uploads_read.outcome {
         uploads_source_available = true;
+        let mut seen_upload_guids: HashSet<Uuid> = HashSet::new();
         for item in &items {
             let Some(original) = item.as_object() else {
                 loader.flags.mark_all_uploads();
@@ -391,6 +394,10 @@ pub fn load_content(dir: &Path) -> LoadOutcome {
                 loader.flags.mark_all_uploads();
                 continue;
             };
+            if !seen_upload_guids.insert(upload_guid) {
+                // Duplicate GUID: record retained, but not silent.
+                loader.flags.mark_all_uploads();
+            }
             if let Some(template_guid) = original.get("template").and_then(parse_uuid_value) {
                 template_map.insert(upload_guid, template_guid);
             }
@@ -440,6 +447,7 @@ pub fn load_content(dir: &Path) -> LoadOutcome {
         },
         _ => Vec::new(),
     };
+    let mut seen_template_guids: HashSet<Uuid> = HashSet::new();
     for item in &template_items {
         let Some(original) = item.as_object() else {
             template_reserialize = true;
@@ -449,6 +457,10 @@ pub fn load_content(dir: &Path) -> LoadOutcome {
             template_reserialize = true;
             continue;
         };
+        if !seen_template_guids.insert(template_guid) {
+            // Duplicate GUID: record retained, but not silent.
+            template_reserialize = true;
+        }
         let mut repaired = item.clone();
         if let Some(obj) = repaired.as_object_mut() {
             obj.insert("guid".to_string(), Value::String(template_guid.to_string()));
@@ -601,9 +613,9 @@ pub fn load_content(dir: &Path) -> LoadOutcome {
 
 /// Upload-progress restore (C# `deserializeUploadProgress`): only
 /// an upload whose deserialized status was `Uploading` receives
-/// the saved byte count. Returns whether a restore happened. The
-/// progress file is always deleted when it existed (a consumed
-/// `.bak` is deleted too, so the improvement cannot re-apply).
+/// the saved byte count. Returns whether a restore happened. Both
+/// the progress file and its `.bak` are always deleted when either
+/// existed, so consumed progress cannot re-apply.
 fn restore_upload_progress(
     paths: &StoragePaths,
     uploads_all: &mut Vec<crate::domain::upload::Upload>,
@@ -615,7 +627,6 @@ fn restore_upload_progress(
         return false;
     }
     let read = read_value_file(&paths.upload_progress, recovered);
-    let used_bak = read.used_bak;
     let mut restored = false;
     if let ReadOutcome::Value(value) = read.outcome {
         if let Ok(progress) = serde_json::from_value::<UploadProgressRaw>(value) {
@@ -630,12 +641,12 @@ fn restore_upload_progress(
             }
         }
     }
+    // Consumed from any source (main, `.bak`-recovered, or either
+    // corrupt): delete BOTH files so no stale progress can re-apply.
     if main_exists {
         let _ = std::fs::remove_file(&paths.upload_progress);
     }
-    if used_bak {
-        let _ = std::fs::remove_file(&bak);
-    }
+    let _ = std::fs::remove_file(&bak);
     restored
 }
 
@@ -1189,6 +1200,128 @@ mod tests {
             "corrupt progress file is still deleted"
         );
         assert!(!outcome.reserialize.all_uploads);
+    }
+
+    #[test]
+    fn bom_prefixed_accountlist_loads_real_account() {
+        let tmp = tempfile::tempdir().unwrap();
+        let text = format!(
+            "\u{feff}{{\"youtubeAccounts\":[{{\"guid\":\"{ACCT}\",\"name\":\"Real Account\"}}]}}"
+        );
+        std::fs::write(tmp.path().join("accountlist.json"), text).unwrap();
+        let outcome = load_content(tmp.path());
+        assert_eq!(outcome.graph.accounts.len(), 1);
+        assert_eq!(outcome.graph.accounts[0].guid, uid(ACCT));
+        assert_eq!(outcome.graph.accounts[0].name, "Real Account");
+        assert!(
+            !outcome.reserialize.youtube_account_list,
+            "no default-account substitution for a BOM-prefixed valid file"
+        );
+    }
+
+    #[test]
+    fn non_integer_category_normalizes_to_none_on_upload_and_template() {
+        for bad in [serde_json::json!("24"), serde_json::json!(24.5)] {
+            let (_tmp, dir) = copy_fixture("BasicTests_RemoveUploadFinishedWithoutTemplate");
+            let bad_upload = bad.clone();
+            edit_json(&dir, "uploads.json", |value| {
+                for upload in value.as_array_mut().unwrap() {
+                    if upload["guid"] == U_WITH_TEMPLATE {
+                        upload["category"] = bad_upload.clone();
+                    }
+                }
+            });
+            edit_json(&dir, "templatelist.json", |value| {
+                value["templates"][0]["category"] = bad.clone();
+            });
+            let outcome = load_content(&dir);
+            let upload = outcome
+                .graph
+                .upload_by_id(&uid(U_WITH_TEMPLATE))
+                .expect("upload record retained");
+            assert_eq!(upload.category_id, None, "category {bad} normalized");
+            let template = outcome
+                .graph
+                .template_by_id(&uid(FIRST_TMPL))
+                .expect("template record retained");
+            assert_eq!(template.category_id, None, "category {bad} normalized");
+            assert!(outcome.reserialize.all_uploads, "uploads flag for {bad}");
+            assert!(
+                outcome.reserialize.template_list,
+                "templates flag for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn upload_progress_main_with_stale_bak_deletes_both() {
+        let (_tmp, dir) = copy_fixture("BasicTests_RemoveUploadFinishedWithoutTemplate");
+        edit_json(&dir, "uploads.json", |value| {
+            for upload in value.as_array_mut().unwrap() {
+                if upload["guid"] == U_WITH_TEMPLATE {
+                    upload["uploadStatus"] = serde_json::json!("Uploading");
+                }
+            }
+        });
+        let main = dir.join("uploadprogress.json");
+        let bak = dir.join("uploadprogress.json.bak");
+        std::fs::write(
+            &main,
+            format!(r#"{{"uploadGuid":"{U_WITH_TEMPLATE}","bytesSent":777}}"#),
+        )
+        .unwrap();
+        std::fs::write(&bak, "{stale").unwrap();
+        let outcome = load_content(&dir);
+        assert_eq!(
+            outcome
+                .graph
+                .upload_by_id(&uid(U_WITH_TEMPLATE))
+                .unwrap()
+                .bytes_sent,
+            777
+        );
+        assert!(!main.exists() && !bak.exists(), "both progress files gone");
+    }
+
+    #[test]
+    fn upload_progress_both_corrupt_deletes_both_without_restore() {
+        let (_tmp, dir) = copy_fixture("BasicTests_RemoveUploadFinishedWithoutTemplate");
+        let main = dir.join("uploadprogress.json");
+        let bak = dir.join("uploadprogress.json.bak");
+        std::fs::write(&main, "{corrupt").unwrap();
+        std::fs::write(&bak, "{also corrupt").unwrap();
+        let outcome = load_content(&dir);
+        assert_eq!(
+            outcome
+                .graph
+                .upload_by_id(&uid(U_WITH_TEMPLATE))
+                .unwrap()
+                .bytes_sent,
+            0,
+            "no restore applied"
+        );
+        assert!(!main.exists() && !bak.exists(), "both progress files gone");
+    }
+
+    #[test]
+    fn duplicate_upload_and_template_guids_flag_reserialize() {
+        let (_tmp, dir) = copy_fixture("BasicTests_RemoveUploadFinishedWithoutTemplate");
+        edit_json(&dir, "uploads.json", |value| {
+            let first = value.as_array().unwrap()[0].clone();
+            value.as_array_mut().unwrap().push(first);
+        });
+        let outcome = load_content(&dir);
+        assert_eq!(outcome.graph.uploads_all.len(), 3, "duplicate retained");
+        assert!(outcome.reserialize.all_uploads);
+
+        let (_tmp, dir) = copy_fixture("BasicTests_RemoveUploadFinishedWithoutTemplate");
+        edit_json(&dir, "templatelist.json", |value| {
+            let first = value["templates"][0].clone();
+            value["templates"].as_array_mut().unwrap().push(first);
+        });
+        let outcome = load_content(&dir);
+        assert_eq!(outcome.graph.templates.len(), 2, "duplicate retained");
+        assert!(outcome.reserialize.template_list);
     }
 
     #[test]

@@ -52,7 +52,7 @@ impl Default for StatusInformationRaw {
 }
 
 /// One persisted upload record.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct UploadRaw {
     pub guid: Uuid,
@@ -141,5 +141,57 @@ impl Default for UploadRaw {
     }
 }
 
+impl std::fmt::Debug for UploadRaw {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UploadRaw")
+            .field("guid", &self.guid)
+            .field("created", &self.created)
+            .field("last_modified", &self.last_modified)
+            .field("upload_start", &self.upload_start)
+            .field("upload_end", &self.upload_end)
+            .field("file_path", &self.file_path)
+            .field("thumbnail_file_path", &self.thumbnail_file_path)
+            .field("playlist", &self.playlist)
+            .field("template", &self.template)
+            .field("status", &self.status)
+            .field("publish_at", &self.publish_at)
+            .field("status_information", &self.status_information)
+            .field("title", &self.title)
+            .field("description", &self.description)
+            .field("tags", &self.tags)
+            .field("visibility", &self.visibility)
+            .field(
+                "resumable_session_uri",
+                &self.resumable_session_uri.as_ref().map(|_| "<redacted>"),
+            )
+            .field("bytes_sent", &self.bytes_sent)
+            .field("video_id", &self.video_id)
+            .field("not_exists_on_youtube", &self.not_exists_on_youtube)
+            .field("video_language", &self.video_language)
+            .field("description_language", &self.description_language)
+            .field("category", &self.category)
+            .field("youtube_account", &self.youtube_account)
+            .finish()
+    }
+}
+
 /// Root shape of `uploads.json` (a bare array).
 pub type AllUploadsRaw = Vec<UploadRaw>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_redacts_resumable_session_uri() {
+        let raw = UploadRaw {
+            resumable_session_uri: Some(
+                "https://example.invalid/SENTINEL_RAW_SESSION_URI".to_string(),
+            ),
+            ..Default::default()
+        };
+        let debug = format!("{raw:?}");
+        assert!(!debug.contains("SENTINEL_RAW_SESSION_URI"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+    }
+}

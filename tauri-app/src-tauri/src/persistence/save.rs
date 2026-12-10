@@ -11,10 +11,12 @@ use crate::domain::upload::Upload;
 use crate::domain::user_settings::UserSettings;
 use crate::persistence::PersistenceError;
 use crate::persistence::atomic::write_text_atomic;
+use crate::persistence::backup::ensure_first_write_backup;
 use crate::persistence::convert::{
     playlist_to_raw, settings_to_raw, template_to_raw, upload_to_raw, youtube_account_to_raw,
 };
 use crate::persistence::debounce::Debouncer;
+use crate::persistence::load::{load_content, load_settings};
 use crate::persistence::paths::StoragePaths;
 use crate::persistence::raw::account::AccountListRaw;
 use crate::persistence::raw::automation::UploadResultAutomationInfo;
@@ -34,7 +36,7 @@ use uuid::Uuid;
 /// entity pools plus the upload list's GUID order. Settings live
 /// separately on [`ContentStore`] (mirroring the C# split between
 /// content and settings serializers).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ContentGraph {
     pub accounts: Vec<YoutubeAccount>,
     pub playlists: Vec<Playlist>,
@@ -44,6 +46,21 @@ pub struct ContentGraph {
     pub uploads_all: Vec<Upload>,
     /// GUIDs of the upload list, in list order (`uploadlist.json`).
     pub upload_list_order: Vec<Uuid>,
+}
+
+/// Manual `Debug`: summarizes the pools and delegates to the
+/// per-entity `Debug` impls, which redact tokens and session URIs,
+/// so secrets never appear in a formatted graph.
+impl std::fmt::Debug for ContentGraph {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContentGraph")
+            .field("accounts", &self.accounts)
+            .field("playlists", &self.playlists)
+            .field("templates", &self.templates)
+            .field("uploads_all", &self.uploads_all)
+            .field("upload_list_order", &self.upload_list_order)
+            .finish()
+    }
 }
 
 impl ContentGraph {
@@ -242,18 +259,27 @@ pub struct ContentStore {
     enabled: AtomicBool,
     write_state: Mutex<WriteState>,
     write_done: Condvar,
-    debouncer: Mutex<Option<Debouncer>>,
+    debouncer: Mutex<Option<Arc<Debouncer>>>,
     debouncer_target: Arc<Mutex<Option<Weak<ContentStore>>>>,
+    first_write_backup_attempted: AtomicBool,
 }
 
 impl ContentStore {
-    /// Creates a store without a debouncer attached. This is
-    /// safe but synchronous: [`schedule_all_uploads`](Self::schedule_all_uploads)
-    /// / [`schedule_template_list`](Self::schedule_template_list) fall
+    /// Creates an empty store (default graph/settings) without a
+    /// debouncer attached. This is safe but synchronous:
+    /// [`schedule_all_uploads`](Self::schedule_all_uploads) /
+    /// [`schedule_template_list`](Self::schedule_template_list) fall
     /// back to the synchronous serializers (see their docs), so no
     /// save is ever silently lost. Use [`new_arc`](Self::new_arc) /
     /// [`attach_debouncer`](Self::attach_debouncer) for the
     /// coalesced, debounced path.
+    ///
+    /// Production wiring must use [`open`](Self::open), or
+    /// explicitly load then [`replace_graph`](Self::replace_graph) /
+    /// [`set_settings`](Self::set_settings) before the first write.
+    /// The first write of any kind automatically runs the
+    /// first-write backup of existing data files (see
+    /// `ensure_first_write_backup_once`).
     pub fn new(paths: StoragePaths) -> Self {
         Self {
             paths,
@@ -272,7 +298,50 @@ impl ContentStore {
             write_done: Condvar::new(),
             debouncer: Mutex::new(None),
             debouncer_target: Arc::new(Mutex::new(None)),
+            first_write_backup_attempted: AtomicBool::new(false),
         }
+    }
+
+    /// Bundled production wiring: loads content and settings from
+    /// `dir` via the Task 8 loaders, installs them, and enables the
+    /// store. Equivalent to `new` + load + `replace_graph` +
+    /// `set_settings` + enable. The returned store has no debouncer
+    /// attached (wrap in `Arc` and call
+    /// [`attach_debouncer`](Self::attach_debouncer), or use
+    /// [`new_arc`](Self::new_arc) after loading, for debounced
+    /// saves); unattached `schedule_*` calls still save
+    /// synchronously. The first write auto-backs-up existing files.
+    pub fn open(dir: &Path) -> Self {
+        let store = Self::new(StoragePaths::from_dir(dir.to_path_buf()));
+        let outcome = load_content(dir);
+        store.replace_graph(outcome.graph);
+        store.set_settings(load_settings(dir));
+        store.enabled.store(true, Ordering::SeqCst);
+        store
+    }
+
+    /// Runs the first-write backup of existing data files lazily,
+    /// exactly once per store, before the first write of any kind.
+    /// A failure of the backup itself never blocks the save: the
+    /// attempt is recorded and the write proceeds (documented
+    /// tradeoff — a lost backup must not lose the user's edit).
+    fn ensure_first_write_backup_once(&self) {
+        if self
+            .first_write_backup_attempted
+            .swap(true, Ordering::SeqCst)
+        {
+            return;
+        }
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+        let _ = ensure_first_write_backup(&self.paths.dir, &stamp);
+    }
+
+    /// Clones the attached debouncer `Arc`, if any. The store lock
+    /// is dropped before any call into the debouncer (deadlock
+    /// fix: a flush callback waits for the graph lock, while an
+    /// edit thread holding the graph may call `schedule_*`).
+    fn debouncer_arc(&self) -> Option<Arc<Debouncer>> {
+        lock_unpoisoned(&self.debouncer).clone()
     }
 
     /// Creates the store inside an `Arc` with the debouncer attached
@@ -280,6 +349,10 @@ impl ContentStore {
     /// so the store can still be dropped normally). This is the
     /// debounced path; a plain [`new`](Self::new) store falls back
     /// to synchronous saves from its `schedule_*` methods.
+    /// Production wiring must still load state explicitly (see
+    /// [`open`](Self::open) / [`new`](Self::new) docs) — this
+    /// constructor only attaches the debouncer to an empty store;
+    /// the first write auto-backs-up existing files.
     pub fn new_arc(paths: StoragePaths) -> Arc<Self> {
         let store = Arc::new(Self::new(paths));
         store.attach_debouncer();
@@ -295,7 +368,7 @@ impl ContentStore {
         if debouncer.is_none() {
             let on_all = debounce_callback(self.debouncer_target.clone(), true);
             let on_templates = debounce_callback(self.debouncer_target.clone(), false);
-            *debouncer = Some(Debouncer::new(on_all, on_templates));
+            *debouncer = Some(Arc::new(Debouncer::new(on_all, on_templates)));
         }
     }
 
@@ -311,12 +384,11 @@ impl ContentStore {
         if !self.is_enabled() {
             return;
         }
-        let debouncer = lock_unpoisoned(&self.debouncer);
-        if let Some(debouncer) = debouncer.as_ref() {
+        // Clone the Arc and drop the store lock before calling in.
+        if let Some(debouncer) = self.debouncer_arc() {
             debouncer.schedule_all_uploads();
             return;
         }
-        drop(debouncer);
         let _ = self.serialize_all_uploads();
     }
 
@@ -329,12 +401,10 @@ impl ContentStore {
         if !self.is_enabled() {
             return;
         }
-        let debouncer = lock_unpoisoned(&self.debouncer);
-        if let Some(debouncer) = debouncer.as_ref() {
+        if let Some(debouncer) = self.debouncer_arc() {
             debouncer.schedule_template_list();
             return;
         }
-        drop(debouncer);
         let _ = self.serialize_template_list();
     }
 
@@ -344,8 +414,7 @@ impl ContentStore {
     /// safe: in that state `schedule_*` already wrote synchronously,
     /// so nothing is ever pending.
     pub fn flush_pending(&self) {
-        let debouncer = lock_unpoisoned(&self.debouncer);
-        if let Some(debouncer) = debouncer.as_ref() {
+        if let Some(debouncer) = self.debouncer_arc() {
             debouncer.flush_pending();
         }
     }
@@ -392,11 +461,8 @@ impl ContentStore {
         // Flush pending debounced saves while serialization is
         // still enabled (C# StopSerialization order): the
         // debouncer's stop flushes, then disables its thread.
-        {
-            let debouncer = lock_unpoisoned(&self.debouncer);
-            if let Some(debouncer) = debouncer.as_ref() {
-                debouncer.stop();
-            }
+        if let Some(debouncer) = self.debouncer_arc() {
+            debouncer.stop();
         }
         self.enabled.store(false, Ordering::SeqCst);
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -426,6 +492,10 @@ impl ContentStore {
     }
 
     /// Runs `f` with the graph locked.
+    ///
+    /// The closure must only mutate and return: never call
+    /// `serialize_*` or `schedule_*` inside it (those need the
+    /// graph lock themselves). Mutate, return, then save.
     pub fn with_graph_mut<R>(&self, f: impl FnOnce(&mut ContentGraph) -> R) -> R {
         f(&mut lock_unpoisoned(&self.graph))
     }
@@ -463,6 +533,7 @@ impl ContentStore {
         let Some(_guard) = self.begin_write() else {
             return Ok(());
         };
+        self.ensure_first_write_backup_once();
         let _lock = lock_unpoisoned(&self.all_uploads_lock);
         let graph = self.graph_snapshot();
         let raw: Vec<_> = snapshot_all_uploads(&graph)
@@ -477,6 +548,7 @@ impl ContentStore {
         let Some(_guard) = self.begin_write() else {
             return Ok(());
         };
+        self.ensure_first_write_backup_once();
         let _lock = lock_unpoisoned(&self.upload_list_lock);
         let order = lock_unpoisoned(&self.graph).upload_list_order.clone();
         let raw = UploadListRaw {
@@ -490,6 +562,7 @@ impl ContentStore {
         let Some(_guard) = self.begin_write() else {
             return Ok(());
         };
+        self.ensure_first_write_backup_once();
         let _lock = lock_unpoisoned(&self.template_list_lock);
         let templates = lock_unpoisoned(&self.graph).templates.clone();
         let raw = TemplateListRaw {
@@ -503,6 +576,7 @@ impl ContentStore {
         let Some(_guard) = self.begin_write() else {
             return Ok(());
         };
+        self.ensure_first_write_backup_once();
         let _lock = lock_unpoisoned(&self.playlist_list_lock);
         let playlists = lock_unpoisoned(&self.graph).playlists.clone();
         let raw = PlaylistListRaw {
@@ -516,6 +590,7 @@ impl ContentStore {
         let Some(_guard) = self.begin_write() else {
             return Ok(());
         };
+        self.ensure_first_write_backup_once();
         let _lock = lock_unpoisoned(&self.account_list_lock);
         let accounts = lock_unpoisoned(&self.graph).accounts.clone();
         let raw = AccountListRaw {
@@ -532,6 +607,7 @@ impl ContentStore {
         let Some(_guard) = self.begin_write() else {
             return Ok(());
         };
+        self.ensure_first_write_backup_once();
         let _lock = lock_unpoisoned(&self.upload_progress_lock);
         let content = Self::serialize_with_retry(progress)?;
         write_text_atomic(&self.paths.upload_progress, &content)
@@ -541,6 +617,7 @@ impl ContentStore {
         let Some(_guard) = self.begin_write() else {
             return Ok(());
         };
+        self.ensure_first_write_backup_once();
         let _lock = lock_unpoisoned(&self.settings_lock);
         let raw = settings_to_raw(&self.settings_snapshot());
         let content = Self::serialize_with_retry(&raw)?;
@@ -556,6 +633,20 @@ impl ContentStore {
         file_name: &str,
         info: &UploadResultAutomationInfo,
     ) -> Result<(), PersistenceError> {
+        // Single normal path component only: no separators, `..`,
+        // absolute/rooted, or empty names may escape the data dir.
+        let path = Path::new(file_name);
+        let mut components = path.components();
+        let valid = matches!(components.next(), Some(std::path::Component::Normal(_)))
+            && components.next().is_none()
+            && !file_name.contains('/')
+            && !file_name.contains('\\');
+        if !valid {
+            return Err(PersistenceError::InvalidInput(format!(
+                "upload result file name {file_name:?} must be a single file name"
+            )));
+        }
+        self.ensure_first_write_backup_once();
         let _lock = lock_unpoisoned(&self.upload_result_lock);
         let content = Self::serialize_with_retry(info)?;
         write_text_atomic(&self.paths.dir.join(file_name), &content)
@@ -873,6 +964,154 @@ mod tests {
         assert!(rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap());
         stopper.join().unwrap();
         assert!(store.begin_write().is_none());
+    }
+
+    #[test]
+    fn stop_flush_under_held_graph_with_schedule_inside_graph_does_not_deadlock() {
+        // Regression: stop()'s flush runs serialize_* (waits for the
+        // graph lock) while an edit thread holding the graph via
+        // with_graph_mut calls schedule_*. Pre-fix both waited on
+        // each other's locks (store debouncer lock vs graph lock).
+        let (_dir, store) = store_with(fixture_graph());
+        let store = std::sync::Arc::new(store);
+        store.attach_debouncer();
+        store.schedule_all_uploads(); // pending, so stop flushes it
+
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (proceed_tx, proceed_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (scheduled_tx, scheduled_rx) = std::sync::mpsc::channel::<()>();
+        let holder = {
+            let store = store.clone();
+            std::thread::spawn(move || {
+                store.with_graph_mut(|_| {
+                    let _ = held_tx.send(());
+                    let _ = proceed_rx.recv();
+                    store.schedule_all_uploads();
+                    let _ = scheduled_tx.send(());
+                    let _ = release_rx.recv();
+                });
+            })
+        };
+        held_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("holder acquired the graph");
+
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<bool>();
+        let stopper = {
+            let store = store.clone();
+            std::thread::spawn(move || {
+                let _ = stop_tx.send(store.stop());
+            })
+        };
+        assert!(
+            stop_rx.recv_timeout(Duration::from_millis(500)).is_err(),
+            "stop blocks flushing while the graph is held"
+        );
+        let _ = proceed_tx.send(());
+        scheduled_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("schedule_* inside the graph lock must not deadlock with stop");
+        let _ = release_tx.send(());
+        assert!(
+            stop_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            "stop completes after the graph is released"
+        );
+        holder.join().unwrap();
+        stopper.join().unwrap();
+    }
+
+    #[test]
+    fn open_loads_content_and_settings_and_first_write_auto_backs_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("VidUp");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::write(
+            data.join("accountlist.json"),
+            format!(r#"{{"youtubeAccounts":[{{"guid":"{ACCT}","name":"OLD"}}]}}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            data.join("settings.json"),
+            r#"{"networkPackageSizeInBytes": 123}"#,
+        )
+        .unwrap();
+
+        let store = ContentStore::open(&data);
+        assert!(store.is_enabled());
+        assert_eq!(store.graph_snapshot().accounts[0].name, "OLD");
+        assert_eq!(store.settings_snapshot().network_package_size_in_bytes, 123);
+
+        store.serialize_youtube_account_list().unwrap();
+        assert!(data.join(".vidup-tauri-backup-done").exists());
+        let backups: Vec<PathBuf> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("VidUp.backup-"))
+            })
+            .collect();
+        assert_eq!(backups.len(), 1, "exactly one backup dir: {backups:?}");
+        assert!(
+            std::fs::read_to_string(backups[0].join("accountlist.json"))
+                .unwrap()
+                .contains("OLD"),
+            "backup captured the pre-existing file before overwrite"
+        );
+        // A second write does not back up again.
+        store.serialize_youtube_account_list().unwrap();
+        let backups_after: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("VidUp.backup-")
+            })
+            .collect();
+        assert_eq!(backups_after.len(), 1);
+    }
+
+    #[test]
+    fn write_upload_result_rejects_non_single_component_names() {
+        let (dir, store) = store_with(ContentGraph::default());
+        let info = UploadResultAutomationInfo {
+            template_name: None,
+            uploaded_files: BTreeMap::new(),
+        };
+        let absolute = std::env::temp_dir()
+            .join("evil.json")
+            .to_string_lossy()
+            .into_owned();
+        for bad in [
+            "../evil.json",
+            "a/b.json",
+            "a\\b.json",
+            absolute.as_str(),
+            "",
+        ] {
+            let result = store.write_upload_result(bad, &info);
+            assert!(
+                matches!(result, Err(PersistenceError::InvalidInput(_))),
+                "{bad:?} must be rejected, got {result:?}"
+            );
+        }
+        store.write_upload_result("ok-result.json", &info).unwrap();
+        assert!(dir.path().join("ok-result.json").exists());
+    }
+
+    #[test]
+    fn content_graph_debug_redacts_account_and_upload_secrets() {
+        let mut graph = fixture_graph();
+        graph.accounts[0].refresh_token = Some("SENTINEL_GRAPH_TOKEN".to_string());
+        graph.uploads_all[0].resumable_session_uri =
+            Some("https://example.invalid/SENTINEL_GRAPH_URI".to_string());
+        let debug = format!("{graph:?}");
+        assert!(!debug.contains("SENTINEL_GRAPH_TOKEN"), "{debug}");
+        assert!(!debug.contains("SENTINEL_GRAPH_URI"), "{debug}");
     }
 
     #[test]

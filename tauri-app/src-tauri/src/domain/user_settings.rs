@@ -7,7 +7,7 @@ use crate::domain::schedule::dotnet_min_naive;
 use chrono::NaiveDateTime;
 
 /// User/application settings.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct UserSettings {
     pub trace: bool,
     pub trace_level: TraceLevel,
@@ -26,6 +26,51 @@ pub struct UserSettings {
     pub keep_last_upload_per_template: bool,
     pub keep_last_upload_per_template_side: bool,
     pub automation_delay_in_seconds: i32,
+}
+
+impl std::fmt::Debug for UserSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UserSettings")
+            .field("trace", &self.trace)
+            .field("trace_level", &self.trace_level)
+            .field("auto_set_playlists", &self.auto_set_playlists)
+            .field("last_auto_add_to_playlist", &self.last_auto_add_to_playlist)
+            .field("window_width", &self.window_width)
+            .field("window_height", &self.window_height)
+            .field("window_left", &self.window_left)
+            .field("window_top", &self.window_top)
+            .field("video_languages_filter", &self.video_languages_filter)
+            .field(
+                "postpone_post_upload_action_process_name",
+                &self.postpone_post_upload_action_process_name,
+            )
+            .field(
+                "use_custom_youtube_api_credentials",
+                &self.use_custom_youtube_api_credentials,
+            )
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "network_package_size_in_bytes",
+                &self.network_package_size_in_bytes,
+            )
+            .field(
+                "keep_last_upload_per_template",
+                &self.keep_last_upload_per_template,
+            )
+            .field(
+                "keep_last_upload_per_template_side",
+                &self.keep_last_upload_per_template_side,
+            )
+            .field(
+                "automation_delay_in_seconds",
+                &self.automation_delay_in_seconds,
+            )
+            .finish()
+    }
 }
 
 impl Default for UserSettings {
@@ -87,6 +132,17 @@ mod tests {
             automation_delay_in_seconds: 0,
         };
         assert_eq!(UserSettings::default(), expected);
+    }
+
+    #[test]
+    fn debug_redacts_client_secret() {
+        let settings = UserSettings {
+            client_secret: Some("SENTINEL_CLIENT_SECRET".to_string()),
+            ..Default::default()
+        };
+        let debug = format!("{settings:?}");
+        assert!(!debug.contains("SENTINEL_CLIENT_SECRET"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
     }
 
     #[test]

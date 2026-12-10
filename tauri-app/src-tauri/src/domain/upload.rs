@@ -100,7 +100,7 @@ pub fn tags_character_count(tags: &[String]) -> usize {
 }
 
 /// One upload and its persisted state.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Upload {
     pub guid: Uuid,
     pub created: NaiveDateTime,
@@ -133,6 +133,41 @@ pub struct Upload {
     pub youtube_account_id: Uuid,
 }
 
+impl std::fmt::Debug for Upload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Upload")
+            .field("guid", &self.guid)
+            .field("created", &self.created)
+            .field("last_modified", &self.last_modified)
+            .field("upload_start", &self.upload_start)
+            .field("upload_end", &self.upload_end)
+            .field("file_path", &self.file_path)
+            .field("thumbnail_file_path", &self.thumbnail_file_path)
+            .field("playlist_id", &self.playlist_id)
+            .field("template_id", &self.template_id)
+            .field("status", &self.status)
+            .field("status_on_deserialization", &self.status_on_deserialization)
+            .field("publish_at", &self.publish_at)
+            .field("status_information", &self.status_information)
+            .field("title", &self.title)
+            .field("description", &self.description)
+            .field("tags", &self.tags)
+            .field("visibility", &self.visibility)
+            .field(
+                "resumable_session_uri",
+                &self.resumable_session_uri.as_ref().map(|_| "<redacted>"),
+            )
+            .field("bytes_sent", &self.bytes_sent)
+            .field("video_id", &self.video_id)
+            .field("not_exists_on_youtube", &self.not_exists_on_youtube)
+            .field("video_language", &self.video_language)
+            .field("description_language", &self.description_language)
+            .field("category_id", &self.category_id)
+            .field("youtube_account_id", &self.youtube_account_id)
+            .finish()
+    }
+}
+
 impl Upload {
     /// Post-load normalization, mirroring C# `[OnDeserialized]`
     /// (`Upload.cs:518-539`): record the on-disk status in
@@ -145,6 +180,9 @@ impl Upload {
     /// the same C# method happens in the raw DTO layer (Task 7),
     /// because domain `Vec` fields cannot be `null`.
     pub fn normalize_after_load(&mut self) {
+        if self.status_on_deserialization.is_some() {
+            return;
+        }
         self.status_on_deserialization = Some(self.status);
         if self.status == UplStatus::Uploading {
             self.status = UplStatus::Stopped;
@@ -525,6 +563,27 @@ mod tests {
             upload.status_on_deserialization,
             Some(UplStatus::ReadyForUpload)
         );
+    }
+
+    #[test]
+    fn normalize_after_load_is_idempotent_on_second_call() {
+        let mut upload = sample_upload(UplStatus::Uploading);
+        upload.normalize_after_load();
+        upload.normalize_after_load();
+        assert_eq!(upload.status_on_deserialization, Some(UplStatus::Uploading));
+        assert_eq!(upload.status, UplStatus::Stopped);
+        assert_eq!(upload.status_information.len(), 1);
+        assert_eq!(upload.tags, vec!["tag".to_string()]);
+    }
+
+    #[test]
+    fn debug_redacts_resumable_session_uri() {
+        let mut upload = sample_upload(UplStatus::ReadyForUpload);
+        upload.resumable_session_uri =
+            Some("https://example.invalid/SENTINEL_SESSION_URI".to_string());
+        let debug = format!("{upload:?}");
+        assert!(!debug.contains("SENTINEL_SESSION_URI"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
     }
 
     #[test]

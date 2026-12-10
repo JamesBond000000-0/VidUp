@@ -9,12 +9,32 @@
 use uuid::Uuid;
 
 /// A YouTube account with its OAuth refresh tokens.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct YoutubeAccount {
     pub guid: Uuid,
     pub name: String,
     pub refresh_token: Option<String>,
     pub refresh_token_custom_api_credentials: Option<String>,
+}
+
+impl std::fmt::Debug for YoutubeAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("YoutubeAccount")
+            .field("guid", &self.guid)
+            .field("name", &self.name)
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "refresh_token_custom_api_credentials",
+                &self
+                    .refresh_token_custom_api_credentials
+                    .as_ref()
+                    .map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl YoutubeAccount {
@@ -81,6 +101,17 @@ mod tests {
         assert_eq!(account.active_refresh_token(false), None);
         assert_eq!(account.active_refresh_token(true), None);
         assert!(!account.is_authenticated(false));
+    }
+
+    #[test]
+    fn debug_redacts_refresh_tokens() {
+        let mut account = sample_account();
+        account.refresh_token = Some("SENTINEL_REFRESH_TOKEN".to_string());
+        account.refresh_token_custom_api_credentials = Some("SENTINEL_CUSTOM_TOKEN".to_string());
+        let debug = format!("{account:?}");
+        assert!(!debug.contains("SENTINEL_REFRESH_TOKEN"), "{debug}");
+        assert!(!debug.contains("SENTINEL_CUSTOM_TOKEN"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
     }
 
     #[test]

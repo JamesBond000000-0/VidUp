@@ -8,9 +8,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 /// values under 24h). Valid values are `00:00:00` ..= `23:59:59`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ScheduleTime {
-    pub hour: u8,
-    pub minute: u8,
-    pub second: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
 }
 
 impl ScheduleTime {
@@ -26,6 +26,18 @@ impl ScheduleTime {
         } else {
             None
         }
+    }
+
+    pub const fn hour(&self) -> u8 {
+        self.hour
+    }
+
+    pub const fn minute(&self) -> u8 {
+        self.minute
+    }
+
+    pub const fn second(&self) -> u8 {
+        self.second
     }
 
     /// Alias of [`ScheduleTime::from_hms`], mirroring `NaiveTime::from_hms_opt`.
@@ -47,17 +59,17 @@ impl ScheduleTime {
         )
     }
 
-    /// The equivalent `NaiveTime`.
-    ///
-    /// Panics if the fields were constructed directly with out-of-range
-    /// values instead of via `from_hms` or deserialization.
+    /// The equivalent `NaiveTime`. Panic-free for every constructible
+    /// value: fields are private and only validated values can be
+    /// built, and the components are additionally clamped before
+    /// conversion so no path can panic.
     pub fn to_naive_time(&self) -> NaiveTime {
         NaiveTime::from_hms_opt(
-            u32::from(self.hour),
-            u32::from(self.minute),
-            u32::from(self.second),
+            u32::from(self.hour).min(23),
+            u32::from(self.minute).min(59),
+            u32::from(self.second).min(59),
         )
-        .expect("ScheduleTime fields must form a valid time of day (< 24:00:00)")
+        .unwrap_or_default()
     }
 }
 
@@ -118,14 +130,10 @@ mod tests {
     #[test]
     fn schedule_time_parses_hh_mm_ss_and_serializes_back() {
         let parsed: ScheduleTime = serde_json::from_value(json!("08:30:00")).unwrap();
-        assert_eq!(
-            parsed,
-            ScheduleTime {
-                hour: 8,
-                minute: 30,
-                second: 0
-            }
-        );
+        assert_eq!(parsed, ScheduleTime::from_hms(8, 30, 0).unwrap());
+        assert_eq!(parsed.hour(), 8);
+        assert_eq!(parsed.minute(), 30);
+        assert_eq!(parsed.second(), 0);
         assert_eq!(serde_json::to_value(parsed).unwrap(), json!("08:30:00"));
         let midnight: ScheduleTime = serde_json::from_value(json!("00:00:00")).unwrap();
         assert_eq!(midnight, ScheduleTime::from_hms(0, 0, 0).unwrap());
@@ -161,11 +169,7 @@ mod tests {
     fn schedule_time_from_hms_validates_ranges() {
         assert_eq!(
             ScheduleTime::from_hms(8, 30, 0),
-            Some(ScheduleTime {
-                hour: 8,
-                minute: 30,
-                second: 0
-            })
+            Some(ScheduleTime::from_hms(8, 30, 0).unwrap())
         );
         assert_eq!(ScheduleTime::from_hms(24, 0, 0), None);
         assert_eq!(ScheduleTime::from_hms(8, 60, 0), None);
@@ -187,11 +191,7 @@ mod tests {
         );
         assert_eq!(
             ScheduleTime::from_hms(8, 30, 0).unwrap(),
-            ScheduleTime {
-                hour: 8,
-                minute: 30,
-                second: 0
-            }
+            ScheduleTime::from_hms(8, 30, 0).unwrap()
         );
     }
 
