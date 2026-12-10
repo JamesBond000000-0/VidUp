@@ -1,9 +1,12 @@
 pub mod auth;
 pub mod client;
 pub mod credentials;
+pub mod dto;
 pub mod error;
+pub mod playlists;
 pub mod token;
 pub mod token_cache;
+pub mod videos;
 
 pub use auth::{
     AuthService, BrowserOpener, TokenCacheRemover, build_authorization_url, pkce_challenge,
@@ -11,9 +14,22 @@ pub use auth::{
 };
 pub use client::{standard_client, upload_client};
 pub use credentials::{CredentialSnapshot, resolve_credentials};
+pub use dto::{
+    YoutubePlaylistItemPostRequest, YoutubePlaylistItemPostRequestResourceId,
+    YoutubePlaylistItemPostRequestSnippet, YoutubePlaylistItemsGetResponse,
+    YoutubePlaylistItemsGetResponsePlaylistItem, YoutubePlaylistItemsGetResponseResourceId,
+    YoutubePlaylistItemsGetResponseSnippet, YoutubePlaylistsGetResponse,
+    YoutubePlaylistsGetResponsePlaylist, YoutubePlaylistsGetResponseSnippet,
+    YoutubeVideosGetResponse, YoutubeVideosGetResponseStatus, YoutubeVideosGetResponseVideo,
+};
 pub use error::{
     HttpStatusError, YoutubeError, create_generic_status_information,
     create_http_status_information,
 };
+pub use playlists::{
+    GetPlaylistItemsOutcome, GetPlaylistsOutcome, PLAYLIST_ITEMS_ENDPOINT, PLAYLISTS_ENDPOINT,
+    PlaylistApi, PlaylistItemsInput, get_playlist_items, get_playlists,
+};
 pub use token::{AccessToken, parse_access_token_response, refresh_token_to_store};
 pub use token_cache::{TOKEN_REFRESH_MARGIN, TokenService};
+pub use videos::{IsPublicOutcome, VIDEOS_ENDPOINT, is_public};
