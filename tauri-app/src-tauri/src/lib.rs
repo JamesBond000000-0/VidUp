@@ -64,6 +64,25 @@ pub struct AppState {
     pub resume_uploads: AtomicBool,
 }
 
+impl AppState {
+    /// Flushes pending debounced saves and stops the store
+    /// (final-review Important 2: the 250 ms trailing window must
+    /// not lose edits on exit). `ContentStore::stop` flushes the
+    /// debouncer first, then drains open writes; both the debouncer
+    /// and the store stop are idempotent, so a second call (close
+    /// handler plus any exit hook) is a safe no-op.
+    pub fn flush_pending_saves(&self) {
+        let _ = self.store.stop();
+    }
+}
+
+/// Flushes pending debounced saves on `state` (see
+/// [`AppState::flush_pending_saves`]); used by the window-close
+/// handler in [`run`].
+pub fn flush_pending_saves(state: &AppState) {
+    state.flush_pending_saves();
+}
+
 /// Resolves the data directory the C# way: `appsettings.json`
 /// folder suffix next to the executable (or the env override),
 /// then `Documents\VidUp{suffix}`.
@@ -161,6 +180,16 @@ pub fn run() {
                 resume_uploads: AtomicBool::new(true),
             });
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+                // Flush pending debounced saves synchronously BEFORE
+                // exit proceeds. Deliberately no `prevent_default()`:
+                // the close continues right after the flush.
+                if let Some(state) = window.app_handle().try_state::<AppState>() {
+                    flush_pending_saves(state.inner());
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_initial_state,

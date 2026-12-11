@@ -377,7 +377,10 @@ impl SettingsView {
             keep_last_upload_per_template: settings.keep_last_upload_per_template,
             keep_last_upload_per_template_side: settings.keep_last_upload_per_template_side,
             automation_delay_in_seconds: settings.automation_delay_in_seconds,
-            has_client_secret: settings.client_secret.is_some(),
+            has_client_secret: settings
+                .client_secret
+                .as_deref()
+                .is_some_and(|secret| !secret.is_empty()),
         }
     }
 }
@@ -740,6 +743,10 @@ mod tests {
         assert_eq!(object.len(), 17, "{json}");
         let no_secret = SettingsView::from_settings(&UserSettings::default());
         assert!(!no_secret.has_client_secret);
+        // Legacy disk value Some("") must not misreport a secret (final-review #5).
+        let mut empty_secret = UserSettings::default();
+        empty_secret.client_secret = Some(String::new());
+        assert!(!SettingsView::from_settings(&empty_secret).has_client_secret);
     }
 
     #[test]

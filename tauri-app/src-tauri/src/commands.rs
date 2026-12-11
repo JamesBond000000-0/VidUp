@@ -267,16 +267,18 @@ pub fn update_settings_impl(
         state.token_service.clear_all();
     }
 
+    // Re-init tracer from the post-patch snapshot BEFORE serialize
+    // (final-review #6): a serialize failure must not leave the tracer
+    // on stale settings while the in-memory settings already changed.
+    let effective = state.store.settings_snapshot();
+    let data_dir = state.store.paths().dir.clone();
+    state.tracer.init(&effective, &data_dir);
+
     // immediate serialize (C# `JsonSerializationSettings.SerializeSettings`)
     state
         .store
         .serialize_settings()
         .map_err(|error| error.to_string())?;
-
-    // re-init tracer from the new effective settings snapshot
-    let effective = state.store.settings_snapshot();
-    let data_dir = state.store.paths().dir.clone();
-    state.tracer.init(&effective, &data_dir);
 
     Ok(SettingsView::from_settings(&effective))
 }
@@ -635,18 +637,9 @@ pub fn update_upload_impl(
     patch: UploadPatch,
 ) -> Result<UploadView, String> {
     let now = now_wall_clock();
-    let thumbnail_patch_present = patch.thumbnail_file_path.is_some();
-    let old_thumbnail = if thumbnail_patch_present {
-        state
-            .store
-            .graph_snapshot()
-            .upload_by_id(&guid)
-            .and_then(|upload| upload.thumbnail_file_path.clone())
-    } else {
-        None
-    };
-    let (view, template_changed) = with_graph_transaction(state, |graph| {
+    let (view, template_changed, replaced_thumbnails) = with_graph_transaction(state, |graph| {
         let mut template_changed = false;
+        let mut replaced_thumbnails: Vec<String> = Vec::new();
 
         // C# `Upload.YoutubeAccount`: changing account clears playlist +
         // template references. Template `upload_ids` back-references are
@@ -695,7 +688,16 @@ pub fn update_upload_impl(
                         .cloned()
                         .ok_or_else(|| format!("template {template_guid} not found"))?;
                     let placeholder_content = read_template_placeholder(&upload, &template);
-                    apply_template_inner(graph, guid, template_guid, &placeholder_content, now)?;
+                    let (_, replaced) = apply_template_inner(
+                        graph,
+                        guid,
+                        template_guid,
+                        &placeholder_content,
+                        now,
+                    )?;
+                    if let Some(replaced) = replaced {
+                        replaced_thumbnails.push(replaced);
+                    }
                     template_changed = true;
                 }
             }
@@ -739,27 +741,34 @@ pub fn update_upload_impl(
             upload.playlist_id = playlist_id;
         }
         if let Some(thumbnail_file_path) = patch.thumbnail_file_path {
+            if let Some(previous) = upload.thumbnail_file_path.clone() {
+                replaced_thumbnails.push(previous);
+            }
             upload.thumbnail_file_path = thumbnail_file_path;
         }
         upload.last_modified = now;
 
         let index = upload_index(graph, guid)?;
         graph.uploads_all[index] = upload.clone();
-        Ok((UploadView::from_upload(&upload), template_changed))
+        Ok((UploadView::from_upload(&upload), template_changed, replaced_thumbnails))
     })?;
 
     schedule_all_uploads(state);
     if template_changed {
         schedule_template_list(state);
     }
-    if thumbnail_patch_present {
-        // C# `Upload.ThumbnailFilePath` raises `ThumbnailChanged`;
-        // `UploadList` then calls `DeleteThumbnailFallbackIfPossible(old)`.
-        delete_image_if_possible(
+    // C# `Upload.ThumbnailFilePath` setter raises `ThumbnailChanged` on
+    // every change (explicit patch and template auto-set replacement
+    // alike); `UploadList` then calls
+    // `DeleteThumbnailFallbackIfPossible(old)`. Best-effort after commit:
+    // failures are traced, never propagated, and the refcount guard
+    // keeps still-referenced files.
+    for replaced in &replaced_thumbnails {
+        delete_image_best_effort(
             state,
-            old_thumbnail.as_deref(),
+            Some(replaced.as_str()),
             TemplateImageKind::FallbackThumbnail,
-        )?;
+        );
     }
     Ok(view)
 }
@@ -910,10 +919,13 @@ fn apply_template_inner(
     template_guid: uuid::Uuid,
     placeholder_content: &str,
     now: NaiveDateTime,
-) -> Result<crate::domain::upload::Upload, String> {
+) -> Result<(crate::domain::upload::Upload, Option<String>), String> {
     let upload_pos = upload_index(graph, upload_guid)?;
     let template_pos = template_index(graph, template_guid)?;
     let mut upload = graph.uploads_all[upload_pos].clone();
+    // Thumbnail replaced by `auto_set_thumbnail` below; the caller cleans
+    // the old stored path up after commit (C# `ThumbnailChanged` -> old).
+    let replaced_thumbnail = upload.thumbnail_file_path.clone();
     let template = graph.templates[template_pos].clone();
 
     if template.youtube_account_id != upload.youtube_account_id {
@@ -945,7 +957,7 @@ fn apply_template_inner(
 
     let upload_pos = upload_index(graph, upload_guid)?;
     graph.uploads_all[upload_pos] = upload.clone();
-    Ok(upload)
+    Ok((upload, replaced_thumbnail))
 }
 
 pub fn apply_template_to_upload_impl(
@@ -955,7 +967,7 @@ pub fn apply_template_to_upload_impl(
     placeholder_txt_path: Option<String>,
 ) -> Result<UploadView, String> {
     let now = now_wall_clock();
-    let view = with_graph_transaction(state, |graph| {
+    let (view, replaced_thumbnail) = with_graph_transaction(state, |graph| {
         let upload_pos = upload_index(graph, upload_guid)?;
         let template_pos = template_index(graph, template_guid)?;
         let upload = graph.uploads_all[upload_pos].clone();
@@ -964,13 +976,20 @@ pub fn apply_template_to_upload_impl(
             Some(path) => read_placeholder_file(&path),
             None => read_template_placeholder(&upload, &template),
         };
-        let upload =
+        let (upload, replaced) =
             apply_template_inner(graph, upload_guid, template_guid, &placeholder_content, now)?;
-        Ok(UploadView::from_upload(&upload))
+        Ok((UploadView::from_upload(&upload), replaced))
     })?;
 
     schedule_all_uploads(state);
     schedule_template_list(state);
+    // Best-effort: the refcount guard keeps the old file when the new
+    // thumbnail (or a template/another upload) still references it.
+    delete_image_best_effort(
+        state,
+        replaced_thumbnail.as_deref(),
+        TemplateImageKind::FallbackThumbnail,
+    );
     Ok(view)
 }
 
@@ -1123,17 +1142,10 @@ pub fn reset_upload_status_impl(state: &AppState, guid: uuid::Uuid) -> Result<Up
         let target = reset_upload_status_target(&upload, length).ok_or_else(|| {
             "Upload can only be in paused state due to Youtube limitations.".to_string()
         })?;
-        if target == crate::domain::enums::UplStatus::Stopped
-            && !upload
-                .resumable_session_uri
-                .as_deref()
-                .map(|uri| !uri.trim().is_empty())
-                .unwrap_or(false)
-        {
-            // C# resetUploadStatus `continue`s; this command uses the
-            // explicit `Err` verify-failure contract documented on command.
-            return Err("upload cannot be stopped if it hasn't been started".to_string());
-        }
+        // No session check here (final-review #11): C# single reset
+        // (`UploadViewModel.cs:1021-1025`) sets `Stopped` unconditionally
+        // once the target is chosen; the session guard belongs only to
+        // the bulk ribbon reset.
         upload
             .set_status_with_length(target, now, length)
             .map_err(|error| error.to_string())?;
@@ -1178,8 +1190,9 @@ pub fn set_upload_status(
 ///
 /// Verify-failure contract: return `Err` (rather than C#'s silent `false`),
 /// leave graph unchanged, and schedule no save. `Stopped`, when selected,
-/// follows C# `resetUploadStatus` + `UploadStatus` and requires a non-empty
-/// `resumable_session_uri`; `resumable_session_uri` is never exposed.
+/// is set with no resumable-session check (C# `UploadViewModel:1021-1025`
+/// sets `Stopped` directly; the bulk ribbon reset keeps its own session
+/// guard); `resumable_session_uri` is never exposed.
 #[tauri::command]
 pub fn reset_upload_status(
     state: tauri::State<AppState>,
@@ -1189,22 +1202,37 @@ pub fn reset_upload_status(
 }
 
 pub fn delete_upload_impl(state: &AppState, guid: uuid::Uuid) -> Result<(), String> {
-    let removed = with_graph_transaction(state, |graph| {
-        let had_template = graph
-            .upload_by_id(&guid)
-            .map(|upload| upload.template_id.is_some())
-            .unwrap_or(false);
-        let removed = graph.delete_uploads(|upload| upload.guid == guid, false);
-        if removed.is_empty() {
-            return Err(format!("upload {guid} not found"));
-        }
-        Ok((removed, had_template))
-    })?;
+    let (removed_guids, had_template, removed_thumbnails) =
+        with_graph_transaction(state, |graph| {
+            let (had_template, removed_thumbnail) = {
+                let target = graph.upload_by_id(&guid);
+                (
+                    target.map(|upload| upload.template_id.is_some()).unwrap_or(false),
+                    target.and_then(|upload| upload.thumbnail_file_path.clone()),
+                )
+            };
+            let removed = graph.delete_uploads(|upload| upload.guid == guid, false);
+            if removed.is_empty() {
+                return Err(format!("upload {guid} not found"));
+            }
+            // C# `DeleteUploads` deletes the removed upload's stored
+            // fallback thumbnail (UploadList.cs:292-295); captured here
+            // inside the transaction, deleted best-effort after commit.
+            Ok((removed, had_template, removed_thumbnail.into_iter().collect::<Vec<_>>()))
+        })?;
+    let _ = removed_guids;
 
     serialize_all_uploads(state)?;
     serialize_upload_list(state)?;
-    if removed.1 {
+    if had_template {
         serialize_template_list(state)?;
+    }
+    for path in &removed_thumbnails {
+        delete_image_best_effort(
+            state,
+            Some(path.as_str()),
+            TemplateImageKind::FallbackThumbnail,
+        );
     }
     Ok(())
 }
@@ -1269,7 +1297,8 @@ pub fn add_files_impl(
             .cmp(absolute_path_string(right).as_bytes())
     });
 
-    let (added, result) = with_graph_transaction(state, |graph| {
+    let (added, result, replaced_thumbnails) = with_graph_transaction(state, |graph| {
+        let mut replaced_thumbnails: Vec<String> = Vec::new();
         let before_order: std::collections::HashSet<uuid::Uuid> =
             graph.upload_list_order.iter().copied().collect();
         let list_len_before = graph.upload_list_order.len();
@@ -1304,6 +1333,13 @@ pub fn add_files_impl(
             template
                 .apply_to_upload(&mut updated, now, &placeholder_content)
                 .map_err(|error| error.to_string())?;
+            // Capture the pre-auto-set thumbnail for post-commit cleanup
+            // (C# `ThumbnailChanged` old-value semantics). New uploads
+            // start with `None` by construction, so this is normally
+            // empty; kept for parity if an initial thumbnail exists.
+            if let Some(previous) = updated.thumbnail_file_path.clone() {
+                replaced_thumbnails.push(previous);
+            }
             template.auto_set_thumbnail(&mut updated, now, |path| path.is_file());
             let existing = existing_publish_ats(graph, template_id, *upload_guid, &template);
             template
@@ -1320,13 +1356,20 @@ pub fn add_files_impl(
             .filter_map(|guid| graph.upload_by_id(guid))
             .map(UploadView::from_upload)
             .collect();
-        Ok((added, add_result))
+        Ok((added, add_result, replaced_thumbnails))
     })?;
 
     serialize_all_uploads(state)?;
     serialize_upload_list(state)?;
     if result.template_auto_added {
         serialize_template_list(state)?;
+    }
+    for path in &replaced_thumbnails {
+        delete_image_best_effort(
+            state,
+            Some(path.as_str()),
+            TemplateImageKind::FallbackThumbnail,
+        );
     }
 
     Ok(AddFilesOutput {
@@ -1394,16 +1437,38 @@ pub fn bulk_delete_uploads_impl(
     state: &AppState,
     spec: BulkDeleteSpec,
 ) -> Result<Vec<uuid::Uuid>, String> {
-    let removed = with_graph_transaction(state, |graph| {
-        Ok(graph.delete_uploads(
+    let (removed, removed_thumbnails) = with_graph_transaction(state, |graph| {
+        // C# parity (UploadList.cs:292-295): removed uploads' stored
+        // fallback thumbnails are deleted only when keep-last is off.
+        let removed_thumbnails: Vec<String> = if spec.keep_last {
+            Vec::new()
+        } else {
+            graph
+                .upload_list_uploads()
+                .iter()
+                .filter(|upload| {
+                    bulk_filter(upload, spec.template, spec.status, spec.account_filter)
+                })
+                .filter_map(|upload| upload.thumbnail_file_path.clone())
+                .collect()
+        };
+        let removed = graph.delete_uploads(
             |upload| bulk_filter(upload, spec.template, spec.status, spec.account_filter),
             spec.keep_last,
-        ))
+        );
+        Ok((removed, removed_thumbnails))
     })?;
 
     serialize_all_uploads(state)?;
     serialize_upload_list(state)?;
     serialize_template_list(state)?;
+    for path in &removed_thumbnails {
+        delete_image_best_effort(
+            state,
+            Some(path.as_str()),
+            TemplateImageKind::FallbackThumbnail,
+        );
+    }
     Ok(removed)
 }
 
@@ -1797,6 +1862,50 @@ fn image_kind_field_mut(
     }
 }
 
+/// Best-effort post-commit image deletion (final-review #9/#40):
+/// failures are traced and swallowed — a committed mutation must
+/// never report `Err` because thumbnail cleanup hit a locked or
+/// missing file. The refcount guard in `delete_image_if_possible`
+/// keeps files still referenced by any template/upload.
+fn delete_image_best_effort(
+    state: &AppState,
+    image_file_path: Option<&str>,
+    kind: TemplateImageKind,
+) {
+    if let Err(error) = delete_image_if_possible(state, image_file_path, kind) {
+        state.tracer.trace(&format!(
+            "best-effort delete of stored image {image_file_path:?} failed: {error}"
+        ));
+    }
+}
+
+/// Deletes a just-copied storage image orphaned by a rolled-back
+/// transaction, best-effort (final-review #9 copy-orphan half).
+/// No-op when the copy reused the source path in place (source
+/// already in the storage folder): that file is pre-existing, not
+/// an orphan created by this command.
+fn delete_copied_orphan_best_effort(
+    state: &AppState,
+    source: Option<&str>,
+    copied: Option<&str>,
+) {
+    let Some(copied) = copied.filter(|path| !path.trim().is_empty()) else {
+        return;
+    };
+    if let Some(source) = source.filter(|path| !path.trim().is_empty()) {
+        if same_file_path(std::path::Path::new(source), std::path::Path::new(copied)) {
+            return;
+        }
+    }
+    if let Err(error) = std::fs::remove_file(copied) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            state.tracer.trace(&format!(
+                "best-effort delete of orphaned copied image {copied:?} failed: {error}"
+            ));
+        }
+    }
+}
+
 fn delete_image_if_possible(
     state: &AppState,
     image_file_path: Option<&str>,
@@ -1847,20 +1956,32 @@ pub fn set_template_image_impl(
         image_kind_field(&graph.templates[template_pos], kind).cloned()
     };
 
+    let source_path = path.clone();
     let new_path = match path.as_deref().filter(|path| !path.trim().is_empty()) {
         Some(path) => copy_image_to_storage_folder(Some(path), &storage_folder)?,
         None => None,
     };
 
-    let view = with_graph_transaction(state, |graph| {
+    let view = match with_graph_transaction(state, |graph| {
         let template_pos = template_index(graph, guid)?;
         *image_kind_field_mut(&mut graph.templates[template_pos], kind) = new_path.clone();
         graph.templates[template_pos].last_modified = now;
         Ok(TemplateView::from_template(&graph.templates[template_pos]))
-    })?;
+    }) {
+        Ok(view) => view,
+        Err(error) => {
+            // Rolled back: a freshly copied image is now an orphan.
+            delete_copied_orphan_best_effort(
+                state,
+                source_path.as_deref(),
+                new_path.as_deref(),
+            );
+            return Err(error);
+        }
+    };
 
     schedule_template_list(state);
-    delete_image_if_possible(state, old_path.as_deref(), kind)?;
+    delete_image_best_effort(state, old_path.as_deref(), kind);
     Ok(view)
 }
 
@@ -1906,8 +2027,10 @@ pub fn create_template_impl(
 
     let now = now_wall_clock();
     let template_image_dir = state.store.paths().dir.join("TemplateImages");
+    let source_image_path = input.image_file_path.clone();
     let image_file_path =
         copy_image_to_storage_folder(input.image_file_path.as_deref(), &template_image_dir)?;
+    let copied_image_path = image_file_path.clone();
 
     let template = crate::domain::template::Template {
         guid: uuid::Uuid::new_v4(),
@@ -1939,10 +2062,21 @@ pub fn create_template_impl(
         automation_settings: None,
     };
     let view = TemplateView::from_template(&template);
-    let result_view = with_graph_transaction(state, |graph| {
+    let result_view = match with_graph_transaction(state, |graph| {
         graph.templates.push(template);
         Ok(view.clone())
-    })?;
+    }) {
+        Ok(view) => view,
+        Err(error) => {
+            // Rolled back: a freshly copied image is now an orphan.
+            delete_copied_orphan_best_effort(
+                state,
+                source_image_path.as_deref(),
+                copied_image_path.as_deref(),
+            );
+            return Err(error);
+        }
+    };
     serialize_template_list(state)?;
     Ok(result_view)
 }
@@ -2095,8 +2229,10 @@ pub fn copy_template_impl(state: &AppState, guid: uuid::Uuid) -> Result<Template
     };
     let name = format!("Copy of {}", original.name);
     let template_image_dir = state.store.paths().dir.join("TemplateImages");
+    let source_image_path = original.image_file_path.clone();
     let image_file_path =
         copy_image_to_storage_folder(original.image_file_path.as_deref(), &template_image_dir)?;
+    let copied_image_path = image_file_path.clone();
 
     let copied = crate::domain::template::Template {
         guid: uuid::Uuid::new_v4(),
@@ -2128,10 +2264,22 @@ pub fn copy_template_impl(state: &AppState, guid: uuid::Uuid) -> Result<Template
         automation_settings: original.automation_settings.clone(),
     };
     let view = TemplateView::from_template(&copied);
-    let result = with_graph_transaction(state, |graph| {
+    let result = match with_graph_transaction(state, |graph| {
         graph.templates.push(copied);
         Ok(view.clone())
-    })?;
+    }) {
+        Ok(view) => view,
+        Err(error) => {
+            // Rolled back: a freshly copied banner is now an orphan
+            // (an in-storage source path is reused in place and kept).
+            delete_copied_orphan_best_effort(
+                state,
+                source_image_path.as_deref(),
+                copied_image_path.as_deref(),
+            );
+            return Err(error);
+        }
+    };
     serialize_template_list(state)?;
     Ok(result)
 }
@@ -2178,12 +2326,12 @@ pub fn delete_template_impl(state: &AppState, guid: uuid::Uuid) -> Result<(), St
 
     serialize_all_uploads(state)?;
     serialize_template_list(state)?;
-    delete_image_if_possible(state, old_banner.as_deref(), TemplateImageKind::Banner)?;
-    delete_image_if_possible(
+    delete_image_best_effort(state, old_banner.as_deref(), TemplateImageKind::Banner);
+    delete_image_best_effort(
         state,
         old_fallback.as_deref(),
         TemplateImageKind::FallbackThumbnail,
-    )?;
+    );
     Ok(())
 }
 
@@ -2558,7 +2706,7 @@ pub fn delete_account_impl(
 ) -> Result<DeleteAccountResultView, String> {
     use std::collections::HashSet;
     let now = now_wall_clock();
-    let (result, removed_images) = with_graph_transaction(state, |graph| {
+    let (result, removed_images, removed_upload_thumbnails) = with_graph_transaction(state, |graph| {
         if graph.account_by_id(&account_guid).is_none() {
             return Err(format!("YouTube account {account_guid} not found"));
         }
@@ -2593,6 +2741,15 @@ pub fn delete_account_impl(
                     ),
                 ]
             })
+            .collect();
+        // The deleted uploads' stored fallback thumbnails (final-review
+        // #9/#40): captured inside the transaction; the refcount guard
+        // keeps any file a surviving upload/template still references.
+        let removed_upload_thumbnails: Vec<String> = graph
+            .uploads_all
+            .iter()
+            .filter(|upload| upload.youtube_account_id == account_guid)
+            .filter_map(|upload| upload.thumbnail_file_path.clone())
             .collect();
 
         // Uploads first, via the domain list deletion (pool resync
@@ -2654,6 +2811,7 @@ pub fn delete_account_impl(
                 removed_playlists: removed_playlist_ids.len(),
             },
             removed_images,
+            removed_upload_thumbnails,
         ))
     })?;
 
@@ -2667,9 +2825,19 @@ pub fn delete_account_impl(
     serialize_youtube_account_list(state)?;
 
     // Unreferenced template images of the deleted templates (C#
-    // `TemplateList.Delete` image cleanup, Task 3 parity).
+    // `TemplateList.Delete` image cleanup, Task 3 parity) plus the
+    // deleted uploads' fallback thumbnails. Best-effort: the cascade
+    // has committed and serialized, so cleanup failures are traced,
+    // never propagated (final-review #40).
     for (path, kind) in &removed_images {
-        delete_image_if_possible(state, path.as_deref(), *kind)?;
+        delete_image_best_effort(state, path.as_deref(), *kind);
+    }
+    for path in &removed_upload_thumbnails {
+        delete_image_best_effort(
+            state,
+            Some(path.as_str()),
+            TemplateImageKind::FallbackThumbnail,
+        );
     }
     Ok(result)
 }
@@ -6257,16 +6425,18 @@ mod task3_tests {
         no_session.bytes_sent = 1;
         no_session.resumable_session_uri = None;
         let mut graph = state.store.graph_snapshot();
-        let no_session_original = no_session.clone();
         graph.uploads_all.push(no_session);
         graph.upload_list_order.push(no_session_guid);
         state.store.replace_graph(graph);
-        let error = reset_upload_status_impl(&state, no_session_guid).unwrap_err();
-        assert!(error.contains("hasn't been started"), "{error}");
+        // Final-review #11: the SINGLE reset has no session guard —
+        // C# `UploadViewModel.cs:1021-1025` sets `Stopped` directly
+        // (the bulk ribbon reset keeps its guard, pinned separately).
+        let stopped_no_session = reset_upload_status_impl(&state, no_session_guid).unwrap();
+        assert_eq!(stopped_no_session.status, UplStatus::Stopped);
         let graph = state.store.graph_snapshot();
         assert_eq!(
-            graph.upload_by_id(&no_session_guid).unwrap(),
-            &no_session_original
+            graph.upload_by_id(&no_session_guid).unwrap().status,
+            UplStatus::Stopped
         );
     }
 
@@ -6385,5 +6555,266 @@ mod task3_tests {
             image::load_from_memory(&rendered.bytes).unwrap().width(),
             crate::image_render::RENDER_WIDTH
         );
+    }
+
+    // --- Final-review fix wave (Item 1 thumbnails, Item 2 exit flush) ---
+
+    fn stored_fallback_file(data: &Path, name: &str) -> (std::path::PathBuf, String) {
+        let dir = data.join("FallbackThumbnailImages");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, b"fallback").unwrap();
+        let text = path.to_string_lossy().into_owned();
+        (path, text)
+    }
+
+    #[test]
+    fn delete_upload_deletes_stored_fallback_thumbnail_when_last_reference_removed() {
+        // TH-17 (single): last referencing upload deleted -> file gone.
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let state = test_state(&data);
+        let (fallback, fallback_string) = stored_fallback_file(&data, "fallback.png");
+        let video = tmp.path().join("video.mkv");
+        std::fs::write(&video, b"video").unwrap();
+        let guid = Uuid::from_u128(3);
+        let mut item = upload(guid, &video, None);
+        item.thumbnail_file_path = Some(fallback_string);
+        replace_graph(&state, vec![template(TEMPLATE_ID, None)], vec![item]);
+
+        delete_upload_impl(&state, guid).unwrap();
+
+        assert!(state.store.graph_snapshot().upload_by_id(&guid).is_none());
+        assert!(
+            !fallback.exists(),
+            "TH-17: deleting last referencing upload removes stored fallback file"
+        );
+    }
+
+    #[test]
+    fn delete_upload_keeps_stored_fallback_thumbnail_when_template_still_references() {
+        // TH-19 (single): template still references -> file survives.
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let state = test_state(&data);
+        let (fallback, fallback_string) = stored_fallback_file(&data, "fallback.png");
+        let video = tmp.path().join("video.mkv");
+        std::fs::write(&video, b"video").unwrap();
+        let guid = Uuid::from_u128(3);
+        let mut item = upload(guid, &video, Some(TEMPLATE_ID));
+        item.thumbnail_file_path = Some(fallback_string.clone());
+        let mut tmpl = template(TEMPLATE_ID, None);
+        tmpl.thumbnail_fallback_file_path = Some(fallback_string);
+        tmpl.upload_ids = vec![guid];
+        replace_graph(&state, vec![tmpl], vec![item]);
+
+        delete_upload_impl(&state, guid).unwrap();
+
+        assert!(
+            fallback.exists(),
+            "TH-19: template reference keeps stored fallback file alive"
+        );
+    }
+
+    #[test]
+    fn bulk_delete_uploads_deletes_stored_fallback_thumbnail_when_last_reference_removed() {
+        // TH-17 (bulk): both sharing uploads deleted (keep_last off) -> gone.
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let state = test_state(&data);
+        let (fallback, fallback_string) = stored_fallback_file(&data, "fallback.png");
+        let video = tmp.path().join("video.mkv");
+        let u1 = Uuid::from_u128(3);
+        let u2 = Uuid::from_u128(4);
+        let mut first = upload(u1, &video, None);
+        first.thumbnail_file_path = Some(fallback_string.clone());
+        let mut second = upload(u2, &video, None);
+        second.thumbnail_file_path = Some(fallback_string);
+        replace_graph(&state, vec![template(TEMPLATE_ID, None)], vec![first, second]);
+
+        let removed = bulk_delete_uploads_impl(
+            &state,
+            BulkDeleteSpec {
+                template: BulkTemplateSelector::All,
+                status: BulkStatusFilter::All,
+                keep_last: false,
+                account_filter: None,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(removed.len(), 2);
+        assert!(
+            !fallback.exists(),
+            "TH-17 bulk: deleting last referencing uploads removes stored fallback file"
+        );
+    }
+
+    #[test]
+    fn bulk_delete_uploads_keeps_stored_fallback_thumbnail_when_another_upload_references() {
+        // TH-19 (bulk): a surviving upload still references -> survives.
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let state = test_state(&data);
+        let (fallback, fallback_string) = stored_fallback_file(&data, "fallback.png");
+        let video = tmp.path().join("video.mkv");
+        let u_ready = Uuid::from_u128(3);
+        let u_paused = Uuid::from_u128(4);
+        let mut ready = upload(u_ready, &video, None);
+        ready.thumbnail_file_path = Some(fallback_string.clone());
+        let mut paused = upload(u_paused, &video, None);
+        paused.status = UplStatus::Paused;
+        paused.thumbnail_file_path = Some(fallback_string);
+        replace_graph(&state, vec![template(TEMPLATE_ID, None)], vec![ready, paused]);
+
+        let removed = bulk_delete_uploads_impl(
+            &state,
+            BulkDeleteSpec {
+                template: BulkTemplateSelector::All,
+                status: BulkStatusFilter::UplStatus(UplStatus::ReadyForUpload),
+                keep_last: false,
+                account_filter: None,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(removed, vec![u_ready]);
+        assert!(
+            fallback.exists(),
+            "TH-19 bulk: surviving upload reference keeps stored fallback file alive"
+        );
+    }
+
+    #[test]
+    fn apply_template_auto_set_thumbnail_replacement_cleans_old_only_when_unreferenced() {
+        // auto_set_thumbnail replacement (via apply_template): the old
+        // stored thumbnail is removed when nothing references it, kept
+        // when the template's fallback field still references it.
+        for referenced in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let data = tmp.path().join("data");
+            let state = test_state(&data);
+            let (old, old_string) = stored_fallback_file(&data, "old.png");
+            let videos = tmp.path().join("videos");
+            std::fs::create_dir_all(&videos).unwrap();
+            let video = videos.join("clip.mkv");
+            std::fs::write(&video, b"video").unwrap();
+            let sibling = videos.join("clip.png");
+            std::fs::write(&sibling, b"sibling").unwrap();
+
+            let mut tmpl = template(TEMPLATE_ID, None);
+            if referenced {
+                tmpl.thumbnail_fallback_file_path = Some(old_string.clone());
+            }
+            let guid = Uuid::from_u128(3);
+            let mut item = upload(guid, &video, None);
+            item.thumbnail_file_path = Some(old_string);
+            replace_graph(&state, vec![tmpl], vec![item]);
+
+            let view = apply_template_to_upload_impl(&state, guid, TEMPLATE_ID, None).unwrap();
+
+            assert_eq!(
+                view.thumbnail_file_path.as_deref(),
+                Some(sibling.to_string_lossy().as_ref()),
+                "auto-set replaces thumbnail with the sibling candidate (referenced={referenced})"
+            );
+            if referenced {
+                assert!(
+                    old.exists(),
+                    "replaced stored thumbnail kept while template fallback references it"
+                );
+            } else {
+                assert!(
+                    !old.exists(),
+                    "replaced stored thumbnail removed when unreferenced"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn delete_account_deletes_its_uploads_stored_fallback_thumbnails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let state = test_state(&data);
+        let (fallback, fallback_string) = stored_fallback_file(&data, "acct-fallback.png");
+        let survivor_id = Uuid::from_u128(100);
+        let video = tmp.path().join("video.mkv");
+        std::fs::write(&video, b"video").unwrap();
+
+        let victim_guid = Uuid::from_u128(3);
+        let mut victim = upload(victim_guid, &video, None);
+        victim.thumbnail_file_path = Some(fallback_string);
+        let survivor_guid = Uuid::from_u128(4);
+        let mut survivor_upload = upload(survivor_guid, &video, None);
+        survivor_upload.youtube_account_id = survivor_id;
+        let graph = ContentGraph {
+            accounts: vec![
+                account(),
+                YoutubeAccount {
+                    guid: survivor_id,
+                    name: "Survivor".to_string(),
+                    refresh_token: None,
+                    refresh_token_custom_api_credentials: None,
+                },
+            ],
+            playlists: Vec::new(),
+            // Victim template has no image fields: only the new
+            // upload-thumbnail collection can remove the fallback file.
+            templates: vec![template(TEMPLATE_ID, None)],
+            uploads_all: vec![victim, survivor_upload],
+            upload_list_order: vec![victim_guid, survivor_guid],
+        };
+        state.store.replace_graph(graph);
+
+        let result = delete_account_impl(&state, ACCOUNT_ID).unwrap();
+
+        assert_eq!(result.removed_uploads, 1);
+        assert!(
+            !fallback.exists(),
+            "delete_account removes its uploads' stored fallback thumbnails"
+        );
+        let graph = state.store.graph_snapshot();
+        assert!(graph.upload_by_id(&survivor_guid).is_some());
+        assert!(graph.account_by_id(&survivor_id).is_some());
+    }
+
+    #[test]
+    fn flush_pending_saves_writes_scheduled_uploads_edit_without_debounce_wait() {
+        // Item 2: an edit that only *scheduled* a debounced save must be
+        // on disk after the exit flush, with no debounce wait.
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let state = test_state(&data);
+        let video = tmp.path().join("video.mkv");
+        std::fs::write(&video, b"video").unwrap();
+        let guid = Uuid::from_u128(3);
+        replace_graph(&state, Vec::new(), vec![upload(guid, &video, None)]);
+
+        update_upload_impl(
+            &state,
+            guid,
+            UploadPatch {
+                title: Some("Exit flush title".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        crate::flush_pending_saves(&state);
+
+        let disk = read_json(&state.store.paths().uploads);
+        assert!(
+            disk.to_string().contains("Exit flush title"),
+            "exit flush persisted the scheduled edit: {disk}"
+        );
+        assert!(
+            !state.store.is_enabled(),
+            "flush goes through store.stop() (drains and disables)"
+        );
+        // Idempotent: a second exit-flush call is a safe no-op.
+        crate::flush_pending_saves(&state);
+        let disk = read_json(&state.store.paths().uploads);
+        assert!(disk.to_string().contains("Exit flush title"), "{disk}");
     }
 }
