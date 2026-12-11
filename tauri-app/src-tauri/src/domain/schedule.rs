@@ -1248,6 +1248,177 @@ impl Schedule {
         }
         Ok(())
     }
+
+    /// Structural validation of a whole received schedule (Phase 5b
+    /// design §4.3), used by `update_template_impl` before a schedule
+    /// replacement is stored. Unlike the setters this never mutates or
+    /// auto-fills: it checks the incoming value as-is, including dormant
+    /// day-times entries, and returns the first violation found.
+    ///
+    /// Rules, in check order:
+    /// 1. The active frequency (daily/weekly/monthly, per
+    ///    `schedule_frequency`) is `> 0`; `SpecificDate` has none and
+    ///    non-active frequencies are not checked.
+    /// 2. Every entry present in the day-times maps satisfies the slot
+    ///    rules (existing `validate_slot` messages), daily keys are
+    ///    `0..=2`, monthly-date keys are `0..=30`, and monthly-relative
+    ///    active combinations and day-times keys are not duplicated.
+    /// 3. Daily pair rule: day 3 active requires day 2 active.
+    /// 4. Weekly has at least one active day (regardless of the active
+    ///    frequency); monthly zero-active checks follow the selected
+    ///    monthly mode only (date-based dates when
+    ///    `monthly_month_date_based`, relative combinations when not).
+    /// 5. Advanced schedule on + an active day/combination whose
+    ///    day-times entry is missing is invalid. Monthly is
+    ///    mode-conditional: only the selected mode's missing entries
+    ///    are checked, mirroring the setters / TS `validateScheduleDraft`.
+    ///    This rule uses the one new structural-validation message
+    ///    `Missing day-times entry for an active advanced-schedule day.`
+    ///    (C# auto-fills such entries, so there is no setter precedent).
+    ///
+    /// The `SpecificDate` future (+24h) check is deliberately not
+    /// applied: a past `specific_date_date_time` is legitimate.
+    pub fn validate_structure(&self) -> Result<(), ScheduleError> {
+        // 1. Active frequency > 0.
+        let active_frequency = match self.schedule_frequency {
+            ScheduleFrequency::SpecificDate => None,
+            ScheduleFrequency::Daily => Some(self.daily_day_frequency),
+            ScheduleFrequency::Weekly => Some(self.weekly_week_frequency),
+            ScheduleFrequency::Monthly => Some(self.monthly_month_frequency),
+        };
+        if let Some(frequency) = active_frequency
+            && frequency <= 0
+        {
+            return Err(invalid_schedule(
+                "Only numbers > 0 allowed.".to_string(),
+            ));
+        }
+
+        // 2. All day-times entries (dormant included): slot rules, key
+        // ranges, and monthly-relative duplicates.
+        for (day_index, slots) in &self.daily_day_times {
+            if !(0..=2).contains(day_index) {
+                return Err(invalid_schedule(
+                    "dayIndex must be between 0 and 2.".to_string(),
+                ));
+            }
+            validate_slot_triple(slots, &daily_slot_messages(*day_index))?;
+        }
+        for (weekday, slots) in &self.weekly_day_times {
+            validate_slot_triple(slots, &weekly_slot_messages(*weekday))?;
+        }
+        for (day_index, slots) in &self.monthly_month_date_based_day_times {
+            if !(0..=30).contains(day_index) {
+                return Err(invalid_schedule(
+                    "dayIndex must be between 0 and 30.".to_string(),
+                ));
+            }
+            validate_slot_triple(slots, &monthly_slot_messages())?;
+        }
+        let mut seen_combinations: Vec<MonthRelativeCombination> = Vec::new();
+        for combination in &self.monthly_month_relative_based_combinations {
+            if seen_combinations.contains(combination) {
+                return Err(invalid_schedule(
+                    "Unexpected MonthRelativeCombination count.".to_string(),
+                ));
+            }
+            seen_combinations.push(*combination);
+        }
+        if let Some(entries) = &self.monthly_month_relative_based_day_times {
+            let mut seen_keys: Vec<MonthRelativeCombination> = Vec::new();
+            for (combination, slots) in entries {
+                if seen_keys.contains(combination) {
+                    return Err(invalid_schedule(
+                        "Unexpected MonthRelativeCombination count.".to_string(),
+                    ));
+                }
+                seen_keys.push(*combination);
+                validate_slot_triple(slots, &monthly_slot_messages())?;
+            }
+        }
+
+        // 3. Daily pair rule on the incoming booleans (the single-error
+        // form of both setter directions).
+        if self.daily_days[2] && !self.daily_days[1] {
+            return Err(invalid_schedule(
+                "Day 3 can't be activated if day 2 isn't active.".to_string(),
+            ));
+        }
+
+        // 4. Zero-active checks. Weekly applies regardless of the active
+        // frequency; monthly follows the selected mode only.
+        if !self.weekly_days.iter().any(|&active| active) {
+            return Err(invalid_schedule(
+                "No day of the week is active in this schedule.".to_string(),
+            ));
+        }
+        if self.monthly_month_date_based {
+            if !self
+                .monthly_month_date_based_dates
+                .iter()
+                .any(|&active| active)
+            {
+                return Err(invalid_schedule(
+                    "No day of the month is active in this schedule.".to_string(),
+                ));
+            }
+        } else if self.monthly_month_relative_based_combinations.is_empty() {
+            return Err(invalid_schedule(
+                "No month relative day combinations in this schedule.".to_string(),
+            ));
+        }
+
+        // 5. Advanced on + active day/combination with a missing entry.
+        // Monthly checks only the selected mode (see doc comment).
+        if self.daily_has_advanced_schedule {
+            for (day_index, &active) in self.daily_days.iter().enumerate() {
+                let key = i32::try_from(day_index).expect("daily day index fits in i32");
+                if active && !self.daily_day_times.contains_key(&key) {
+                    return Err(missing_day_times_entry_error());
+                }
+            }
+        }
+        if self.weekly_has_advanced_schedule {
+            for (day_index, &active) in self.weekly_days.iter().enumerate() {
+                if active {
+                    let weekday = weekday_from_monday_first_index(day_index);
+                    if !self.weekly_day_times.contains_key(&weekday) {
+                        return Err(missing_day_times_entry_error());
+                    }
+                }
+            }
+        }
+        if self.monthly_has_advanced_schedule {
+            if self.monthly_month_date_based {
+                for (day_index, &active) in
+                    self.monthly_month_date_based_dates.iter().enumerate()
+                {
+                    let key = i32::try_from(day_index).expect("day index fits in i32");
+                    if active
+                        && !self
+                            .monthly_month_date_based_day_times
+                            .contains_key(&key)
+                    {
+                        return Err(missing_day_times_entry_error());
+                    }
+                }
+            } else {
+                for combination in &self.monthly_month_relative_based_combinations {
+                    let present = self
+                        .monthly_month_relative_based_day_times
+                        .as_ref()
+                        .is_some_and(|entries| {
+                            entries.iter().any(|(key, _)| key == combination)
+                        });
+                    if !present {
+                        return Err(missing_day_times_entry_error());
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
 }
 
 /// The `[00:00:00, None, None]` entry auto-filled by activation and by
@@ -1399,6 +1570,31 @@ fn validate_slot(
         }
     }
     Ok(())
+}
+
+/// Whole-triple slot validation for `validate_structure`: replays
+/// `validate_slot` over slots 0, 1, 2 with their current values, so the
+/// first violation and its setter message match the TS
+/// `firstSlotViolation` precedence exactly (slot 0 rules, then slot 1
+/// rules, then slot 2 rules) without duplicating the slot logic.
+fn validate_slot_triple(
+    slots: &[Option<ScheduleTime>; 3],
+    messages: &SlotMessages,
+) -> Result<(), ScheduleError> {
+    for (time_index, time) in slots.iter().enumerate() {
+        validate_slot(slots, time_index, *time, messages)?;
+    }
+    Ok(())
+}
+
+/// The single new structural-validation message (design §4.3 rule 5):
+/// an advanced schedule is on but an active day/combination has no
+/// day-times entry. C# auto-fills such entries, so no setter precedent
+/// exists for this string.
+fn missing_day_times_entry_error() -> ScheduleError {
+    invalid_schedule(
+        "Missing day-times entry for an active advanced-schedule day.".to_string(),
+    )
 }
 
 fn invalid_schedule(message: String) -> ScheduleError {
@@ -3206,5 +3402,388 @@ mod tests {
             serde_json::to_value(&schedule).unwrap()
         );
         assert_eq!(copy, schedule);
+    }
+
+    // ---- validate_structure (Phase 5b Task 2, design §4.3) ----
+
+    const MISSING_ENTRY_MESSAGE: &str =
+        "Missing day-times entry for an active advanced-schedule day.";
+
+    fn fully_populated_schedule() -> Schedule {
+        let mut schedule = Schedule::new(sample_now());
+        // Daily: advanced, days 1-2 active, day 3 inactive (dormant entry).
+        schedule.daily_day_frequency = 2;
+        schedule.daily_days = [true, true, false];
+        schedule.daily_has_advanced_schedule = true;
+        schedule.daily_day_times = BTreeMap::from([
+            (
+                0,
+                [Some(time(8, 0)), Some(time(9, 0)), Some(time(10, 0))],
+            ),
+            (1, first_slot(7, 0)),
+            (2, first_slot(6, 0)),
+        ]);
+        // Weekly: advanced, Monday + Wednesday active, Friday dormant entry.
+        schedule.weekly_week_frequency = 2;
+        schedule.weekly_days = [true, false, true, false, false, false, false];
+        schedule.weekly_has_advanced_schedule = true;
+        schedule.weekly_day_times = BTreeMap::from([
+            (
+                Weekday::Monday,
+                [Some(time(8, 0)), Some(time(9, 0)), None],
+            ),
+            (Weekday::Wednesday, first_slot(7, 0)),
+            (
+                Weekday::Friday,
+                [Some(time(6, 0)), Some(time(7, 0)), Some(time(8, 0))],
+            ),
+        ]);
+        // Monthly: relative mode selected, advanced; one active combination
+        // plus a dormant combination/entry, plus dormant date-based data.
+        schedule.monthly_month_frequency = 3;
+        schedule.monthly_month_date_based = false;
+        schedule.monthly_month_date_based_dates[4] = true; // day 5
+        schedule.monthly_has_advanced_schedule = true;
+        schedule.monthly_month_date_based_day_times = BTreeMap::from([
+            (0, first_slot(9, 0)),
+            (4, [Some(time(10, 0)), Some(time(11, 0)), None]),
+        ]);
+        let second_friday = MonthRelativeCombination {
+            day_position: DayPosition::Second,
+            day_of_week: Weekday::Friday,
+        };
+        let first_monday = MonthRelativeCombination {
+            day_position: DayPosition::First,
+            day_of_week: Weekday::Monday,
+        };
+        schedule.monthly_month_relative_based_combinations = vec![second_friday];
+        schedule.monthly_month_relative_based_day_times = Some(vec![
+            (second_friday, first_slot(8, 30)),
+            (first_monday, first_slot(7, 15)), // dormant
+        ]);
+        schedule
+    }
+
+    #[test]
+    fn validate_structure_accepts_default_fully_populated_and_past_specific() {
+        // Server-created default passes.
+        assert_eq!(Schedule::new(sample_now()).validate_structure(), Ok(()));
+        // Fully populated, internally consistent schedule (dormant entries
+        // in every section) passes.
+        assert_eq!(fully_populated_schedule().validate_structure(), Ok(()));
+
+        // Past SpecificDate is legitimate server-side (no future check).
+        let mut past = fully_populated_schedule();
+        past.schedule_frequency = ScheduleFrequency::SpecificDate;
+        past.specific_date_date_time = dt(2020, 1, 1, 0, 0);
+        assert_eq!(past.validate_structure(), Ok(()));
+
+        // Non-active frequencies are not checked (inline-edit compatibility):
+        // weekly/monthly frequencies of 0 pass while Daily is the active
+        // frequency (weekly still has Monday active, monthly date-based
+        // still has day 1 active, so the zero-active rules do not fire).
+        let mut inactive_zero = Schedule::new(sample_now());
+        inactive_zero.weekly_week_frequency = 0;
+        inactive_zero.monthly_month_frequency = 0;
+        assert_eq!(inactive_zero.validate_structure(), Ok(()));
+
+        // Monthly zero-active rules are mode-conditional: date mode
+        // selected ignores empty relative combinations, and relative mode
+        // selected ignores all-zero date-based dates.
+        let mut date_mode_empty_relative = Schedule::new(sample_now());
+        date_mode_empty_relative.monthly_month_date_based = true;
+        date_mode_empty_relative.monthly_month_relative_based_combinations.clear();
+        assert_eq!(date_mode_empty_relative.validate_structure(), Ok(()));
+        let mut relative_mode_zero_dates = Schedule::new(sample_now());
+        relative_mode_zero_dates.monthly_month_date_based = false;
+        relative_mode_zero_dates.monthly_month_date_based_dates = [false; 31];
+        assert_eq!(relative_mode_zero_dates.validate_structure(), Ok(()));
+
+        // Advanced OFF: a missing entry for an active day is fine.
+        let mut advanced_off_missing = Schedule::new(sample_now());
+        advanced_off_missing.weekly_day_times.clear();
+        assert_eq!(advanced_off_missing.validate_structure(), Ok(()));
+    }
+
+    #[test]
+    fn validate_structure_rejects_nonpositive_active_frequency() {
+        let mut daily = Schedule::new(sample_now());
+        daily.daily_day_frequency = 0;
+        assert_eq!(
+            daily.validate_structure(),
+            Err(ScheduleError::InvalidSchedule(
+                "Only numbers > 0 allowed.".to_string()
+            ))
+        );
+
+        let mut weekly = Schedule::new(sample_now());
+        weekly.schedule_frequency = ScheduleFrequency::Weekly;
+        weekly.weekly_week_frequency = -1;
+        assert_eq!(
+            weekly.validate_structure(),
+            Err(ScheduleError::InvalidSchedule(
+                "Only numbers > 0 allowed.".to_string()
+            ))
+        );
+
+        let mut monthly = Schedule::new(sample_now());
+        monthly.schedule_frequency = ScheduleFrequency::Monthly;
+        monthly.monthly_month_frequency = 0;
+        assert_eq!(
+            monthly.validate_structure(),
+            Err(ScheduleError::InvalidSchedule(
+                "Only numbers > 0 allowed.".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn validate_structure_rejects_slot_violations_with_setter_messages() {
+        // Daily slot 1 must be smaller than slot 2.
+        let mut schedule = Schedule::new(sample_now());
+        schedule.daily_day_times.insert(
+            0,
+            [Some(time(10, 0)), Some(time(9, 0)), None],
+        );
+        assert_eq!(
+            schedule.validate_structure(),
+            Err(ScheduleError::InvalidSchedule(
+                "Day 1 Time 1 must be smaller than Day 1 Time 2.".to_string()
+            ))
+        );
+
+        // Daily slot 1 unset.
+        let mut schedule = Schedule::new(sample_now());
+        schedule.daily_day_times.insert(0, [None, None, None]);
+        assert_eq!(
+            schedule.validate_structure(),
+            Err(ScheduleError::InvalidSchedule(
+                "Day 1 Time 1 must not be unset.".to_string()
+            ))
+        );
+
+        // Slot 3 set while slot 2 is unset (reported at slot 2, as in TS
+        // `firstSlotViolation` and the sequential `validate_slot` reuse).
+        let mut schedule = Schedule::new(sample_now());
+        schedule.daily_day_times.insert(
+            0,
+            [Some(time(8, 0)), None, Some(time(10, 0))],
+        );
+        assert_eq!(
+            schedule.validate_structure(),
+            Err(ScheduleError::InvalidSchedule(
+                "Day 1 Time 2 can't be unset if Day 1 Time 3 has a value.".to_string()
+            ))
+        );
+
+        // Slot 2 not smaller than slot 3.
+        let mut schedule = Schedule::new(sample_now());
+        schedule.daily_day_times.insert(
+            0,
+            [Some(time(8, 0)), Some(time(10, 0)), Some(time(9, 0))],
+        );
+        assert_eq!(
+            schedule.validate_structure(),
+            Err(ScheduleError::InvalidSchedule(
+                "Day 1 Time 2 must be greater than Day 1 Time 1 and smaller than Day 1 Time 3."
+                    .to_string()
+            ))
+        );
+
+        // Dormant weekly entry is validated too.
+        let mut schedule = Schedule::new(sample_now());
+        schedule.weekly_day_times.insert(
+            Weekday::Tuesday,
+            [Some(time(10, 0)), Some(time(9, 0)), None],
+        );
+        assert_eq!(
+            schedule.validate_structure(),
+            Err(ScheduleError::InvalidSchedule(
+                "Tuesday Time 1 must be smaller than Tuesday Time 2.".to_string()
+            ))
+        );
+
+        // Monthly date-based and relative entries share the monthly messages.
+        let mut schedule = Schedule::new(sample_now());
+        schedule.monthly_month_date_based_day_times.insert(
+            30,
+            [Some(time(10, 0)), Some(time(9, 0)), None],
+        );
+        assert_eq!(
+            schedule.validate_structure(),
+            Err(ScheduleError::InvalidSchedule(
+                "Monthly Time 1 must be smaller than monthly Time 2.".to_string()
+            ))
+        );
+        let mut schedule = Schedule::new(sample_now());
+        let combination = MonthRelativeCombination {
+            day_position: DayPosition::First,
+            day_of_week: Weekday::Monday,
+        };
+        schedule.monthly_month_relative_based_day_times =
+            Some(vec![(combination, [Some(time(10, 0)), Some(time(9, 0)), None])]);
+        assert_eq!(
+            schedule.validate_structure(),
+            Err(ScheduleError::InvalidSchedule(
+                "Monthly Time 1 must be smaller than monthly Time 2.".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn validate_structure_rejects_daily_pair_and_zero_active_rules() {
+        let mut schedule = Schedule::new(sample_now());
+        schedule.daily_days = [true, false, true];
+        assert_eq!(
+            schedule.validate_structure(),
+            Err(ScheduleError::InvalidSchedule(
+                "Day 3 can't be activated if day 2 isn't active.".to_string()
+            ))
+        );
+
+        let mut schedule = Schedule::new(sample_now());
+        schedule.weekly_days = [false; 7];
+        assert_eq!(
+            schedule.validate_structure(),
+            Err(ScheduleError::InvalidSchedule(
+                "No day of the week is active in this schedule.".to_string()
+            ))
+        );
+
+        let mut schedule = Schedule::new(sample_now());
+        schedule.monthly_month_date_based = true;
+        schedule.monthly_month_date_based_dates = [false; 31];
+        assert_eq!(
+            schedule.validate_structure(),
+            Err(ScheduleError::InvalidSchedule(
+                "No day of the month is active in this schedule.".to_string()
+            ))
+        );
+
+        let mut schedule = Schedule::new(sample_now());
+        schedule.monthly_month_date_based = false;
+        schedule.monthly_month_relative_based_combinations.clear();
+        assert_eq!(
+            schedule.validate_structure(),
+            Err(ScheduleError::InvalidSchedule(
+                "No month relative day combinations in this schedule.".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn validate_structure_rejects_out_of_range_keys_and_duplicates() {
+        let mut schedule = Schedule::new(sample_now());
+        schedule.daily_day_times.insert(3, first_slot(8, 0));
+        assert_eq!(
+            schedule.validate_structure(),
+            Err(ScheduleError::InvalidSchedule(
+                "dayIndex must be between 0 and 2.".to_string()
+            ))
+        );
+
+        let mut schedule = Schedule::new(sample_now());
+        schedule.daily_day_times.insert(-1, first_slot(8, 0));
+        assert_eq!(
+            schedule.validate_structure(),
+            Err(ScheduleError::InvalidSchedule(
+                "dayIndex must be between 0 and 2.".to_string()
+            ))
+        );
+
+        let mut schedule = Schedule::new(sample_now());
+        schedule
+            .monthly_month_date_based_day_times
+            .insert(31, first_slot(8, 0));
+        assert_eq!(
+            schedule.validate_structure(),
+            Err(ScheduleError::InvalidSchedule(
+                "dayIndex must be between 0 and 30.".to_string()
+            ))
+        );
+
+        // Duplicate active relative combinations.
+        let mut schedule = Schedule::new(sample_now());
+        let combination = MonthRelativeCombination {
+            day_position: DayPosition::First,
+            day_of_week: Weekday::Monday,
+        };
+        schedule
+            .monthly_month_relative_based_combinations
+            .push(combination);
+        assert_eq!(
+            schedule.validate_structure(),
+            Err(ScheduleError::InvalidSchedule(
+                "Unexpected MonthRelativeCombination count.".to_string()
+            ))
+        );
+
+        // Duplicate relative day-times keys.
+        let mut schedule = Schedule::new(sample_now());
+        schedule
+            .monthly_month_relative_based_day_times
+            .as_mut()
+            .unwrap()
+            .push((combination, first_slot(9, 0)));
+        assert_eq!(
+            schedule.validate_structure(),
+            Err(ScheduleError::InvalidSchedule(
+                "Unexpected MonthRelativeCombination count.".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn validate_structure_rejects_missing_advanced_entries_mode_conditionally() {
+        let expected = || {
+            Err(ScheduleError::InvalidSchedule(
+                MISSING_ENTRY_MESSAGE.to_string(),
+            ))
+        };
+
+        // Daily: advanced on, day 1 active, entry removed.
+        let mut schedule = Schedule::new(sample_now());
+        schedule.daily_has_advanced_schedule = true;
+        schedule.daily_day_times.remove(&0);
+        assert_eq!(schedule.validate_structure(), expected());
+
+        // Weekly: advanced on, Monday active, entry removed.
+        let mut schedule = Schedule::new(sample_now());
+        schedule.weekly_has_advanced_schedule = true;
+        schedule.weekly_day_times.remove(&Weekday::Monday);
+        assert_eq!(schedule.validate_structure(), expected());
+
+        // Monthly date mode selected: active date entry removed.
+        let mut schedule = Schedule::new(sample_now());
+        schedule.monthly_month_date_based = true;
+        schedule.monthly_has_advanced_schedule = true;
+        schedule.monthly_month_date_based_day_times.remove(&0);
+        assert_eq!(schedule.validate_structure(), expected());
+
+        // Monthly relative mode selected: active combination entry missing.
+        let mut schedule = Schedule::new(sample_now());
+        schedule.monthly_month_date_based = false;
+        schedule.monthly_has_advanced_schedule = true;
+        schedule.monthly_month_relative_based_day_times = Some(vec![]);
+        assert_eq!(schedule.validate_structure(), expected());
+        let mut schedule = Schedule::new(sample_now());
+        schedule.monthly_month_date_based = false;
+        schedule.monthly_has_advanced_schedule = true;
+        schedule.monthly_month_relative_based_day_times = None;
+        assert_eq!(schedule.validate_structure(), expected());
+
+        // Cross-mode missing entries are NOT flagged (TS parity):
+        // date mode selected, relative entry missing.
+        let mut schedule = Schedule::new(sample_now());
+        schedule.monthly_month_date_based = true;
+        schedule.monthly_has_advanced_schedule = true;
+        schedule.monthly_month_relative_based_day_times = Some(vec![]);
+        assert_eq!(schedule.validate_structure(), Ok(()));
+        // relative mode selected, date entry missing.
+        let mut schedule = Schedule::new(sample_now());
+        schedule.monthly_month_date_based = false;
+        schedule.monthly_has_advanced_schedule = true;
+        schedule.monthly_month_date_based_day_times.remove(&0);
+        assert_eq!(schedule.validate_structure(), Ok(()));
     }
 }

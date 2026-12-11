@@ -2098,6 +2098,16 @@ pub fn update_template_impl(
     let now = now_wall_clock();
     let view = with_graph_transaction(state, |graph| {
         let template_pos = template_index(graph, guid)?;
+        // Phase 5b §4.3: a schedule replacement (Some(Some(..))) is
+        // structurally validated before any graph mutation (including
+        // last-modified stamps); absent/null patches skip validation
+        // (null clear remains allowed). On error the transaction leaves
+        // the graph untouched and the save queue is not scheduled.
+        if let Some(Some(schedule)) = &patch.publish_at_schedule {
+            schedule
+                .validate_structure()
+                .map_err(|error| error.to_string())?;
+        }
         let mut template = graph.templates[template_pos].clone();
 
         if let Some(name) = patch.name {
@@ -5482,10 +5492,10 @@ mod task3_tests {
     use super::*;
     use crate::LoadOutcomeSummary;
     use crate::domain::account::YoutubeAccount;
-    use crate::domain::enums::ScheduleFrequency;
+    use crate::domain::enums::{DayPosition, ScheduleFrequency, Weekday};
     use crate::domain::enums::{TemplateMode, UplStatus, Visibility};
     use crate::domain::schedule::Schedule;
-    use crate::domain::schedule_time::ScheduleTime;
+    use crate::domain::schedule_time::{MonthRelativeCombination, ScheduleTime};
     use crate::domain::template::Template;
     use crate::domain::upload::Upload;
     use crate::persistence::load::ReserializeFlags;
@@ -6305,6 +6315,257 @@ mod task3_tests {
             disabled.publish_at_schedule.is_some(),
             "schedule value itself is retained"
         );
+    }
+
+    fn schedule_slot(hour: u8, minute: u8) -> [Option<ScheduleTime>; 3] {
+        [
+            Some(ScheduleTime::from_hms(hour, minute, 0).unwrap()),
+            None,
+            None,
+        ]
+    }
+
+    fn schedule_time(hour: u8, minute: u8) -> ScheduleTime {
+        ScheduleTime::from_hms(hour, minute, 0).unwrap()
+    }
+
+    /// Fully populated valid schedule for the update_template round-trip:
+    /// every section internally consistent, dormant entries included.
+    fn valid_schedule() -> Schedule {
+        let mut schedule = Schedule::new(now());
+        schedule.schedule_frequency = ScheduleFrequency::Weekly;
+        // Daily: advanced, days 1-2 active, day 3 inactive (dormant entry).
+        schedule.daily_day_frequency = 2;
+        schedule.daily_days = [true, true, false];
+        schedule.daily_has_advanced_schedule = true;
+        schedule.daily_day_times = std::collections::BTreeMap::from([
+            (
+                0,
+                [
+                    Some(schedule_time(8, 0)),
+                    Some(schedule_time(9, 0)),
+                    Some(schedule_time(10, 0)),
+                ],
+            ),
+            (1, schedule_slot(7, 0)),
+            (2, schedule_slot(6, 0)),
+        ]);
+        // Weekly (active frequency): advanced, Monday + Wednesday active,
+        // Friday dormant entry.
+        schedule.weekly_week_frequency = 2;
+        schedule.weekly_days = [true, false, true, false, false, false, false];
+        schedule.weekly_has_advanced_schedule = true;
+        schedule.weekly_day_times = std::collections::BTreeMap::from([
+            (
+                Weekday::Monday,
+                [Some(schedule_time(8, 0)), Some(schedule_time(9, 0)), None],
+            ),
+            (Weekday::Wednesday, schedule_slot(7, 0)),
+            (
+                Weekday::Friday,
+                [
+                    Some(schedule_time(6, 0)),
+                    Some(schedule_time(7, 0)),
+                    Some(schedule_time(8, 0)),
+                ],
+            ),
+        ]);
+        // Monthly: relative mode selected, advanced; one active combination
+        // plus a dormant combination/entry, plus dormant date-based data.
+        schedule.monthly_month_frequency = 3;
+        schedule.monthly_month_date_based = false;
+        schedule.monthly_month_date_based_dates[4] = true; // day 5
+        schedule.monthly_has_advanced_schedule = true;
+        schedule.monthly_month_date_based_day_times =
+            std::collections::BTreeMap::from([
+                (0, schedule_slot(9, 0)),
+                (
+                    4,
+                    [Some(schedule_time(10, 0)), Some(schedule_time(11, 0)), None],
+                ),
+            ]);
+        let second_friday = MonthRelativeCombination {
+            day_position: DayPosition::Second,
+            day_of_week: Weekday::Friday,
+        };
+        let first_monday = MonthRelativeCombination {
+            day_position: DayPosition::First,
+            day_of_week: Weekday::Monday,
+        };
+        schedule.monthly_month_relative_based_combinations = vec![second_friday];
+        schedule.monthly_month_relative_based_day_times = Some(vec![
+            (second_friday, schedule_slot(8, 30)),
+            (first_monday, schedule_slot(7, 15)), // dormant
+        ]);
+        schedule
+    }
+
+    #[test]
+    fn update_template_schedule_round_trip_and_past_specific_pass() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let state = test_state(&data);
+        let valid = valid_schedule();
+        let mut original = template(TEMPLATE_ID, None);
+        original.publish_at_schedule = Some(valid.clone());
+        replace_graph(&state, vec![original], Vec::new());
+
+        // (a) Unchanged resend of a fully populated valid schedule passes
+        // and is stored unchanged (no legacy lockout).
+        let view = update_template_impl(
+            &state,
+            TEMPLATE_ID,
+            TemplatePatch {
+                publish_at_schedule: Some(Some(valid.clone())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(view.publish_at_schedule, Some(valid.clone()));
+        let graph = state.store.graph_snapshot();
+        assert_eq!(
+            graph.template_by_id(&TEMPLATE_ID).unwrap().publish_at_schedule,
+            Some(valid.clone())
+        );
+
+        // (g) A past SpecificDate is legitimate server-side.
+        let mut past_specific = valid.clone();
+        past_specific.schedule_frequency = ScheduleFrequency::SpecificDate;
+        past_specific.specific_date_date_time = NaiveDate::from_ymd_opt(2020, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap();
+        let view = update_template_impl(
+            &state,
+            TEMPLATE_ID,
+            TemplatePatch {
+                publish_at_schedule: Some(Some(past_specific.clone())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(view.publish_at_schedule, Some(past_specific.clone()));
+        let graph = state.store.graph_snapshot();
+        assert_eq!(
+            graph.template_by_id(&TEMPLATE_ID).unwrap().publish_at_schedule,
+            Some(past_specific)
+        );
+
+        // Null clear (Some(None)) skips validation and remains allowed.
+        let view = update_template_impl(
+            &state,
+            TEMPLATE_ID,
+            TemplatePatch {
+                publish_at_schedule: Some(None),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(view.publish_at_schedule, None);
+    }
+
+    #[test]
+    fn update_template_rejects_invalid_schedule_and_leaves_graph_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let state = test_state(&data);
+        let valid = valid_schedule();
+        let mut original = template(TEMPLATE_ID, None);
+        original.publish_at_schedule = Some(valid.clone());
+        let before = original.clone();
+        replace_graph(&state, vec![original], Vec::new());
+
+        let stored = |state: &AppState| {
+            state
+                .store
+                .graph_snapshot()
+                .template_by_id(&TEMPLATE_ID)
+                .unwrap()
+                .clone()
+        };
+        let attempt = |invalid: Schedule| {
+            update_template_impl(
+                &state,
+                TEMPLATE_ID,
+                TemplatePatch {
+                    publish_at_schedule: Some(Some(invalid)),
+                    ..Default::default()
+                },
+            )
+        };
+
+        // (b) Slot-order violation (active weekly Monday).
+        let mut invalid = valid.clone();
+        invalid.weekly_day_times.insert(
+            Weekday::Monday,
+            [
+                Some(schedule_time(10, 0)),
+                Some(schedule_time(9, 0)),
+                None,
+            ],
+        );
+        assert_eq!(
+            attempt(invalid).unwrap_err(),
+            "invalid schedule: Monday Time 1 must be smaller than Monday Time 2."
+        );
+        assert_eq!(stored(&state), before);
+
+        // (c) Active frequency (Weekly) of 0.
+        let mut invalid = valid.clone();
+        invalid.weekly_week_frequency = 0;
+        assert_eq!(
+            attempt(invalid).unwrap_err(),
+            "invalid schedule: Only numbers > 0 allowed."
+        );
+        assert_eq!(stored(&state), before);
+
+        // (d) Advanced on + active Monday with its entry removed.
+        let mut invalid = valid.clone();
+        invalid.weekly_day_times.remove(&Weekday::Monday);
+        assert_eq!(
+            attempt(invalid).unwrap_err(),
+            "invalid schedule: Missing day-times entry for an active advanced-schedule day."
+        );
+        assert_eq!(stored(&state), before);
+
+        // (e) Weekly with no active days.
+        let mut invalid = valid.clone();
+        invalid.weekly_days = [false; 7];
+        assert_eq!(
+            attempt(invalid).unwrap_err(),
+            "invalid schedule: No day of the week is active in this schedule."
+        );
+        assert_eq!(stored(&state), before);
+
+        // (e) Monthly relative mode selected with empty combinations.
+        let mut invalid = valid.clone();
+        invalid.monthly_month_relative_based_combinations.clear();
+        assert_eq!(
+            attempt(invalid).unwrap_err(),
+            "invalid schedule: No month relative day combinations in this schedule."
+        );
+        assert_eq!(stored(&state), before);
+
+        // (f) Out-of-range daily day-times key.
+        let mut invalid = valid.clone();
+        invalid.daily_day_times.insert(3, schedule_slot(8, 0));
+        assert_eq!(
+            attempt(invalid).unwrap_err(),
+            "invalid schedule: dayIndex must be between 0 and 2."
+        );
+        assert_eq!(stored(&state), before);
+
+        // (f) Duplicate monthly-relative combination.
+        let mut invalid = valid.clone();
+        let duplicate = invalid.monthly_month_relative_based_combinations[0];
+        invalid
+            .monthly_month_relative_based_combinations
+            .push(duplicate);
+        assert_eq!(
+            attempt(invalid).unwrap_err(),
+            "invalid schedule: Unexpected MonthRelativeCombination count."
+        );
+        assert_eq!(stored(&state), before);
     }
 
     #[test]
