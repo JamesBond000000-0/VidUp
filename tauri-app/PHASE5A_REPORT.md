@@ -34,7 +34,11 @@ Phase 5a (and the pre-5a fix wave `d90afa8`) closed stated explicitly.
   playlist import, and NewYouTubeAccount received the C# parity polish
   scoped in the design (§3). Every surface is **complete** or
   **complete-with-documented-deviation** per the table in “Per-dialog
-  completion”; none is partial as implementation. Documented deviations:
+  completion”; none is partial as implementation — but playlist import’s
+  exclusion/search and NewTemplate’s inactive-root side are
+  implementation-complete with a runtime pass still owed (code-inspected
+  only; see the per-dialog table and §Residuals C), not live-exercised.
+  Documented deviations:
   deterministic FNV-1a overflow colors (design §4.3, intentional); weekday
   header row present in Tauri but absent in C# (brief-required, adjudicated
   harmless); untrimmed name storage in copy (adjudicated parity-correct);
@@ -179,6 +183,12 @@ outcome cited. “Code-inspected only” rows are stated as such, never upgraded
   XAML has no header row. Implemented per the Task 3 brief as a deliberate
   addition; ledger-adjudicated harmless brief-compliance positive. Content
   and order of days/chips are unaffected.
+- **Finished-uploads rendering.** The header line
+  (`Video Id | Title | Exists on YouTube`) is omitted when the list is
+  empty (C# always emits it); a null `video_id` renders as `-`; and the
+  dialog’s effective width is 480px (the base `.dialog` max-width caps
+  the intended wider dialog) vs C#’s 800px, so long lines wrap instead of
+  widening the dialog.
 - **Untrimmed name storage (CopyTemplate).** The dispatch phrase “trimmed
   name” was deliberately not followed: C# passes the textbox value unchanged
   and Rust `create_template`/`update_template` validate trimmed-emptiness
@@ -297,8 +307,8 @@ it (earliest: alongside/after Phase 5b, if adopted at all).
 ### C. Final-review triage list — all Phase 5a ledger deferred minors (Tasks 1–5 + fix round)
 
 Source: `progress.md` deferred-minor lines (incl. fix-round minors),
-cross-checked line-by-line for this report. 17 items (counting each ledger
-line as one; Task 3’s line bundles four cosmetic items, listed separately).
+cross-checked line-by-line for this report. 17 items (9 ledger lines split
+per-item: T1×2, T2×3, T3×4, T4×3, T5×4, T5-fix×1).
 All are **open at HEAD `c716062`** unless marked otherwise; none was fixed
 in this documentation task.
 
@@ -347,7 +357,7 @@ pointer does not mislead:
   `delete_upload_keeps_stored_fallback_thumbnail_when_template_still_references`,
   `bulk_delete_uploads_deletes_stored_fallback_thumbnail_when_last_reference_removed`,
   `bulk_delete_uploads_keeps_stored_fallback_thumbnail_when_another_upload_references`
-  (`commands.rs:6899-6981`), plus the window-close save flush
+  (`commands.rs:6899-7013`), plus the window-close save flush
   (`flush_pending_saves_writes_scheduled_uploads_edit_without_debounce_wait`,
   `commands.rs:7110`). The remaining pin-pending image cases (Phase 4 §B)
   are unaffected by Phase 5a and stay open there. (Whether the live

@@ -2509,13 +2509,13 @@ fn schedule_overview_overflow_color(guid: &Uuid) -> String {
 ///
 /// Read-only: takes a graph snapshot, mutates and writes nothing. A
 /// schedule whose engine computation errors (the Rust port raises where
-/// C# throws, e.g. a missing advanced day-times entry) stops that
-/// template's walk; entries already collected are kept.
+/// C# throws, e.g. a missing advanced day-times entry) propagates as
+/// `Err`; no partial month is returned.
 pub fn get_schedule_overview_impl(
     state: &AppState,
     account_filter: Option<Uuid>,
     now: NaiveDateTime,
-) -> ScheduleOverviewView {
+) -> Result<ScheduleOverviewView, String> {
     let graph = state.store.graph_snapshot();
     let (year, month) = (now.year(), now.month());
     let month_first = NaiveDate::from_ymd_opt(year, month, 1)
@@ -2558,17 +2558,17 @@ pub fn get_schedule_overview_impl(
         // result; a real schedule yields at most 93 slots in a month
         // (daily frequency 1 with 3 advanced times per day).
         for _ in 0..1024 {
-            let Ok(next) = schedule.get_next_date_time(after, true, now) else {
-                break;
-            };
+            let next = schedule
+                .get_next_date_time(after, true, now)
+                .map_err(|error| error.to_string())?;
             if next.year() != year || next.month() != month {
+                break;
+            }
+            if next <= after {
                 break;
             }
             slots.push(next);
             if schedule.schedule_frequency == ScheduleFrequency::SpecificDate {
-                break;
-            }
-            if next <= after {
                 break;
             }
             after = next;
@@ -2635,11 +2635,11 @@ pub fn get_schedule_overview_impl(
         })
         .collect();
 
-    ScheduleOverviewView {
+    Ok(ScheduleOverviewView {
         month_label: now.format("%B %Y").to_string(),
         weeks,
         legend,
-    }
+    })
 }
 
 /// `get_schedule_overview` command: this month's schedule projection
@@ -2648,7 +2648,7 @@ pub fn get_schedule_overview_impl(
 pub fn get_schedule_overview(
     state: tauri::State<AppState>,
     account_filter: Option<Uuid>,
-) -> ScheduleOverviewView {
+) -> Result<ScheduleOverviewView, String> {
     get_schedule_overview_impl(state.inner(), account_filter, now_wall_clock())
 }
 
@@ -7224,7 +7224,7 @@ mod task3_tests {
             Vec::new(),
         );
 
-        let overview = get_schedule_overview_impl(&state, None, ov_at(2026, 6, 15, 8, 0));
+        let overview = get_schedule_overview_impl(&state, None, ov_at(2026, 6, 15, 8, 0)).expect("schedule overview succeeds");
 
         assert_eq!(overview.month_label, "June 2026");
         let day20 = ov_day(&overview, 20);
@@ -7269,7 +7269,7 @@ mod task3_tests {
             Vec::new(),
         );
 
-        let overview = get_schedule_overview_impl(&state, None, ov_at(2026, 6, 15, 8, 0));
+        let overview = get_schedule_overview_impl(&state, None, ov_at(2026, 6, 15, 8, 0)).expect("schedule overview succeeds");
 
         // May Daily covers every June day exactly once (first and last
         // included); Last Day adds only June 30; July Daily adds nothing.
@@ -7338,7 +7338,7 @@ mod task3_tests {
         let graph_before = state.store.graph_snapshot();
         let files_before = files_under(tmp.path());
 
-        let overview = get_schedule_overview_impl(&state, None, ov_at(2026, 6, 15, 8, 0));
+        let overview = get_schedule_overview_impl(&state, None, ov_at(2026, 6, 15, 8, 0)).expect("schedule overview succeeds");
 
         assert_eq!(ov_total_entries(&overview), 1);
         assert_eq!(overview.legend.len(), 1);
@@ -7373,25 +7373,25 @@ mod task3_tests {
         );
         let now = ov_at(2026, 6, 15, 8, 0);
 
-        let only_alpha = get_schedule_overview_impl(&state, Some(ACCOUNT_ID), now);
+        let only_alpha = get_schedule_overview_impl(&state, Some(ACCOUNT_ID), now).expect("schedule overview succeeds");
         assert_eq!(ov_total_entries(&only_alpha), 1);
         assert_eq!(only_alpha.legend.len(), 1);
         assert_eq!(only_alpha.legend[0].template_name, "Alpha");
 
-        let only_beta = get_schedule_overview_impl(&state, Some(other_account), now);
+        let only_beta = get_schedule_overview_impl(&state, Some(other_account), now).expect("schedule overview succeeds");
         assert_eq!(ov_total_entries(&only_beta), 1);
         assert_eq!(only_beta.legend.len(), 1);
         assert_eq!(only_beta.legend[0].template_name, "Beta");
         // Palette assignment restarts per projection.
         assert_eq!(only_beta.legend[0].color, "#E6194B");
 
-        let all = get_schedule_overview_impl(&state, None, now);
+        let all = get_schedule_overview_impl(&state, None, now).expect("schedule overview succeeds");
         assert_eq!(ov_total_entries(&all), 2);
         assert_eq!(all.legend.len(), 2);
         assert_eq!(all.legend[1].template_name, "Beta");
         assert_eq!(all.legend[1].color, "#3CB44B");
 
-        let none = get_schedule_overview_impl(&state, Some(Uuid::from_u128(999)), now);
+        let none = get_schedule_overview_impl(&state, Some(Uuid::from_u128(999)), now).expect("schedule overview succeeds");
         assert_eq!(ov_total_entries(&none), 0);
         assert!(none.legend.is_empty());
     }
@@ -7403,7 +7403,7 @@ mod task3_tests {
         replace_graph(&state, Vec::new(), Vec::new());
 
         // June 2026 starts on a Monday and has 30 days.
-        let june = get_schedule_overview_impl(&state, None, ov_at(2026, 6, 15, 8, 0));
+        let june = get_schedule_overview_impl(&state, None, ov_at(2026, 6, 15, 8, 0)).expect("schedule overview succeeds");
         assert_eq!(june.month_label, "June 2026");
         assert_eq!(june.weeks.len(), 5);
         for week in &june.weeks {
@@ -7438,7 +7438,7 @@ mod task3_tests {
         assert_eq!(in_month_days, (1..=30).collect::<Vec<i32>>());
 
         // February 2026 starts on a Sunday (6 leading dummies) and has 28 days.
-        let february = get_schedule_overview_impl(&state, None, ov_at(2026, 2, 15, 8, 0));
+        let february = get_schedule_overview_impl(&state, None, ov_at(2026, 2, 15, 8, 0)).expect("schedule overview succeeds");
         assert_eq!(february.month_label, "February 2026");
         assert_eq!(february.weeks.len(), 5);
         let feb_first: Vec<Option<i32>> =
@@ -7495,7 +7495,7 @@ mod task3_tests {
             Vec::new(),
         );
 
-        let overview = get_schedule_overview_impl(&state, None, ov_at(2026, 6, 1, 8, 0));
+        let overview = get_schedule_overview_impl(&state, None, ov_at(2026, 6, 1, 8, 0)).expect("schedule overview succeeds");
 
         // Legend: only templates with in-month events, in palette-assignment
         // (graph iteration) order; "Out Only" consumes no palette slot.
@@ -7555,7 +7555,7 @@ mod task3_tests {
         replace_graph(&state, templates, Vec::new());
         let now = ov_at(2026, 6, 1, 0, 0);
 
-        let overview = get_schedule_overview_impl(&state, None, now);
+        let overview = get_schedule_overview_impl(&state, None, now).expect("schedule overview succeeds");
 
         assert_eq!(overview.legend.len(), 23);
         assert_eq!(overview.legend[0].color, "#E6194B");
@@ -7569,7 +7569,48 @@ mod task3_tests {
         assert_eq!(day24.entries[0].color, "#302769");
 
         // Same projection again: identical result, overflow color included.
-        let again = get_schedule_overview_impl(&state, None, now);
+        let again = get_schedule_overview_impl(&state, None, now).expect("schedule overview succeeds");
         assert_eq!(again, overview);
+    }
+
+    #[test]
+    fn schedule_overview_invalid_schedule_mid_walk_returns_error_not_partial() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        // Advanced daily schedule with two active day indexes, but only
+        // day index 0 has a day-times entry: the June 1 slot (index 0)
+        // computes, then the June 2 slot (index 1) fails mid-walk.
+        let mut invalid = ov_daily_schedule(ov_at(2026, 6, 1, 0, 0), 9, 30);
+        invalid.daily_has_advanced_schedule = true;
+        invalid.daily_days = [true, true, false];
+        invalid.daily_day_times.insert(
+            0,
+            [
+                Some(ScheduleTime::from_hms(9, 30, 0).unwrap()),
+                None,
+                None,
+            ],
+        );
+        replace_graph(
+            &state,
+            vec![
+                ov_template(
+                    Uuid::from_u128(601),
+                    "Control",
+                    ACCOUNT_ID,
+                    Some(ov_specific_schedule(ov_at(2026, 6, 20, 10, 0))),
+                ),
+                ov_template(Uuid::from_u128(602), "Invalid", ACCOUNT_ID, Some(invalid)),
+            ],
+            Vec::new(),
+        );
+
+        let result = get_schedule_overview_impl(&state, None, ov_at(2026, 6, 15, 8, 0));
+
+        let error = result.expect_err("invalid schedule must propagate, not render a partial month");
+        assert!(
+            error.contains("No daily day times found for day index 1"),
+            "unexpected error: {error}"
+        );
     }
 }

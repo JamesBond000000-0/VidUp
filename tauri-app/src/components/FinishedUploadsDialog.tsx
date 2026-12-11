@@ -38,11 +38,15 @@ export function FinishedUploadsDialog({ open, templateGuid, onClose }: FinishedU
     if (!open) {
       if (dialog.open) dialog.close();
       requestRef.current += 1; // invalidate in-flight responses
+      setLoading(false);
+      setUploads(null);
+      setError(null);
       return;
     }
     if (!dialog.open) dialog.showModal();
     closeRef.current?.focus();
     if (templateGuid === null) {
+      requestRef.current += 1; // invalidate in-flight responses
       setLoading(false);
       setUploads(null);
       setError("No template is selected.");
