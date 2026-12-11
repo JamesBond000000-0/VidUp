@@ -3286,11 +3286,30 @@ fn auto_set_message(
     code: &str,
     message: impl Into<String>,
 ) -> crate::domain::status_information::StatusInformation {
+    auto_set_message_typed(
+        now,
+        code,
+        message,
+        crate::domain::enums::StatusInformationType::Other,
+    )
+}
+
+/// Typed variant of [`auto_set_message`]: sites whose text derives from
+/// a typed `StatusInformation` detail (quota/auth service errors) pass
+/// that detail's type through, so the completion join's quota/auth
+/// preamble predicates can fire end-to-end (final fix wave F2). The
+/// code and message text are unaffected — only the flags travel.
+fn auto_set_message_typed(
+    now: NaiveDateTime,
+    code: &str,
+    message: impl Into<String>,
+    status_information_type: crate::domain::enums::StatusInformationType,
+) -> crate::domain::status_information::StatusInformation {
     crate::domain::status_information::StatusInformation {
         date_time: now,
         code: code.to_string(),
         message: message.into(),
-        status_information_type: crate::domain::enums::StatusInformationType::Other,
+        status_information_type,
     }
 }
 
@@ -3427,6 +3446,21 @@ pub async fn run_auto_set_playlists_with_endpoints(
                     text: String| {
         messages.push(auto_set_message(now, code, text));
     };
+    // Typed push for sites flattening a typed detail to text
+    // (ERR0002/3/4/5): the detail's flags must survive into the
+    // joined messages vec (F2) — texts and codes stay identical.
+    let push_typed =
+        |messages: &mut Vec<crate::domain::status_information::StatusInformation>,
+         code: &str,
+         text: String,
+         status_information_type: crate::domain::enums::StatusInformationType| {
+            messages.push(auto_set_message_typed(
+                now,
+                code,
+                text,
+                status_information_type,
+            ));
+        };
     push(&mut messages, "INF0002", "Starting autosetting playlists.".to_string());
 
     if grouped.is_empty() {
@@ -3495,20 +3529,22 @@ pub async fn run_auto_set_playlists_with_endpoints(
                     success = false;
                     let detail =
                         error.to_status_information("ERR0002", "Could not receive playlist content.");
-                    push(
+                    push_typed(
                         &mut messages,
                         "ERR0002",
                         format!("Could not receive playlist content:\n{}", detail.message),
+                        detail.status_information_type,
                     );
                     continue;
                 }
                 Ok(outcome) if outcome.status_information.is_some() => {
                     success = false;
                     let detail = outcome.status_information.unwrap();
-                    push(
+                    push_typed(
                         &mut messages,
                         "ERR0002",
                         format!("Could not receive playlist content:\n{}", detail.message),
+                        detail.status_information_type,
                     );
                     continue;
                 }
@@ -3661,10 +3697,11 @@ pub async fn run_auto_set_playlists_with_endpoints(
                     success = false;
                     let detail =
                         error.to_status_information("ERR0003", "Could not check if videos are public.");
-                    push(
+                    push_typed(
                         &mut messages,
                         "ERR0003",
                         format!("Could not check if videos are public:\n{}", detail.message),
+                        detail.status_information_type,
                     );
                     serialize_all_uploads(state).map_err(|error| fail_completion(error))?;
                     continue;
@@ -3672,10 +3709,11 @@ pub async fn run_auto_set_playlists_with_endpoints(
                 Ok(outcome) if outcome.status_information.is_some() => {
                     success = false;
                     let detail = outcome.status_information.unwrap();
-                    push(
+                    push_typed(
                         &mut messages,
                         "ERR0003",
                         format!("Could not check if videos are public:\n{}", detail.message),
+                        detail.status_information_type,
                     );
                     serialize_all_uploads(state).map_err(|error| fail_completion(error))?;
                     continue;
@@ -3761,6 +3799,12 @@ pub async fn run_auto_set_playlists_with_endpoints(
             );
             let mut added_lines: Vec<String> = Vec::new();
             let mut failed_lines: Vec<String> = Vec::new();
+            // Flags union of this account's failed-add records (and
+            // outcome statuses): ERR0005's text derives from those
+            // typed records, so its joined message carries their
+            // union type (F2). Individual records keep their own
+            // types on the uploads themselves.
+            let mut failed_add_type = crate::domain::enums::StatusInformationType::empty();
             'add_loop: for (playlist_id, upload_guids) in &working {
                 for guid in upload_guids {
                     let (video_id, title) = upload_info.get(guid).cloned().unwrap_or_default();
@@ -3823,17 +3867,24 @@ pub async fn run_auto_set_playlists_with_endpoints(
                             "{} ({playlist_id})\n   {title} ({video_id}): {record_text}",
                             playlist_title(playlist_id)
                         ));
+                        for record in &outcome.upload_records {
+                            failed_add_type |= record.status_information_type;
+                        }
+                        if let Some(status) = &outcome.status_information {
+                            failed_add_type |= status.status_information_type;
+                        }
                     }
                     if let Some(status) = &outcome.status_information {
                         if status.is_quota_error() {
                             success = false;
-                            push(
+                            push_typed(
                                 &mut messages,
                                 "ERR0004",
                                 format!(
                                     "Could not add public videos to playlists:\n{}",
                                     status.message
                                 ),
+                                status.status_information_type,
                             );
                             break 'add_loop;
                         }
@@ -3842,13 +3893,18 @@ pub async fn run_auto_set_playlists_with_endpoints(
             }
             if !failed_lines.is_empty() {
                 success = false;
-                push(
+                push_typed(
                     &mut messages,
                     "ERR0005",
                     format!(
                         "These videos could not be added to playlist:\n{}",
                         failed_lines.join("\n")
                     ),
+                    if failed_add_type.is_empty() {
+                        crate::domain::enums::StatusInformationType::Other
+                    } else {
+                        failed_add_type
+                    },
                 );
             }
             if !added_lines.is_empty() {
@@ -6178,6 +6234,182 @@ mod tests {
         assert!(
             !completion.message.starts_with("Next auto set playlists:"),
             "failure completion must not be replaced by a next announce: {}",
+            completion.message
+        );
+    }
+
+    // --- Typing follow-up (F2): quota/auth types must survive the
+    // runner into the joined completion messages end-to-end ---
+
+    #[tokio::test]
+    async fn p6a_run_quota_failure_completion_starts_with_quota_preamble() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = test_state(tmp.path());
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "ya29.query-token",
+                "expires_in": 3600,
+                "token_type": "Bearer"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/playlistItems"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .set_body_string("{\"error\":{\"message\":\"quotaExceeded\"}}"),
+            )
+            .mount(&server)
+            .await;
+        state.token_service = Arc::new(crate::youtube::TokenService::with_token_endpoint(
+            format!("{}/token", server.uri()),
+        ));
+
+        let account = Uuid::parse_str(ACCT).unwrap();
+        let upload_guid = Uuid::parse_str("11111111-0000-4000-8000-000000000007").unwrap();
+        let graph = ContentGraph {
+            accounts: vec![task8_account(ACCT, "Main")],
+            playlists: vec![Playlist {
+                playlist_id: "PL1".to_string(),
+                title: "Main Playlist".to_string(),
+                created: stamp(),
+                last_modified: stamp(),
+                not_exists_on_youtube: false,
+                youtube_account_id: account,
+            }],
+            templates: vec![task8_template(
+                T1,
+                account,
+                Some("PL1"),
+                true,
+                vec![upload_guid],
+            )],
+            uploads_all: vec![task8_upload(
+                &upload_guid.to_string(),
+                account,
+                Some(Uuid::parse_str(T1).unwrap()),
+                UplStatus::Finished,
+                Some("vid-x"),
+                None,
+            )],
+            upload_list_order: vec![upload_guid],
+        };
+        state.store.replace_graph(graph);
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = events.clone();
+        let result = run_auto_set_playlists_with_endpoints(
+            &state,
+            &format!("{}/playlistItems", server.uri()),
+            &format!("{}/videos", server.uri()),
+            &format!("{}/playlistItems", server.uri()),
+            &move |view: AutoSettingPlaylistsChangedView| recorded.lock().unwrap().push(view),
+        )
+        .await
+        .unwrap();
+        assert!(!result.success, "{result:?}");
+
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(events[0].running && events[0].success, "{events:?}");
+        let completion = events.last().unwrap();
+        assert!(!completion.running && !completion.success, "{events:?}");
+        let expected_preamble = "VidUp's YouTube access is limited to a few requests per minute, try again in one minute.\n Also total requests per day are limitted, if the problem persists, API access may also be completely closed for today (API quota exceeded). Try again after midnight pacific time (UTC-8).";
+        assert!(
+            completion.message.starts_with(expected_preamble),
+            "quota completion must start with the quota preamble: {}",
+            completion.message
+        );
+        assert!(
+            completion.message.contains("Could not receive playlist content:"),
+            "{}",
+            completion.message
+        );
+    }
+
+    #[tokio::test]
+    async fn p6a_run_auth_failure_completion_starts_with_auth_preamble() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = test_state(tmp.path());
+        let server = MockServer::start().await;
+        // Token endpoint denies authentication (401 → ApiResponse,
+        // typed AuthenticationError | AuthenticationApiResponseError
+        // by the playlist-items service).
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(401).set_body_string("denied"))
+            .mount(&server)
+            .await;
+        state.token_service = Arc::new(crate::youtube::TokenService::with_token_endpoint(
+            format!("{}/token", server.uri()),
+        ));
+
+        let account = Uuid::parse_str(ACCT).unwrap();
+        let upload_guid = Uuid::parse_str("11111111-0000-4000-8000-000000000007").unwrap();
+        let graph = ContentGraph {
+            accounts: vec![task8_account(ACCT, "Main")],
+            playlists: vec![Playlist {
+                playlist_id: "PL1".to_string(),
+                title: "Main Playlist".to_string(),
+                created: stamp(),
+                last_modified: stamp(),
+                not_exists_on_youtube: false,
+                youtube_account_id: account,
+            }],
+            templates: vec![task8_template(
+                T1,
+                account,
+                Some("PL1"),
+                true,
+                vec![upload_guid],
+            )],
+            uploads_all: vec![task8_upload(
+                &upload_guid.to_string(),
+                account,
+                Some(Uuid::parse_str(T1).unwrap()),
+                UplStatus::Finished,
+                Some("vid-x"),
+                None,
+            )],
+            upload_list_order: vec![upload_guid],
+        };
+        state.store.replace_graph(graph);
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = events.clone();
+        let result = run_auto_set_playlists_with_endpoints(
+            &state,
+            &format!("{}/playlistItems", server.uri()),
+            &format!("{}/videos", server.uri()),
+            &format!("{}/playlistItems", server.uri()),
+            &move |view: AutoSettingPlaylistsChangedView| recorded.lock().unwrap().push(view),
+        )
+        .await
+        .unwrap();
+        assert!(!result.success, "{result:?}");
+
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(events[0].running && events[0].success, "{events:?}");
+        let completion = events.last().unwrap();
+        assert!(!completion.running && !completion.success, "{events:?}");
+        let expected_preamble = "Authentication denied. If the error is permanent, maybe try re-sign in under Settings->YouTube Account->Kebab Menu.";
+        assert!(
+            completion.message.starts_with(expected_preamble),
+            "auth completion must start with the auth preamble: {}",
+            completion.message
+        );
+        assert!(
+            completion.message.contains("Could not receive playlist content:"),
+            "{}",
             completion.message
         );
     }
