@@ -5,6 +5,7 @@ import * as api from "../api";
 import { CharCounter } from "../components/CharCounter";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { CopyTemplateDialog } from "../components/CopyTemplateDialog";
+import { FinishedUploadsDialog } from "../components/FinishedUploadsDialog";
 import { KebabMenu } from "../components/KebabMenu";
 import { PathField } from "../components/PathField";
 import {
@@ -377,7 +378,7 @@ export function TemplateScreen(props: {
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [copyOpen, setCopyOpen] = useState(false);
   const [schedulePlaceholderOpen, setSchedulePlaceholderOpen] = useState(false);
-  const [finishedPlaceholderOpen, setFinishedPlaceholderOpen] = useState(false);
+  const [finishedOpen, setFinishedOpen] = useState(false);
   const [pendingAccount, setPendingAccount] = useState<Uuid | null>(null);
 
   const runKebab = useCallback(
@@ -385,7 +386,7 @@ export function TemplateScreen(props: {
       if (!template) return;
       switch (key) {
         case "finished":
-          setFinishedPlaceholderOpen(true);
+          setFinishedOpen(true);
           break;
         case "copy":
           setCopyOpen(true);
@@ -1180,14 +1181,10 @@ export function TemplateScreen(props: {
         onConfirm={() => setSchedulePlaceholderOpen(false)}
         onCancel={() => setSchedulePlaceholderOpen(false)}
       />
-      <ConfirmDialog
-        open={finishedPlaceholderOpen}
-        title="Show finished uploads"
-        message="The finished-uploads view for this template arrives in a later phase (Phase 5). The data command behind it is already available."
-        confirmLabel="Close"
-        showCancel={false}
-        onConfirm={() => setFinishedPlaceholderOpen(false)}
-        onCancel={() => setFinishedPlaceholderOpen(false)}
+      <FinishedUploadsDialog
+        open={finishedOpen}
+        templateGuid={template?.guid ?? null}
+        onClose={() => setFinishedOpen(false)}
       />
     </div>
   );
