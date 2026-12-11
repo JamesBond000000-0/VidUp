@@ -3943,6 +3943,32 @@ pub async fn run_auto_set_playlist_scheduler(
     state: std::sync::Arc<AppState>,
 ) {
     let emit = app_auto_set_emitter(&app);
+    run_auto_set_playlist_scheduler_with_endpoints(
+        state,
+        crate::youtube::PLAYLIST_ITEMS_ENDPOINT,
+        crate::youtube::VIDEOS_ENDPOINT,
+        crate::youtube::PLAYLIST_ITEMS_ENDPOINT,
+        &emit,
+        None,
+    )
+    .await
+}
+
+/// Scheduler loop core (production wrapper above; endpoints + emitter
+/// injectable for tests). `on_claim_failed` is a test seam: invoked
+/// synchronously inside the already-running arm, after the runner
+/// returns Err and before the scheduler waits — it lets a test
+/// complete the claim holder (advance stamp, release flag, notify)
+/// inside that exact window, pinning the lost-wakeup race. Production
+/// passes `None`.
+async fn run_auto_set_playlist_scheduler_with_endpoints(
+    state: std::sync::Arc<AppState>,
+    playlist_items_endpoint: &str,
+    videos_endpoint: &str,
+    add_endpoint: &str,
+    emit: &(dyn Fn(AutoSettingPlaylistsChangedView) + Send + Sync),
+    on_claim_failed: Option<&(dyn Fn() + Send + Sync)>,
+) {
     let notify = state.auto_set_notify.clone();
     let cancel = state.auto_set_cancel.clone();
     let mut disabled_announced = false;
@@ -4023,10 +4049,10 @@ pub async fn run_auto_set_playlist_scheduler(
         last_emitted_next = None;
         let outcome = run_auto_set_playlists_with_endpoints(
             &state,
-            crate::youtube::PLAYLIST_ITEMS_ENDPOINT,
-            crate::youtube::VIDEOS_ENDPOINT,
-            crate::youtube::PLAYLIST_ITEMS_ENDPOINT,
-            &emit,
+            playlist_items_endpoint,
+            videos_endpoint,
+            add_endpoint,
+            emit,
         )
         .await;
         match outcome {
@@ -4037,10 +4063,15 @@ pub async fn run_auto_set_playlist_scheduler(
             Err(error) if error.starts_with(ALREADY_RUNNING_ERROR_PREFIX) => {
                 // A manual run holds the claim: wait for its
                 // completion signal, then recompute from the new
-                // stamp (no immediate refire, no tight loop).
-                let notified = notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
+                // stamp (no immediate refire, no tight loop). The
+                // wait uses the loop-top waiter — enabled BEFORE the
+                // runner attempt — so a holder completion landing
+                // between the failed claim and this select is caught,
+                // not lost (fix round 1; a waiter registered here,
+                // after the Err, would miss exactly that signal).
+                if let Some(hook) = on_claim_failed {
+                    hook();
+                }
                 tokio::select! {
                     _ = &mut notified => {}
                     _ = cancel.cancelled() => break,
@@ -5631,6 +5662,93 @@ mod tests {
         .unwrap();
         let elapsed = tokio::time::timeout(std::time::Duration::from_millis(100), notified).await;
         assert!(elapsed.is_err(), "unchanged toggle must not notify");
+    }
+
+    #[tokio::test]
+    async fn p6a_scheduler_claim_fail_holder_completion_in_window_still_recomputes() {
+        // Pins the claim-failure lost-wakeup race (fix round 1): the
+        // holder (manual run) completes *inside* the window between
+        // the scheduler's failed claim and its wait — stamp advances,
+        // flag released, completion signaled, all synchronously via
+        // the `on_claim_failed` seam. The waiter registered at loop
+        // top (before the runner attempt) must catch that signal and
+        // the scheduler must recompute from the advanced stamp. A
+        // waiter registered only after the Err loses the signal and
+        // this test times out. Also pins: no running event is ever
+        // emitted for the failed claim.
+        let tmp = tempfile::tempdir().unwrap();
+        let state = Arc::new(test_state(tmp.path()));
+        let mut settings = state.store.settings_snapshot();
+        settings.auto_set_playlists = true;
+        settings.last_auto_add_to_playlist = p6a_now() - chrono::Duration::hours(13);
+        state.store.set_settings(settings);
+        // Holder (manual run in progress) owns the claim.
+        state
+            .auto_set_running
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = events.clone();
+        let emit = move |view: AutoSettingPlaylistsChangedView| {
+            recorded.lock().unwrap().push(view);
+        };
+        let holder = state.clone();
+        let on_claim_failed = move || {
+            // Holder completes inside the claim-fail window — exactly
+            // what a finished run does (AutoSetRunGuard::drop).
+            let mut current = holder.store.settings_snapshot();
+            current.last_auto_add_to_playlist = now_wall_clock();
+            holder.store.set_settings(current);
+            holder
+                .auto_set_running
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            holder.auto_set_notify.notify_waiters();
+        };
+
+        let scheduler_state = state.clone();
+        let handle = tokio::spawn(async move {
+            run_auto_set_playlist_scheduler_with_endpoints(
+                scheduler_state,
+                "http://127.0.0.1:1/playlistItems",
+                "http://127.0.0.1:1/videos",
+                "http://127.0.0.1:1/playlistItems",
+                &emit,
+                Some(&on_claim_failed),
+            )
+            .await;
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let next_message = loop {
+            {
+                let events = events.lock().unwrap();
+                if let Some(view) = events.iter().find(|view| {
+                    !view.running && view.message.starts_with("Next auto set playlists:")
+                }) {
+                    assert!(
+                        events.iter().all(|view| !view.running),
+                        "claim failure must never emit a running event: {events:?}"
+                    );
+                    break view.message.clone();
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "scheduler lost the holder-completion wakeup in the claim-fail window"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        let stamp = state.store.settings_snapshot().last_auto_add_to_playlist;
+        assert_eq!(
+            next_message,
+            next_auto_set_message(stamp + chrono::Duration::hours(12))
+        );
+
+        state.auto_set_cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("scheduler exits on cancel")
+            .unwrap();
     }
 
     #[test]

@@ -188,7 +188,9 @@ export default function App() {
   const [dialog, setDialog] = useState<DialogKind>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [autoSettingPlaylists, setAutoSettingPlaylists] = useState(false);
-  const [autoSettingPlaylistsMessage, setAutoSettingPlaylistsMessage] = useState("Auto setting playlists is disabled.");
+  // Neutral until the mount refresh seeds it from get_initial_state;
+  // never claim "disabled" before the seed lands (fix round 1).
+  const [autoSettingPlaylistsMessage, setAutoSettingPlaylistsMessage] = useState("");
   // Severity signal only (error styling); running comes from `running`.
   const [autoSettingPlaylistsSuccess, setAutoSettingPlaylistsSuccess] = useState(true);
   // Live per-upload overlays live at shell level so switching tabs never
