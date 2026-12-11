@@ -216,6 +216,7 @@ pub fn run() {
             commands::set_template_account,
             commands::set_template_image,
             commands::get_template_finished_uploads,
+            commands::get_schedule_overview,
             commands::update_playlist_title,
             commands::delete_playlist,
             commands::fetch_youtube_playlists,

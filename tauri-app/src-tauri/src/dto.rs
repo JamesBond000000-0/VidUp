@@ -287,6 +287,49 @@ pub struct TemplateFinishedUploadView {
     pub exists_on_youtube: bool,
 }
 
+/// Schedule overview projection (`get_schedule_overview`): this month's
+/// publish calendar for the schedule-enabled templates, computed
+/// server-side (the frontend never re-derives next dates). Field names
+/// are the wire contract for the Phase 5a Task 3 dialog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ScheduleOverviewView {
+    pub month_label: String,
+    pub weeks: Vec<ScheduleWeekView>,
+    pub legend: Vec<ScheduleLegendView>,
+}
+
+/// One Monday-first calendar week; always exactly 7 day cells.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ScheduleWeekView {
+    pub days: Vec<ScheduleDayView>,
+}
+
+/// One calendar cell. `day: None` is a filler cell belonging to the
+/// previous/next month; `entries` is empty when nothing publishes that
+/// day (the frontend renders the C# `-` chip for empty in-month days).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ScheduleDayView {
+    pub day: Option<i32>,
+    pub entries: Vec<ScheduleEntryView>,
+}
+
+/// One publish event on a day: wall-clock `"hh:mm"`, the template it
+/// belongs to, and its legend color (`"#RRGGBB"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ScheduleEntryView {
+    pub time: String,
+    pub template_name: String,
+    pub color: String,
+}
+
+/// Legend row: only templates with at least one event this month, in
+/// palette-assignment order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ScheduleLegendView {
+    pub template_name: String,
+    pub color: String,
+}
+
 /// `fetch_youtube_playlists` result: secret-free playlists + optional status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FetchYoutubePlaylistsView {

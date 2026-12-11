@@ -5,16 +5,17 @@
 //! frontend; `client_secret` on [`SettingsPatch`] is write-only.
 
 use crate::AppState;
-use crate::domain::enums::TraceLevel;
+use crate::domain::enums::{ScheduleFrequency, TraceLevel};
 use crate::dto::{
     AccountView, AddFilesOutput, AddFilesResultView, AutoSetPlaylistsResultView, CategoryView,
     CultureView, DeleteAccountResultView, FetchYoutubePlaylistsView, InitialState, PlaylistView,
-    ResumableSessionUriSetDto, SessionStartedDto, SettingsView, StatusInformationView,
+    ResumableSessionUriSetDto, ScheduleDayView, ScheduleEntryView, ScheduleLegendView,
+    ScheduleOverviewView, ScheduleWeekView, SessionStartedDto, SettingsView, StatusInformationView,
     TemplateFinishedUploadView, TemplateView, UploadBytesSentDto, UploadFinishedDto,
     UploadStartingDto, UploadStatsDto, UploadView,
 };
 pub use crate::dto::{StartUploadsAck, UploaderResultDto, UploaderResultKind};
-use chrono::NaiveDateTime;
+use chrono::{Datelike, NaiveDate, NaiveDateTime};
 use serde::Deserialize;
 use tauri::Emitter;
 use uuid::Uuid;
@@ -2424,6 +2425,231 @@ pub fn get_template_finished_uploads(
     guid: uuid::Uuid,
 ) -> Result<Vec<TemplateFinishedUploadView>, String> {
     get_template_finished_uploads_impl(state.inner(), guid)
+}
+
+// ---------------------------------------------------------------------------
+// Schedule overview (Phase 5a Task 2)
+// ---------------------------------------------------------------------------
+
+/// The fixed 22-color palette of C# `DisplayScheduleControlViewModel`
+/// (`VidUp.UI/ViewModels/DisplayScheduleControlViewModel.cs:20-43`),
+/// transcribed verbatim as `(R, G, B)` triples in the same order.
+const SCHEDULE_OVERVIEW_PALETTE: [(u8, u8, u8); 22] = [
+    (230, 25, 75),
+    (60, 180, 75),
+    (255, 225, 25),
+    (0, 130, 200),
+    (245, 130, 48),
+    (145, 30, 180),
+    (70, 240, 240),
+    (240, 50, 230),
+    (210, 245, 60),
+    (250, 190, 212),
+    (0, 128, 128),
+    (220, 190, 255),
+    (170, 110, 40),
+    (255, 250, 200),
+    (128, 0, 0),
+    (170, 255, 195),
+    (128, 128, 0),
+    (255, 215, 180),
+    (0, 0, 128),
+    (128, 128, 128),
+    (255, 255, 255),
+    (0, 0, 0),
+];
+
+fn schedule_overview_color_hex((red, green, blue): (u8, u8, u8)) -> String {
+    format!("#{red:02X}{green:02X}{blue:02X}")
+}
+
+/// Deterministic overflow color for templates beyond the 22-color
+/// palette. Deliberate deviation from C#: `DisplayScheduleControlViewModel`
+/// uses a fresh random RGB per template (`:83`), so a template's color
+/// changes every time the dialog opens; here the color is a pure
+/// function of the template GUID instead (design §4.3).
+///
+/// Algorithm: FNV-1a 32-bit hash over the 16 bytes of `guid.as_bytes()`
+/// (offset basis `0x811C9DC5`, prime `0x01000193`, wrapping multiply);
+/// R, G, B are hash bytes 0, 1, 2 (low-to-high). The same GUID always
+/// yields the same color.
+fn schedule_overview_overflow_color(guid: &Uuid) -> String {
+    let mut hash: u32 = 0x811C_9DC5;
+    for byte in guid.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    format!(
+        "#{:02X}{:02X}{:02X}",
+        hash & 0xFF,
+        (hash >> 8) & 0xFF,
+        (hash >> 16) & 0xFF
+    )
+}
+
+/// This month's publish-schedule projection, mirroring C#
+/// `DisplayScheduleControlViewModel`'s constructor
+/// (`VidUp.UI/ViewModels/DisplayScheduleControlViewModel.cs:64-230`):
+///
+/// - target month is the month of `now` (no navigation, as in C#);
+/// - templates are visited in graph order, filtered to
+///   `use_publish_at_schedule && publish_at_schedule.is_some()` and, when
+///   `account_filter` is `Some`, to that account (C# ribbon:
+///   `TemplateRibbonViewModel.cs:264-265`, "All" = no filter);
+/// - per template, `get_next_date_time(prev, true, now)` is iterated
+///   from month-start − 1 minute while the result stays in-month
+///   (`SpecificDate` stops after its single in-month entry, as in C#
+///   `:117-120`; the Rust engine returns the same date on repeated
+///   calls, so the explicit stop is what prevents duplicates);
+/// - palette colors are assigned in iteration order to templates with
+///   at least one in-month event only (C# `colorIndex` increments solely
+///   on `dateadded`, `:128-144`); beyond 22, the deterministic
+///   GUID-derived overflow color is used instead of C#'s random RGB;
+/// - weeks are Monday-first with `day: None` filler cells.
+///
+/// Read-only: takes a graph snapshot, mutates and writes nothing. A
+/// schedule whose engine computation errors (the Rust port raises where
+/// C# throws, e.g. a missing advanced day-times entry) stops that
+/// template's walk; entries already collected are kept.
+pub fn get_schedule_overview_impl(
+    state: &AppState,
+    account_filter: Option<Uuid>,
+    now: NaiveDateTime,
+) -> ScheduleOverviewView {
+    let graph = state.store.graph_snapshot();
+    let (year, month) = (now.year(), now.month());
+    let month_first = NaiveDate::from_ymd_opt(year, month, 1)
+        .expect("first of the current month is a valid date");
+    let (next_year, next_month) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    let next_month_first = NaiveDate::from_ymd_opt(next_year, next_month, 1)
+        .expect("first of next month is a valid date");
+    let days_in_month = (next_month_first - month_first).num_days();
+
+    let mut entries_by_day: Vec<Vec<ScheduleEntryView>> =
+        vec![Vec::new(); usize::try_from(days_in_month).expect("days in month fits")];
+    let mut legend: Vec<ScheduleLegendView> = Vec::new();
+
+    for template in &graph.templates {
+        if !template.use_publish_at_schedule {
+            continue;
+        }
+        let Some(schedule) = &template.publish_at_schedule else {
+            continue;
+        };
+        if let Some(account_id) = account_filter
+            && template.youtube_account_id != account_id
+        {
+            continue;
+        }
+
+        // Collect this template's in-month slots first: the palette slot
+        // (and legend row) is consumed only when the template actually
+        // contributes an event (C# `dateadded`/`colorIndex`, :128-144).
+        let mut slots: Vec<NaiveDateTime> = Vec::new();
+        let mut after = month_first
+            .and_hms_opt(0, 0, 0)
+            .expect("midnight is a valid time")
+            - chrono::Duration::minutes(1);
+        // The generous bound only guards against a non-advancing engine
+        // result; a real schedule yields at most 93 slots in a month
+        // (daily frequency 1 with 3 advanced times per day).
+        for _ in 0..1024 {
+            let Ok(next) = schedule.get_next_date_time(after, true, now) else {
+                break;
+            };
+            if next.year() != year || next.month() != month {
+                break;
+            }
+            slots.push(next);
+            if schedule.schedule_frequency == ScheduleFrequency::SpecificDate {
+                break;
+            }
+            if next <= after {
+                break;
+            }
+            after = next;
+        }
+        if slots.is_empty() {
+            continue;
+        }
+
+        let color = match SCHEDULE_OVERVIEW_PALETTE.get(legend.len()) {
+            Some(rgb) => schedule_overview_color_hex(*rgb),
+            None => schedule_overview_overflow_color(&template.guid),
+        };
+        legend.push(ScheduleLegendView {
+            template_name: template.name.clone(),
+            color: color.clone(),
+        });
+        for slot in slots {
+            let day_index = (slot.day() - 1) as usize;
+            entries_by_day[day_index].push(ScheduleEntryView {
+                time: slot.format("%H:%M").to_string(),
+                template_name: template.name.clone(),
+                color: color.clone(),
+            });
+        }
+    }
+
+    for day_entries in &mut entries_by_day {
+        // C# sorts by time of day (:191-205); template name is the stable
+        // secondary key for equal times (documented choice).
+        day_entries.sort_by(|first, second| {
+            first
+                .time
+                .cmp(&second.time)
+                .then_with(|| first.template_name.cmp(&second.template_name))
+        });
+    }
+
+    let leading_dummies = month_first.weekday().num_days_from_monday() as usize;
+    let mut cells: Vec<ScheduleDayView> = Vec::new();
+    for _ in 0..leading_dummies {
+        cells.push(ScheduleDayView {
+            day: None,
+            entries: Vec::new(),
+        });
+    }
+    for (index, entries) in entries_by_day.into_iter().enumerate() {
+        #[allow(clippy::cast_possible_truncation)]
+        let day = (index + 1) as i32;
+        cells.push(ScheduleDayView {
+            day: Some(day),
+            entries,
+        });
+    }
+    while !cells.len().is_multiple_of(7) {
+        cells.push(ScheduleDayView {
+            day: None,
+            entries: Vec::new(),
+        });
+    }
+    let weeks: Vec<ScheduleWeekView> = cells
+        .chunks(7)
+        .map(|chunk| ScheduleWeekView {
+            days: chunk.to_vec(),
+        })
+        .collect();
+
+    ScheduleOverviewView {
+        month_label: now.format("%B %Y").to_string(),
+        weeks,
+        legend,
+    }
+}
+
+/// `get_schedule_overview` command: this month's schedule projection
+/// for the account-filtered templates (`None` = all accounts).
+#[tauri::command]
+pub fn get_schedule_overview(
+    state: tauri::State<AppState>,
+    account_filter: Option<Uuid>,
+) -> ScheduleOverviewView {
+    get_schedule_overview_impl(state.inner(), account_filter, now_wall_clock())
 }
 
 pub fn update_playlist_title_impl(
@@ -6917,5 +7143,433 @@ mod task3_tests {
         crate::flush_pending_saves(&state);
         let disk = read_json(&state.store.paths().uploads);
         assert!(disk.to_string().contains("Exit flush title"), "{disk}");
+    }
+
+    // --- Schedule overview projection (Phase 5a Task 2) ---
+
+    use crate::dto::{ScheduleDayView, ScheduleOverviewView};
+
+    fn ov_at(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> NaiveDateTime {
+        NaiveDate::from_ymd_opt(year, month, day)
+            .unwrap()
+            .and_hms_opt(hour, minute, 0)
+            .unwrap()
+    }
+
+    fn ov_daily_schedule(start: NaiveDateTime, hour: u8, minute: u8) -> Schedule {
+        let mut schedule = Schedule::new(ov_at(2026, 5, 1, 0, 0));
+        schedule.schedule_frequency = ScheduleFrequency::Daily;
+        schedule.start_date = start;
+        schedule.daily_day_frequency = 1;
+        schedule.daily_default_time = ScheduleTime::from_hms(hour, minute, 0).unwrap();
+        schedule.daily_has_advanced_schedule = false;
+        schedule
+    }
+
+    fn ov_specific_schedule(date_time: NaiveDateTime) -> Schedule {
+        let mut schedule = Schedule::new(ov_at(2026, 5, 1, 0, 0));
+        schedule.schedule_frequency = ScheduleFrequency::SpecificDate;
+        schedule.specific_date_date_time = date_time;
+        schedule.start_date = ov_at(2026, 5, 1, 0, 0);
+        schedule
+    }
+
+    fn ov_template(guid: Uuid, name: &str, account: Uuid, schedule: Option<Schedule>) -> Template {
+        let mut template = template(guid, None);
+        template.name = name.to_string();
+        template.youtube_account_id = account;
+        template.use_publish_at_schedule = schedule.is_some();
+        template.publish_at_schedule = schedule;
+        template
+    }
+
+    fn ov_day(overview: &ScheduleOverviewView, day: i32) -> &ScheduleDayView {
+        overview
+            .weeks
+            .iter()
+            .flat_map(|week| week.days.iter())
+            .find(|cell| cell.day == Some(day))
+            .expect("day cell exists")
+    }
+
+    fn ov_total_entries(overview: &ScheduleOverviewView) -> usize {
+        overview
+            .weeks
+            .iter()
+            .flat_map(|week| week.days.iter())
+            .map(|cell| cell.entries.len())
+            .sum()
+    }
+
+    #[test]
+    fn schedule_overview_specific_date_in_month_yields_one_entry_out_of_month_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        replace_graph(
+            &state,
+            vec![
+                ov_template(
+                    Uuid::from_u128(101),
+                    "In Month",
+                    ACCOUNT_ID,
+                    Some(ov_specific_schedule(ov_at(2026, 6, 20, 14, 30))),
+                ),
+                ov_template(
+                    Uuid::from_u128(102),
+                    "Out Month",
+                    ACCOUNT_ID,
+                    Some(ov_specific_schedule(ov_at(2026, 7, 5, 9, 0))),
+                ),
+            ],
+            Vec::new(),
+        );
+
+        let overview = get_schedule_overview_impl(&state, None, ov_at(2026, 6, 15, 8, 0));
+
+        assert_eq!(overview.month_label, "June 2026");
+        let day20 = ov_day(&overview, 20);
+        assert_eq!(day20.entries.len(), 1);
+        assert_eq!(day20.entries[0].time, "14:30");
+        assert_eq!(day20.entries[0].template_name, "In Month");
+        assert_eq!(day20.entries[0].color, "#E6194B");
+        // SpecificDate is taken at most once (repeated engine calls return
+        // the same date), and the out-of-month template never appears.
+        assert_eq!(ov_total_entries(&overview), 1);
+        assert_eq!(overview.legend.len(), 1);
+        assert_eq!(overview.legend[0].template_name, "In Month");
+        assert_eq!(overview.legend[0].color, "#E6194B");
+    }
+
+    #[test]
+    fn schedule_overview_daily_spans_month_without_gaps_or_duplicates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        replace_graph(
+            &state,
+            vec![
+                ov_template(
+                    Uuid::from_u128(201),
+                    "May Daily",
+                    ACCOUNT_ID,
+                    Some(ov_daily_schedule(ov_at(2026, 5, 1, 0, 0), 9, 30)),
+                ),
+                ov_template(
+                    Uuid::from_u128(202),
+                    "Last Day",
+                    ACCOUNT_ID,
+                    Some(ov_daily_schedule(ov_at(2026, 6, 30, 0, 0), 9, 30)),
+                ),
+                ov_template(
+                    Uuid::from_u128(203),
+                    "July Daily",
+                    ACCOUNT_ID,
+                    Some(ov_daily_schedule(ov_at(2026, 7, 1, 0, 0), 9, 30)),
+                ),
+            ],
+            Vec::new(),
+        );
+
+        let overview = get_schedule_overview_impl(&state, None, ov_at(2026, 6, 15, 8, 0));
+
+        // May Daily covers every June day exactly once (first and last
+        // included); Last Day adds only June 30; July Daily adds nothing.
+        for day in 1..=29 {
+            let cell = ov_day(&overview, day);
+            assert_eq!(cell.entries.len(), 1, "day {day}");
+            assert_eq!(cell.entries[0].template_name, "May Daily", "day {day}");
+            assert_eq!(cell.entries[0].time, "09:30", "day {day}");
+        }
+        let day30 = ov_day(&overview, 30);
+        assert_eq!(day30.entries.len(), 2);
+        assert_eq!(ov_total_entries(&overview), 31);
+        assert_eq!(overview.legend.len(), 2);
+        assert_eq!(overview.legend[0].template_name, "May Daily");
+        assert_eq!(overview.legend[0].color, "#E6194B");
+        assert_eq!(overview.legend[1].template_name, "Last Day");
+        assert_eq!(overview.legend[1].color, "#3CB44B");
+    }
+
+    #[test]
+    fn schedule_overview_excludes_unused_or_missing_schedule_and_is_read_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+
+        let mut disabled = ov_template(
+            Uuid::from_u128(301),
+            "Disabled",
+            ACCOUNT_ID,
+            Some(ov_daily_schedule(ov_at(2026, 5, 1, 0, 0), 9, 30)),
+        );
+        disabled.use_publish_at_schedule = false;
+        let mut missing = ov_template(Uuid::from_u128(302), "Missing", ACCOUNT_ID, None);
+        missing.use_publish_at_schedule = true;
+        replace_graph(
+            &state,
+            vec![
+                disabled,
+                missing,
+                ov_template(
+                    Uuid::from_u128(303),
+                    "Control",
+                    ACCOUNT_ID,
+                    Some(ov_specific_schedule(ov_at(2026, 6, 20, 10, 0))),
+                ),
+            ],
+            Vec::new(),
+        );
+
+        fn files_under(dir: &Path) -> Vec<std::path::PathBuf> {
+            let mut out = Vec::new();
+            let mut stack = vec![dir.to_path_buf()];
+            while let Some(current) = stack.pop() {
+                for entry in std::fs::read_dir(&current).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else {
+                        out.push(path);
+                    }
+                }
+            }
+            out.sort();
+            out
+        }
+
+        let graph_before = state.store.graph_snapshot();
+        let files_before = files_under(tmp.path());
+
+        let overview = get_schedule_overview_impl(&state, None, ov_at(2026, 6, 15, 8, 0));
+
+        assert_eq!(ov_total_entries(&overview), 1);
+        assert_eq!(overview.legend.len(), 1);
+        assert_eq!(overview.legend[0].template_name, "Control");
+        // Read-only: graph untouched and no file written.
+        assert_eq!(state.store.graph_snapshot(), graph_before);
+        assert_eq!(files_under(tmp.path()), files_before);
+    }
+
+    #[test]
+    fn schedule_overview_account_filter_scopes_templates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let other_account = Uuid::from_u128(900);
+        replace_graph(
+            &state,
+            vec![
+                ov_template(
+                    Uuid::from_u128(401),
+                    "Alpha",
+                    ACCOUNT_ID,
+                    Some(ov_specific_schedule(ov_at(2026, 6, 20, 10, 0))),
+                ),
+                ov_template(
+                    Uuid::from_u128(402),
+                    "Beta",
+                    other_account,
+                    Some(ov_specific_schedule(ov_at(2026, 6, 21, 11, 0))),
+                ),
+            ],
+            Vec::new(),
+        );
+        let now = ov_at(2026, 6, 15, 8, 0);
+
+        let only_alpha = get_schedule_overview_impl(&state, Some(ACCOUNT_ID), now);
+        assert_eq!(ov_total_entries(&only_alpha), 1);
+        assert_eq!(only_alpha.legend.len(), 1);
+        assert_eq!(only_alpha.legend[0].template_name, "Alpha");
+
+        let only_beta = get_schedule_overview_impl(&state, Some(other_account), now);
+        assert_eq!(ov_total_entries(&only_beta), 1);
+        assert_eq!(only_beta.legend.len(), 1);
+        assert_eq!(only_beta.legend[0].template_name, "Beta");
+        // Palette assignment restarts per projection.
+        assert_eq!(only_beta.legend[0].color, "#E6194B");
+
+        let all = get_schedule_overview_impl(&state, None, now);
+        assert_eq!(ov_total_entries(&all), 2);
+        assert_eq!(all.legend.len(), 2);
+        assert_eq!(all.legend[1].template_name, "Beta");
+        assert_eq!(all.legend[1].color, "#3CB44B");
+
+        let none = get_schedule_overview_impl(&state, Some(Uuid::from_u128(999)), now);
+        assert_eq!(ov_total_entries(&none), 0);
+        assert!(none.legend.is_empty());
+    }
+
+    #[test]
+    fn schedule_overview_week_shape_monday_first_with_dummy_cells() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        replace_graph(&state, Vec::new(), Vec::new());
+
+        // June 2026 starts on a Monday and has 30 days.
+        let june = get_schedule_overview_impl(&state, None, ov_at(2026, 6, 15, 8, 0));
+        assert_eq!(june.month_label, "June 2026");
+        assert_eq!(june.weeks.len(), 5);
+        for week in &june.weeks {
+            assert_eq!(week.days.len(), 7);
+        }
+        let first_week_days: Vec<Option<i32>> =
+            june.weeks[0].days.iter().map(|cell| cell.day).collect();
+        assert_eq!(
+            first_week_days,
+            vec![
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(4),
+                Some(5),
+                Some(6),
+                Some(7)
+            ]
+        );
+        let last_week_days: Vec<Option<i32>> =
+            june.weeks[4].days.iter().map(|cell| cell.day).collect();
+        assert_eq!(
+            last_week_days,
+            vec![Some(29), Some(30), None, None, None, None, None]
+        );
+        let in_month_days: Vec<i32> = june
+            .weeks
+            .iter()
+            .flat_map(|week| week.days.iter())
+            .filter_map(|cell| cell.day)
+            .collect();
+        assert_eq!(in_month_days, (1..=30).collect::<Vec<i32>>());
+
+        // February 2026 starts on a Sunday (6 leading dummies) and has 28 days.
+        let february = get_schedule_overview_impl(&state, None, ov_at(2026, 2, 15, 8, 0));
+        assert_eq!(february.month_label, "February 2026");
+        assert_eq!(february.weeks.len(), 5);
+        let feb_first: Vec<Option<i32>> =
+            february.weeks[0].days.iter().map(|cell| cell.day).collect();
+        assert_eq!(feb_first, vec![None, None, None, None, None, None, Some(1)]);
+        let feb_last: Vec<Option<i32>> =
+            february.weeks[4].days.iter().map(|cell| cell.day).collect();
+        assert_eq!(
+            feb_last,
+            vec![
+                Some(23),
+                Some(24),
+                Some(25),
+                Some(26),
+                Some(27),
+                Some(28),
+                None
+            ]
+        );
+    }
+
+    #[test]
+    fn schedule_overview_legend_only_templates_with_events_and_colors_match_chips() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        replace_graph(
+            &state,
+            vec![
+                ov_template(
+                    Uuid::from_u128(501),
+                    "Zeta Daily",
+                    ACCOUNT_ID,
+                    Some(ov_daily_schedule(ov_at(2026, 5, 1, 0, 0), 9, 30)),
+                ),
+                ov_template(
+                    Uuid::from_u128(502),
+                    "Out Only",
+                    ACCOUNT_ID,
+                    Some(ov_specific_schedule(ov_at(2026, 7, 5, 9, 0))),
+                ),
+                ov_template(
+                    Uuid::from_u128(503),
+                    "Alpha Specific",
+                    ACCOUNT_ID,
+                    Some(ov_specific_schedule(ov_at(2026, 6, 10, 9, 30))),
+                ),
+                ov_template(
+                    Uuid::from_u128(504),
+                    "Early Specific",
+                    ACCOUNT_ID,
+                    Some(ov_specific_schedule(ov_at(2026, 6, 10, 8, 15))),
+                ),
+            ],
+            Vec::new(),
+        );
+
+        let overview = get_schedule_overview_impl(&state, None, ov_at(2026, 6, 1, 8, 0));
+
+        // Legend: only templates with in-month events, in palette-assignment
+        // (graph iteration) order; "Out Only" consumes no palette slot.
+        let legend: Vec<(&str, &str)> = overview
+            .legend
+            .iter()
+            .map(|entry| (entry.template_name.as_str(), entry.color.as_str()))
+            .collect();
+        assert_eq!(
+            legend,
+            vec![
+                ("Zeta Daily", "#E6194B"),
+                ("Alpha Specific", "#3CB44B"),
+                ("Early Specific", "#FFE119"),
+            ]
+        );
+
+        // Day 10 chips sorted by time, then template name on ties, with the
+        // same colors as the legend.
+        let day10 = ov_day(&overview, 10);
+        let chips: Vec<(&str, &str, &str)> = day10
+            .entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.time.as_str(),
+                    entry.template_name.as_str(),
+                    entry.color.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            chips,
+            vec![
+                ("08:15", "Early Specific", "#FFE119"),
+                ("09:30", "Alpha Specific", "#3CB44B"),
+                ("09:30", "Zeta Daily", "#E6194B"),
+            ]
+        );
+    }
+
+    #[test]
+    fn schedule_overview_overflow_color_is_deterministic_beyond_palette() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let templates: Vec<Template> = (1..=23u128)
+            .map(|index| {
+                let day = 1 + u32::try_from(index).unwrap();
+                ov_template(
+                    Uuid::from_u128(index),
+                    &format!("T{index:02}"),
+                    ACCOUNT_ID,
+                    Some(ov_specific_schedule(ov_at(2026, 6, day, 10, 0))),
+                )
+            })
+            .collect();
+        replace_graph(&state, templates, Vec::new());
+        let now = ov_at(2026, 6, 1, 0, 0);
+
+        let overview = get_schedule_overview_impl(&state, None, now);
+
+        assert_eq!(overview.legend.len(), 23);
+        assert_eq!(overview.legend[0].color, "#E6194B");
+        assert_eq!(overview.legend[21].color, "#000000");
+        // 23rd template: deterministic FNV-1a overflow color derived from
+        // its GUID (Uuid::from_u128(23)); pinned literal.
+        assert_eq!(overview.legend[22].template_name, "T23");
+        assert_eq!(overview.legend[22].color, "#302769");
+        let day24 = ov_day(&overview, 24);
+        assert_eq!(day24.entries.len(), 1);
+        assert_eq!(day24.entries[0].color, "#302769");
+
+        // Same projection again: identical result, overflow color included.
+        let again = get_schedule_overview_impl(&state, None, now);
+        assert_eq!(again, overview);
     }
 }
