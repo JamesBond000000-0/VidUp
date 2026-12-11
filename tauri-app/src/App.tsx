@@ -189,6 +189,8 @@ export default function App() {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [autoSettingPlaylists, setAutoSettingPlaylists] = useState(false);
   const [autoSettingPlaylistsMessage, setAutoSettingPlaylistsMessage] = useState("Auto setting playlists is disabled.");
+  // Severity signal only (error styling); running comes from `running`.
+  const [autoSettingPlaylistsSuccess, setAutoSettingPlaylistsSuccess] = useState(true);
   // Live per-upload overlays live at shell level so switching tabs never
   // loses starting/resumable-session state (Task 7 fix round 1).
   const [uploadOverlays, setUploadOverlays] = useState<Record<Uuid, UploadOverlay>>({});
@@ -305,6 +307,11 @@ export default function App() {
       setPlaylists(state.playlists);
       setAccounts(state.accounts);
       setSettings(state.settings);
+      // Seed the auto-set indicator from the Rust-derived timer view
+      // (covers scheduler events fired before we subscribed).
+      setAutoSettingPlaylists(state.auto_set_timer.running);
+      setAutoSettingPlaylistsMessage(state.auto_set_timer.message);
+      setAutoSettingPlaylistsSuccess(true);
       return state;
     } catch (error) {
       pushError(`Could not load state. ${errorMessage(error)}`);
@@ -616,13 +623,12 @@ export default function App() {
         api.onUploadBytesSent((payload) => enqueueUploadOverlay(payload.upload_guid, { bytes_sent: payload.bytes_sent })),
         api.onResumableSessionUriSet((payload) => enqueueUploadOverlay(payload.upload_guid, { has_resumable_session: true })),
         api.onAutoSettingPlaylistsChanged((payload) => {
-          // Reserved Phase 6 event; no Phase 4 emitter. Placeholder
-          // semantics: only the message is shown. In C# the message's
-          // `success` flag colours the indicator while a separate
-          // "running" flag drives the spinner, so `success` must not
-          // be (mis)used as the running/active state here.
-          setAutoSettingPlaylists(false);
+          // `running` drives the active indicator; `success` is only
+          // the severity/color signal (C# keeps them separate — the
+          // running event itself carries success=true).
+          setAutoSettingPlaylists(payload.running);
           setAutoSettingPlaylistsMessage(payload.message);
+          setAutoSettingPlaylistsSuccess(payload.success);
         }),
       ]);
       if (disposed) {
@@ -810,7 +816,7 @@ export default function App() {
         onSetPlaylists={() => void runSetPlaylists()}
         setPlaylistsBusy={setPlaylistsBusy}
         autoSetPlaylists={settings?.auto_set_playlists ?? false}
-        onAutoSetPlaylistsChange={(value) => void applySettingsPatch({ auto_set_playlists: value })} // persisted; timer is Phase 6
+        onAutoSetPlaylistsChange={(value) => void applySettingsPatch({ auto_set_playlists: value })} // persisted; 12h scheduler reacts via update_settings
         onOpenAbout={() => setDialog("about")}
         onOpenDonate={() => setDialog("donate")}
         onOpenScheduleOverview={() => setDialog("schedule")}
@@ -940,6 +946,7 @@ export default function App() {
         onError={pushError}
         autoSettingPlaylists={autoSettingPlaylists}
         autoSettingPlaylistsMessage={autoSettingPlaylistsMessage}
+        autoSettingPlaylistsSuccess={autoSettingPlaylistsSuccess}
       />
 
       {/* ConfirmDialog base + About/Donate (VIDUP tab); ConfirmDialog also used by AdvancedDrawer. */}

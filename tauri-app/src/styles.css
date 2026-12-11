@@ -884,6 +884,12 @@ svg {
   color: var(--color-accent-text);
 }
 
+/* Failed completion (`success=false`, not running): error tone. The
+   message text beside the icon is the redundant non-color cue. */
+.auto-set-indicator-error {
+  color: var(--color-danger-text);
+}
+
 .account-filter-field .field-input,
 .field-inline .field-input {
   min-height: 28px;

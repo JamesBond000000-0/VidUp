@@ -60,7 +60,7 @@ export const UPLOAD_STATS_UPDATED_EVENT = "upload:stats-updated";
 export const UPLOAD_RESUMABLE_SESSION_URI_SET_EVENT = "upload:resumable-session-uri-set";
 export const UPLOAD_SESSION_STARTED_EVENT = "upload:session-started";
 export const UPLOAD_SESSION_FINISHED_EVENT = "upload:session-finished";
-/** Reserved for Phase 6; no Phase 4 emitter. */
+/** `auto-setting-playlists-changed` (commands.rs const; Phase 6a emitter). */
 export const AUTO_SETTING_PLAYLISTS_CHANGED_EVENT = "auto-setting-playlists-changed";
 
 /** `already-running` error prefix from commands.rs. */

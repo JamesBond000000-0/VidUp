@@ -356,6 +356,29 @@ pub struct AutoSetPlaylistsResultView {
     pub last_auto_add_to_playlist: NaiveDateTime,
 }
 
+/// `auto-setting-playlists-changed` payload (C#
+/// `AutoSettingPlaylistsStateChangedMessage`): `success` is only the
+/// severity/color signal; `running` drives the active indicator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AutoSettingPlaylistsChangedView {
+    pub success: bool,
+    pub running: bool,
+    pub message: String,
+}
+
+/// Seed for the auto-set indicator, carried by `get_initial_state` so a
+/// scheduler event emitted before the frontend subscribed is not lost:
+/// derived purely from (settings snapshot, running flag, now).
+/// `next_run_at` is the formatted next scheduled run
+/// (`%Y-%m-%d %H:%M:%S`), `None` when auto-set is disabled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AutoSetTimerView {
+    pub enabled: bool,
+    pub running: bool,
+    pub next_run_at: Option<String>,
+    pub message: String,
+}
+
 /// Counts removed by `delete_account`'s cascade (the account's
 /// uploads, templates and playlists). Secret-free.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -515,6 +538,7 @@ pub struct InitialState {
     pub accounts: Vec<AccountView>,
     pub settings: SettingsView,
     pub load: LoadView,
+    pub auto_set_timer: AutoSetTimerView,
 }
 
 /// DTO-side view of `LoadOutcomeSummary`, ONE consistent snake_case

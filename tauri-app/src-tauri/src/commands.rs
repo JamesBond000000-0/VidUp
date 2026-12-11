@@ -7,7 +7,8 @@
 use crate::AppState;
 use crate::domain::enums::{ScheduleFrequency, TraceLevel};
 use crate::dto::{
-    AccountView, AddFilesOutput, AddFilesResultView, AutoSetPlaylistsResultView, CategoryView,
+    AccountView, AddFilesOutput, AddFilesResultView, AutoSetPlaylistsResultView, AutoSetTimerView,
+    AutoSettingPlaylistsChangedView, CategoryView,
     CultureView, DeleteAccountResultView, FetchYoutubePlaylistsView, InitialState, PlaylistView,
     ResumableSessionUriSetDto, ScheduleDayView, ScheduleEntryView, ScheduleLegendView,
     ScheduleOverviewView, ScheduleWeekView, SessionStartedDto, SettingsView, StatusInformationView,
@@ -162,6 +163,13 @@ pub fn get_initial_state_impl(state: &AppState) -> InitialState {
             .collect(),
         settings: SettingsView::from_settings(&settings),
         load: crate::dto::LoadView::from(&state.load_outcome),
+        auto_set_timer: derive_auto_set_timer(
+            &settings,
+            state
+                .auto_set_running
+                .load(std::sync::atomic::Ordering::SeqCst),
+            now_wall_clock(),
+        ),
     }
 }
 
@@ -281,6 +289,12 @@ pub fn update_settings_impl(
         .store
         .serialize_settings()
         .map_err(|error| error.to_string())?;
+
+    // Phase 6a timer: wake the scheduler only when the effective
+    // auto-set toggle actually changed (design §4.3).
+    if old_settings.auto_set_playlists != effective.auto_set_playlists {
+        state.auto_set_notify.notify_waiters();
+    }
 
     Ok(SettingsView::from_settings(&effective))
 }
@@ -3106,16 +3120,133 @@ pub fn delete_account(
     delete_account_impl(state.inner(), account_guid)
 }
 
+/// `auto-setting-playlists-changed` event name (C#
+/// `AutoSettingPlaylistsStateChangedMessage`).
+pub const AUTO_SETTING_PLAYLISTS_CHANGED_EVENT: &str = "auto-setting-playlists-changed";
+
+/// Fixed auto-set interval: 12h (C# `intervalInSeconds = 12 * 60 * 60`,
+/// PlaylistRibbonViewModel.cs:35).
+const AUTO_SET_INTERVAL_SECONDS: i64 = 12 * 60 * 60;
+
+fn auto_set_interval() -> chrono::Duration {
+    chrono::Duration::seconds(AUTO_SET_INTERVAL_SECONDS)
+}
+
+/// C# running publish text (PlaylistRibbonViewModel.cs:323).
+const AUTO_SET_RUNNING_MESSAGE: &str = "Auto setting playlists is running...";
+
+/// C# INF0019 disabled text (PlaylistRibbonViewModel.cs:555),
+/// transcribed exactly.
+const AUTO_SET_DISABLED_MESSAGE: &str = "Autosetting playlists is disabled.";
+
+/// Wall-clock format for timer texts. Format choice: fixed
+/// `%Y-%m-%d %H:%M:%S` (C# interpolates `DateTime` with the current
+/// culture/DateTime.ToString(); the port fixes one culture-independent
+/// format, documented here per design §4.3).
+fn format_auto_set_time(at: NaiveDateTime) -> String {
+    at.format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+/// C# INF0018 next-run text (PlaylistRibbonViewModel.cs:549) with the
+/// real scheduled time.
+fn next_auto_set_message(next: NaiveDateTime) -> String {
+    format!("Next auto set playlists: {}.", format_auto_set_time(next))
+}
+
+/// Next scheduled auto-playlist run (pure): `None` when disabled;
+/// otherwise `last_stamp + 12h`. A past result means "due now" (the
+/// caller fires immediately). Overflow of the addition (far-future
+/// stamp) falls back to `now` (immediate); the .NET `DateTime.MinValue`
+/// stamp (0001-01-01) cannot overflow the addition.
+pub fn next_auto_set_run_at(
+    last_stamp: NaiveDateTime,
+    now: NaiveDateTime,
+    enabled: bool,
+) -> Option<NaiveDateTime> {
+    if !enabled {
+        return None;
+    }
+    Some(last_stamp.checked_add_signed(auto_set_interval()).unwrap_or(now))
+}
+
+/// Pure seed derivation for `InitialState.auto_set_timer` (design
+/// §4.3): from the settings snapshot, the running flag, and `now`
+/// only — no scheduler state — so the frontend's initial indicator
+/// matches what the scheduler would announce.
+pub fn derive_auto_set_timer(
+    settings: &crate::domain::user_settings::UserSettings,
+    running: bool,
+    now: NaiveDateTime,
+) -> AutoSetTimerView {
+    let enabled = settings.auto_set_playlists;
+    let next = next_auto_set_run_at(settings.last_auto_add_to_playlist, now, enabled);
+    let message = if running {
+        AUTO_SET_RUNNING_MESSAGE.to_string()
+    } else if let Some(next_at) = next {
+        next_auto_set_message(next_at)
+    } else {
+        AUTO_SET_DISABLED_MESSAGE.to_string()
+    };
+    AutoSetTimerView {
+        enabled,
+        running,
+        next_run_at: next.map(format_auto_set_time),
+        message,
+    }
+}
+
+/// Completion-event text: C# `StatusInformationToStringConverter.
+/// GetStatusInformationString(messages, true, false)` — one
+/// `{DateTime} {Message}` line per message (error lines also carry
+/// ` ({code})`), trailing line break trimmed.
+fn join_auto_set_messages(
+    messages: &[crate::domain::status_information::StatusInformation],
+) -> String {
+    messages
+        .iter()
+        .map(|message| {
+            if message.code.starts_with('E') {
+                format!(
+                    "{} {} ({})",
+                    format_auto_set_time(message.date_time),
+                    message.message,
+                    message.code
+                )
+            } else {
+                format!(
+                    "{} {}",
+                    format_auto_set_time(message.date_time),
+                    message.message
+                )
+            }
+        })
+        .collect::<Vec<String>>()
+        .join("\n")
+}
+
 /// RAII claim for one `run_auto_set_playlists` execution (C#
 /// `autoSettingPlaylists` guard): construction fails when a run is
-/// already in progress; drop releases the claim exactly once.
-struct AutoSetRunGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+/// already in progress; drop releases the claim exactly once and then
+/// signals `auto_set_notify` — the scheduler's "a run completed, claim
+/// is free, recompute from the new stamp" wakeup (design §4.3). The
+/// signal fires after the flag release, so a woken scheduler can
+/// claim immediately; it also fires on panic unwind.
+struct AutoSetRunGuard {
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    notify: std::sync::Arc<tokio::sync::Notify>,
+}
 
 impl AutoSetRunGuard {
-    fn claim(flag: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<Self, String> {
+    fn claim(
+        flag: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        notify: &std::sync::Arc<tokio::sync::Notify>,
+    ) -> Result<Self, String> {
         use std::sync::atomic::Ordering;
         flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .map(|_| AutoSetRunGuard(flag.clone()))
+            .map(|_| AutoSetRunGuard {
+                flag: flag.clone(),
+                notify: notify.clone(),
+            })
             .map_err(|_| {
                 format!("{ALREADY_RUNNING_ERROR_PREFIX}: auto setting playlists is already running")
             })
@@ -3124,8 +3255,9 @@ impl AutoSetRunGuard {
 
 impl Drop for AutoSetRunGuard {
     fn drop(&mut self) {
-        self.0
+        self.flag
             .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.notify.notify_waiters();
     }
 }
 
@@ -3154,9 +3286,13 @@ fn auto_set_message(
 /// `active_refresh_token` (as in `fetch_youtube_playlists_impl`).
 /// `settings.last_auto_add_to_playlist` is stamped and serialized
 /// immediately when the run executes (C# 541-542), trigger or timer.
-/// The automatic timer re-arming (C# 544-556, 867-886) is Phase 6:
-/// when auto-set is enabled the INF0018 text says so honestly instead
-/// of naming a scheduled time. One documented deviation: on a quota
+/// The 12h timer re-arming lives in `run_auto_set_playlist_scheduler`
+/// (Phase 6a); the INF0018 text names the real next scheduled time
+/// (finished + 12h). `emit` publishes the C# state events from inside
+/// the shared runner — running right after the claim succeeds (never
+/// on claim failure), completion with the joined messages at the end
+/// — so manual and timer runs announce identically (design §4.3).
+/// One documented deviation: on a quota
 /// abort the upload whose add just failed has its tentative playlist
 /// assignment rolled back (C# keeps it set when returning early);
 /// successful adds before the abort stay assigned, as in C#.
@@ -3165,10 +3301,16 @@ pub async fn run_auto_set_playlists_with_endpoints(
     playlist_items_endpoint: &str,
     videos_endpoint: &str,
     add_endpoint: &str,
+    emit: &(dyn Fn(AutoSettingPlaylistsChangedView) + Send + Sync),
 ) -> Result<AutoSetPlaylistsResultView, String> {
     use std::collections::{HashMap, HashSet};
 
-    let _guard = AutoSetRunGuard::claim(&state.auto_set_running)?;
+    let _guard = AutoSetRunGuard::claim(&state.auto_set_running, &state.auto_set_notify)?;
+    emit(AutoSettingPlaylistsChangedView {
+        success: true,
+        running: true,
+        message: AUTO_SET_RUNNING_MESSAGE.to_string(),
+    });
     let cancel = tokio_util::sync::CancellationToken::new();
     let now = now_wall_clock();
 
@@ -3702,19 +3844,25 @@ pub async fn run_auto_set_playlists_with_endpoints(
         .serialize_settings()
         .map_err(|error| error.to_string())?;
     if settings_snapshot.auto_set_playlists {
+        let next = next_auto_set_run_at(finished_at, finished_at, true)
+            .unwrap_or(finished_at);
         push(
             &mut messages,
             "INF0018",
-            "Auto setting playlists is enabled; the automatic timer arrives in a later phase."
-                .to_string(),
+            next_auto_set_message(next),
         );
     } else {
         push(
             &mut messages,
             "INF0019",
-            "Autosetting playlists is disabled.".to_string(),
+            AUTO_SET_DISABLED_MESSAGE.to_string(),
         );
     }
+    emit(AutoSettingPlaylistsChangedView {
+        success,
+        running: false,
+        message: join_auto_set_messages(&messages),
+    });
     Ok(AutoSetPlaylistsResultView {
         success,
         added_count,
@@ -3731,28 +3879,188 @@ pub async fn run_auto_set_playlists_with_endpoints(
     })
 }
 
+/// AppHandle-backed state-event emitter for auto-set runs (manual
+/// command and scheduler share it; C# publishes from the shared run
+/// function for both triggers).
+fn app_auto_set_emitter(
+    app: &tauri::AppHandle,
+) -> impl Fn(AutoSettingPlaylistsChangedView) {
+    let app = app.clone();
+    move |view| safe_emit(&app, AUTO_SETTING_PLAYLISTS_CHANGED_EVENT, view)
+}
+
 /// `run_auto_set_playlists` core on the production endpoints.
 pub async fn run_auto_set_playlists_impl(
     state: &AppState,
+    app: &tauri::AppHandle,
 ) -> Result<AutoSetPlaylistsResultView, String> {
+    let emit = app_auto_set_emitter(app);
     run_auto_set_playlists_with_endpoints(
         state,
         crate::youtube::PLAYLIST_ITEMS_ENDPOINT,
         crate::youtube::VIDEOS_ENDPOINT,
         crate::youtube::PLAYLIST_ITEMS_ENDPOINT,
+        &emit,
     )
     .await
 }
 
 /// `run_auto_set_playlists` command: manual auto-set pass over all
-/// accounts (timer is Phase 6); stamps
-/// `settings.last_auto_add_to_playlist` and returns a secret-free
-/// outcome summary.
+/// accounts; stamps `settings.last_auto_add_to_playlist`, publishes
+/// the running/completion state events like a timer run, signals the
+/// scheduler via the guard-drop notify on completion, and returns a
+/// secret-free outcome summary. The Ok/Err(already-running) contract
+/// for the frontend is unchanged.
 #[tauri::command]
 pub async fn run_auto_set_playlists(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<AutoSetPlaylistsResultView, String> {
-    run_auto_set_playlists_impl(state.inner()).await
+    run_auto_set_playlists_impl(state.inner(), &app).await
+}
+
+fn duration_until_auto_set(next: NaiveDateTime, now: NaiveDateTime) -> std::time::Duration {
+    let delta = next.signed_duration_since(now);
+    if delta <= chrono::Duration::seconds(0) {
+        std::time::Duration::ZERO
+    } else {
+        delta.to_std().unwrap_or(std::time::Duration::MAX)
+    }
+}
+
+/// 12-hour auto-playlist scheduler (Phase 6a, design §4.3), spawned
+/// once from setup. Loop: read settings → disabled: announce the
+/// disabled state once per entry, wait for a wakeup; enabled: compute
+/// the next run via `next_auto_set_run_at` (a pre-stamp failure arms
+/// attempt-end + 12h instead, without stamping), announce it only
+/// when the armed time changes, then sleep interruptibly. A due run
+/// that loses the claim to a manual run waits for that run's
+/// completion signal (guard drop in `AutoSetRunGuard`) and recomputes
+/// from the new stamp — never a tight refire loop. `auto_set_cancel`
+/// ends every wait (wired to window close in Task 4).
+pub async fn run_auto_set_playlist_scheduler(
+    app: tauri::AppHandle,
+    state: std::sync::Arc<AppState>,
+) {
+    let emit = app_auto_set_emitter(&app);
+    let notify = state.auto_set_notify.clone();
+    let cancel = state.auto_set_cancel.clone();
+    let mut disabled_announced = false;
+    let mut last_emitted_next: Option<NaiveDateTime> = None;
+    let mut retry_at: Option<NaiveDateTime> = None;
+
+    while !cancel.is_cancelled() {
+        // Register the wakeup waiter BEFORE reading settings so a
+        // toggle racing this iteration cannot lose its signal
+        // (`notify_waiters` has no permit memory).
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let settings = state.store.settings_snapshot();
+        let now = now_wall_clock();
+
+        if !settings.auto_set_playlists {
+            retry_at = None;
+            last_emitted_next = None;
+            if !disabled_announced {
+                disabled_announced = true;
+                emit(AutoSettingPlaylistsChangedView {
+                    success: true,
+                    running: false,
+                    message: AUTO_SET_DISABLED_MESSAGE.to_string(),
+                });
+            }
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = cancel.cancelled() => break,
+            }
+            continue;
+        }
+        disabled_announced = false;
+
+        let stamp_next = next_auto_set_run_at(
+            settings.last_auto_add_to_playlist,
+            now,
+            true,
+        );
+        let next = match (stamp_next, retry_at) {
+            (Some(stamp), Some(retry)) => Some(stamp.max(retry)),
+            (Some(stamp), None) => Some(stamp),
+            (None, Some(retry)) => Some(retry),
+            (None, None) => None,
+        };
+        let Some(next) = next else {
+            // Unreachable while enabled (stamp_next is always Some);
+            // wait rather than spin if that ever changes.
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = cancel.cancelled() => break,
+            }
+            continue;
+        };
+
+        if next > now {
+            if last_emitted_next != Some(next) {
+                last_emitted_next = Some(next);
+                emit(AutoSettingPlaylistsChangedView {
+                    success: true,
+                    running: false,
+                    message: next_auto_set_message(next),
+                });
+            }
+            let wait = duration_until_auto_set(next, now);
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = &mut notified => {}
+                _ = cancel.cancelled() => break,
+            }
+            continue;
+        }
+
+        // Due (next <= now): fire on the production endpoints.
+        retry_at = None;
+        last_emitted_next = None;
+        let outcome = run_auto_set_playlists_with_endpoints(
+            &state,
+            crate::youtube::PLAYLIST_ITEMS_ENDPOINT,
+            crate::youtube::VIDEOS_ENDPOINT,
+            crate::youtube::PLAYLIST_ITEMS_ENDPOINT,
+            &emit,
+        )
+        .await;
+        match outcome {
+            Ok(_) => {
+                // Stamp advanced; the loop recomputes the next time
+                // and announces it once.
+            }
+            Err(error) if error.starts_with(ALREADY_RUNNING_ERROR_PREFIX) => {
+                // A manual run holds the claim: wait for its
+                // completion signal, then recompute from the new
+                // stamp (no immediate refire, no tight loop).
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                tokio::select! {
+                    _ = &mut notified => {}
+                    _ = cancel.cancelled() => break,
+                }
+            }
+            Err(_) => {
+                // Pre-stamp failure (e.g. settings serialize): re-arm
+                // at attempt-end + 12h WITHOUT stamping (documented
+                // deviation from C# no-rearm-on-throw, design §4.3).
+                // Still interruptible via notify/cancel above.
+                let attempt_end = now_wall_clock();
+                retry_at = Some(
+                    attempt_end
+                        .checked_add_signed(auto_set_interval())
+                        .unwrap_or(attempt_end),
+                );
+                last_emitted_next = None;
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4370,6 +4678,8 @@ mod tests {
             sign_in_cancel: std::sync::Mutex::new(std::collections::HashMap::new()),
             session_claim: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             auto_set_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            auto_set_notify: Arc::new(tokio::sync::Notify::new()),
+            auto_set_cancel: tokio_util::sync::CancellationToken::new(),
             resume_uploads: std::sync::atomic::AtomicBool::new(true),
         }
     }
@@ -4896,6 +5206,7 @@ mod tests {
             &format!("{}/playlistItems", server.uri()),
             &format!("{}/videos", server.uri()),
             &format!("{}/playlistItems", server.uri()),
+            &|_| {},
         )
         .await
         .unwrap();
@@ -5003,6 +5314,7 @@ mod tests {
             &format!("{}/playlistItems", server.uri()),
             &format!("{}/videos", server.uri()),
             &format!("{}/playlistItems", server.uri()),
+            &|_| {},
         )
         .await
         .unwrap();
@@ -5029,6 +5341,7 @@ mod tests {
             "http://127.0.0.1:1/playlistItems",
             "http://127.0.0.1:1/videos",
             "http://127.0.0.1:1/playlistItems",
+            &|_| {},
         )
         .await
         .unwrap();
@@ -5040,6 +5353,284 @@ mod tests {
             state.store.settings_snapshot().last_auto_add_to_playlist,
             before_stamp
         );
+    }
+
+    // --- Phase 6a Task 3: auto-playlist timer pure functions / seed / DTO ---
+
+    fn p6a_now() -> NaiveDateTime {
+        NaiveDate::from_ymd_opt(2026, 12, 11)
+            .unwrap()
+            .and_hms_opt(8, 0, 0)
+            .unwrap()
+    }
+
+    #[test]
+    fn p6a_next_auto_set_run_at_disabled_is_none() {
+        assert_eq!(next_auto_set_run_at(p6a_now(), p6a_now(), false), None);
+    }
+
+    #[test]
+    fn p6a_next_auto_set_run_at_within_window() {
+        let now = p6a_now();
+        let last = now - chrono::Duration::hours(1);
+        assert_eq!(
+            next_auto_set_run_at(last, now, true),
+            Some(last + chrono::Duration::hours(12))
+        );
+    }
+
+    #[test]
+    fn p6a_next_auto_set_run_at_expired_returns_past_time() {
+        let now = p6a_now();
+        let last = now - chrono::Duration::hours(13);
+        let next = next_auto_set_run_at(last, now, true).unwrap();
+        assert_eq!(next, last + chrono::Duration::hours(12));
+        assert!(next < now); // caller treats <= now as immediate
+    }
+
+    #[test]
+    fn p6a_next_auto_set_run_at_min_value_stamp_does_not_overflow() {
+        let now = p6a_now();
+        let min = dotnet_min_naive();
+        assert_eq!(
+            next_auto_set_run_at(min, now, true),
+            Some(min + chrono::Duration::hours(12))
+        );
+    }
+
+    #[test]
+    fn p6a_next_auto_set_run_at_far_future_overflow_falls_back_to_now() {
+        let now = p6a_now();
+        let far = NaiveDate::MAX.and_hms_opt(23, 59, 59).unwrap();
+        assert_eq!(next_auto_set_run_at(far, now, true), Some(now));
+    }
+
+    #[test]
+    fn p6a_auto_set_timer_seed_disabled() {
+        let mut settings = UserSettings::default();
+        settings.auto_set_playlists = false;
+        let seed = derive_auto_set_timer(&settings, false, p6a_now());
+        assert!(!seed.enabled);
+        assert!(!seed.running);
+        assert_eq!(seed.next_run_at, None);
+        assert_eq!(seed.message, "Autosetting playlists is disabled.");
+    }
+
+    #[test]
+    fn p6a_auto_set_timer_seed_enabled_future() {
+        let mut settings = UserSettings::default();
+        settings.auto_set_playlists = true;
+        settings.last_auto_add_to_playlist = p6a_now() - chrono::Duration::hours(1);
+        let seed = derive_auto_set_timer(&settings, false, p6a_now());
+        assert!(seed.enabled);
+        assert!(!seed.running);
+        assert_eq!(seed.next_run_at.as_deref(), Some("2026-12-11 19:00:00"));
+        assert_eq!(
+            seed.message,
+            "Next auto set playlists: 2026-12-11 19:00:00."
+        );
+    }
+
+    #[test]
+    fn p6a_auto_set_timer_seed_running() {
+        let mut settings = UserSettings::default();
+        settings.auto_set_playlists = true;
+        settings.last_auto_add_to_playlist = p6a_now() - chrono::Duration::hours(1);
+        let seed = derive_auto_set_timer(&settings, true, p6a_now());
+        assert!(seed.enabled);
+        assert!(seed.running);
+        assert_eq!(seed.next_run_at.as_deref(), Some("2026-12-11 19:00:00"));
+        assert_eq!(seed.message, "Auto setting playlists is running...");
+    }
+
+    #[test]
+    fn p6a_initial_state_seeds_auto_set_timer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let initial = get_initial_state_impl(&state);
+        // default settings: auto-set disabled
+        assert!(!initial.auto_set_timer.enabled);
+        assert!(!initial.auto_set_timer.running);
+        assert_eq!(initial.auto_set_timer.next_run_at, None);
+        assert_eq!(
+            initial.auto_set_timer.message,
+            "Autosetting playlists is disabled."
+        );
+    }
+
+    #[test]
+    fn p6a_auto_set_event_and_seed_dto_serialize_snake_case_secret_free() {
+        let event = AutoSettingPlaylistsChangedView {
+            success: true,
+            running: false,
+            message: "x".to_string(),
+        };
+        let value: serde_json::Value = serde_json::to_value(&event).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"success": true, "running": false, "message": "x"})
+        );
+        let seed = AutoSetTimerView {
+            enabled: true,
+            running: false,
+            next_run_at: Some("2026-12-11 19:00:00".to_string()),
+            message: "Next auto set playlists: 2026-12-11 19:00:00.".to_string(),
+        };
+        let value: serde_json::Value = serde_json::to_value(&seed).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "enabled": true,
+                "running": false,
+                "next_run_at": "2026-12-11 19:00:00",
+                "message": "Next auto set playlists: 2026-12-11 19:00:00."
+            })
+        );
+        let rendered = value.to_string();
+        assert!(!rendered.contains("secret"), "{rendered}");
+        assert!(!rendered.contains("token"), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn p6a_run_emits_running_then_completion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = events.clone();
+        let result = run_auto_set_playlists_with_endpoints(
+            &state,
+            "http://127.0.0.1:1/playlistItems",
+            "http://127.0.0.1:1/videos",
+            "http://127.0.0.1:1/playlistItems",
+            &move |view: AutoSettingPlaylistsChangedView| recorded.lock().unwrap().push(view),
+        )
+        .await
+        .unwrap();
+        assert!(result.success);
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(events[0].running && events[0].success, "{events:?}");
+        assert_eq!(events[0].message, "Auto setting playlists is running...");
+        assert!(!events[1].running && events[1].success, "{events:?}");
+        assert!(
+            events[1].message.contains("Starting autosetting playlists."),
+            "{}",
+            events[1].message
+        );
+        assert!(
+            events[1].message.contains("No videos to add to playlists."),
+            "{}",
+            events[1].message
+        );
+    }
+
+    #[tokio::test]
+    async fn p6a_run_claim_failure_emits_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        state
+            .auto_set_running
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = events.clone();
+        let result = run_auto_set_playlists_with_endpoints(
+            &state,
+            "http://127.0.0.1:1/playlistItems",
+            "http://127.0.0.1:1/videos",
+            "http://127.0.0.1:1/playlistItems",
+            &move |view: AutoSettingPlaylistsChangedView| recorded.lock().unwrap().push(view),
+        )
+        .await;
+        let error = result.unwrap_err();
+        assert!(error.starts_with(ALREADY_RUNNING_ERROR_PREFIX), "{error}");
+        assert!(events.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn p6a_completed_run_signals_auto_set_notify() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let notified = state.auto_set_notify.notified();
+        tokio::pin!(notified);
+        assert!(!notified.as_mut().enable());
+        let result = run_auto_set_playlists_with_endpoints(
+            &state,
+            "http://127.0.0.1:1/playlistItems",
+            "http://127.0.0.1:1/videos",
+            "http://127.0.0.1:1/playlistItems",
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        assert!(result.success);
+        tokio::time::timeout(std::time::Duration::from_secs(2), notified)
+            .await
+            .expect("completion must signal auto_set_notify on claim release");
+    }
+
+    #[tokio::test]
+    async fn p6a_run_inf0018_names_next_scheduled_time_when_enabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let mut settings = state.store.settings_snapshot();
+        settings.auto_set_playlists = true;
+        state.store.set_settings(settings);
+        let result = run_auto_set_playlists_with_endpoints(
+            &state,
+            "http://127.0.0.1:1/playlistItems",
+            "http://127.0.0.1:1/videos",
+            "http://127.0.0.1:1/playlistItems",
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        let inf0018 = result
+            .messages
+            .iter()
+            .find(|message| message.code == "INF0018")
+            .expect("INF0018 present when enabled");
+        let expected_next = result.last_auto_add_to_playlist + chrono::Duration::hours(12);
+        assert_eq!(
+            inf0018.message,
+            format!(
+                "Next auto set playlists: {}.",
+                expected_next.format("%Y-%m-%d %H:%M:%S")
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn p6a_update_settings_toggle_notifies_scheduler_only_on_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let notified = state.auto_set_notify.notified();
+        tokio::pin!(notified);
+        assert!(!notified.as_mut().enable());
+        update_settings_impl(
+            &state,
+            SettingsPatch {
+                auto_set_playlists: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), notified)
+            .await
+            .expect("effective toggle change must notify");
+
+        let notified = state.auto_set_notify.notified();
+        tokio::pin!(notified);
+        assert!(!notified.as_mut().enable());
+        update_settings_impl(
+            &state,
+            SettingsPatch {
+                auto_set_playlists: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let elapsed = tokio::time::timeout(std::time::Duration::from_millis(100), notified).await;
+        assert!(elapsed.is_err(), "unchanged toggle must not notify");
     }
 
     #[test]
@@ -5639,6 +6230,8 @@ mod task3_tests {
             sign_in_cancel: std::sync::Mutex::new(std::collections::HashMap::new()),
             session_claim: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             auto_set_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            auto_set_notify: Arc::new(tokio::sync::Notify::new()),
+            auto_set_cancel: tokio_util::sync::CancellationToken::new(),
             resume_uploads: std::sync::atomic::AtomicBool::new(true),
         }
     }

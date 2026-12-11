@@ -355,6 +355,7 @@ export interface InitialState {
   accounts: AccountView[];
   settings: SettingsView;
   load: LoadView;
+  auto_set_timer: AutoSetTimerView;
 }
 
 /**
@@ -429,9 +430,27 @@ export interface StartUploadsAck {
   accepted: boolean;
 }
 
-/** `auto-setting-playlists-changed` (Phase 6; reserved listen helper). */
+/**
+ * `auto-setting-playlists-changed`: `success` is only the severity
+ * (color) signal; `running` drives the active indicator (C# keeps
+ * them separate — never derive running from success).
+ */
 export interface AutoSettingPlaylistsChangedDto {
   success: boolean;
+  running: boolean;
+  message: string;
+}
+
+/**
+ * `InitialState.auto_set_timer` seed: derived in Rust from (settings,
+ * running flag, now) so scheduler events emitted before this frontend
+ * subscribed are not lost. `next_run_at` is a formatted local time
+ * (`YYYY-MM-DD HH:mm:ss`) or `null` when auto-set is disabled.
+ */
+export interface AutoSetTimerView {
+  enabled: boolean;
+  running: boolean;
+  next_run_at: string | null;
   message: string;
 }
 

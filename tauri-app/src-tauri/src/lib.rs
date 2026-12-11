@@ -58,6 +58,13 @@ pub struct AppState {
     /// Re-entry guard for the manual `run_auto_set_playlists` command
     /// (C# `autoSettingPlaylists` flag): held for the whole run.
     pub auto_set_running: Arc<AtomicBool>,
+    /// Wakeup signal for the auto-playlist scheduler: fired by
+    /// `update_settings` when the effective `auto_set_playlists` value
+    /// changes, and by `AutoSetRunGuard` drop when a run completes.
+    pub auto_set_notify: Arc<tokio::sync::Notify>,
+    /// Cancellation token for the scheduler task (wired to window
+    /// close in Phase 6a Task 4).
+    pub auto_set_cancel: tokio_util::sync::CancellationToken,
     /// Non-persistent session default for the frontend resume toggle.
     /// `start_uploads(resume_uploads)` overrides it per run. Seeded
     /// from C# `UploadRibbonViewModel.resumeUploads = true`.
@@ -166,7 +173,33 @@ pub fn run() {
                 upload_sink,
             ));
 
+            let auto_set_running = Arc::new(AtomicBool::new(false));
+            let auto_set_notify = Arc::new(tokio::sync::Notify::new());
+            let auto_set_cancel = tokio_util::sync::CancellationToken::new();
             app.manage(AppState {
+                store: store.clone(),
+                tracer: tracer.clone(),
+                load_outcome: summary.clone(),
+                token_service: token_service.clone(),
+                image_cache: crate::image_render::new_image_cache(),
+                auth: auth.clone(),
+                runner: runner.clone(),
+                sign_in_cancel: Mutex::new(HashMap::new()),
+                session_claim: Arc::new(AtomicBool::new(false)),
+                auto_set_running: auto_set_running.clone(),
+                resume_uploads: AtomicBool::new(true),
+                auto_set_notify: auto_set_notify.clone(),
+                auto_set_cancel: auto_set_cancel.clone(),
+            });
+
+            // Phase 6a auto-playlist scheduler (12h timer, design §4.3):
+            // spawned non-blocking after manage. It owns a second
+            // `AppState` view sharing the live Arcs (`store`,
+            // `token_service`, `auto_set_running`, notify/cancel) — the
+            // auto-set path reads only those; the remaining fields are
+            // inert stand-ins never touched by a run. The shared
+            // `auto_set_running` flag keeps scheduler/manual exclusion.
+            let scheduler_state = Arc::new(AppState {
                 store,
                 tracer,
                 load_outcome: summary,
@@ -176,9 +209,15 @@ pub fn run() {
                 runner,
                 sign_in_cancel: Mutex::new(HashMap::new()),
                 session_claim: Arc::new(AtomicBool::new(false)),
-                auto_set_running: Arc::new(AtomicBool::new(false)),
+                auto_set_running,
                 resume_uploads: AtomicBool::new(true),
+                auto_set_notify,
+                auto_set_cancel,
             });
+            tauri::async_runtime::spawn(commands::run_auto_set_playlist_scheduler(
+                app.handle().clone(),
+                scheduler_state,
+            ));
             Ok(())
         })
         .on_window_event(|window, event| {

@@ -171,9 +171,15 @@ export interface StatusBarProps {
   /** `network_package_size_in_bytes` from settings. */
   networkPackageSizeInBytes: number;
   onError: (message: string) => void;
-  /** `auto-setting-playlists-changed` placeholder (Phase 6); session-local. */
+  /**
+   * `auto-setting-playlists-changed` indicator state; session-local.
+   * `autoSettingPlaylists` is the running flag (active styling);
+   * `autoSettingPlaylistsSuccess` is only the severity signal (error
+   * styling when false and not running).
+   */
   autoSettingPlaylists: boolean;
   autoSettingPlaylistsMessage: string;
+  autoSettingPlaylistsSuccess: boolean;
 }
 
 /**
@@ -290,7 +296,13 @@ export function StatusBar(props: StatusBarProps) {
         <span
           role="img"
           tabIndex={0}
-          className={props.autoSettingPlaylists ? "auto-set-indicator auto-set-indicator-active" : "auto-set-indicator"}
+          className={
+            props.autoSettingPlaylists
+              ? "auto-set-indicator auto-set-indicator-active"
+              : props.autoSettingPlaylistsSuccess
+                ? "auto-set-indicator"
+                : "auto-set-indicator auto-set-indicator-error"
+          }
           aria-label={`Auto-setting playlists indicator: ${props.autoSettingPlaylistsMessage}`}
         >
           <ListChecks aria-hidden="true" strokeWidth={1.5} size={16} />

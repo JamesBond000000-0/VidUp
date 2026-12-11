@@ -375,7 +375,7 @@ function renderPlaylists(props: RibbonProps) {
           <span>Auto Set Playlists</span>
         </label>
       </div>
-      {/* Auto-setting-playlists indicator lives on the status bar (C# right side); reserved Phase 6. */}
+      {/* Auto-setting-playlists indicator lives on the status bar (C# right side). */}
     </div>
   );
 }
