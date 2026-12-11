@@ -706,3 +706,39 @@ export function withoutStatusOverlay(overlay: UploadOverlay): UploadOverlay {
   delete rest.status;
   return rest;
 }
+
+// ---------------------------------------------------------------------------
+// Schedule overview chip text (arbitrary server swatch colors)
+// ---------------------------------------------------------------------------
+
+/** Text color to paint on a swatch: `default` = the theme text color. */
+export type SwatchTextTone = "black" | "white" | "default";
+
+/**
+ * WCAG 2 relative luminance of an `#RRGGBB` color, or `null` when the
+ * string is not that exact shape. The server sends uppercase hex
+ * (`commands.rs schedule_overview_color_hex`), but any case is accepted.
+ */
+export function relativeLuminance(hex: string): number | null {
+  const match = /^#([0-9a-f]{6})$/i.exec(hex.trim());
+  if (!match) return null;
+  const channel = (offset: number) => {
+    const value = parseInt(match[1].slice(offset, offset + 2), 16) / 255;
+    return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * channel(0) + 0.7152 * channel(2) + 0.0722 * channel(4);
+}
+
+/**
+ * Legible text tone for a chip painted with an arbitrary server color.
+ * Contrast against black equals contrast against white at
+ * `L = sqrt(1.05 * 0.05) - 0.05 ≈ 0.179`; black text wins above that
+ * luminance, white below, so either choice keeps at least ≈4.58:1
+ * (WCAG AA text, 1.4.3). Unparsable colors fall back to the theme text
+ * color (`default`) rather than guessing.
+ */
+export function swatchTextTone(background: string): SwatchTextTone {
+  const luminance = relativeLuminance(background);
+  if (luminance === null) return "default";
+  return luminance > 0.179 ? "black" : "white";
+}

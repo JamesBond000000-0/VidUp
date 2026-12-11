@@ -208,6 +208,46 @@ export interface TemplateFinishedUploadView {
   exists_on_youtube: boolean;
 }
 
+// ---------------------------------------------------------------------------
+// Schedule overview (dto.rs ScheduleOverviewView family; rendered as given,
+// the frontend never re-derives dates)
+// ---------------------------------------------------------------------------
+
+/** This month's publish calendar for the schedule-enabled templates. */
+export interface ScheduleOverviewView {
+  month_label: string;
+  weeks: ScheduleWeekView[];
+  legend: ScheduleLegendView[];
+}
+
+/** One Monday-first calendar week; always exactly 7 day cells. */
+export interface ScheduleWeekView {
+  days: ScheduleDayView[];
+}
+
+/**
+ * One calendar cell. `day: null` is a filler cell belonging to the
+ * previous/next month; `entries: []` on a real day means nothing publishes
+ * that day (rendered as the C# `-` chip).
+ */
+export interface ScheduleDayView {
+  day: number | null;
+  entries: ScheduleEntryView[];
+}
+
+/** One publish event: wall-clock `"hh:mm"`, owning template, legend color. */
+export interface ScheduleEntryView {
+  time: string;
+  template_name: string;
+  color: string;
+}
+
+/** Legend row: templates with at least one event this month, in palette order. */
+export interface ScheduleLegendView {
+  template_name: string;
+  color: string;
+}
+
 export interface FetchYoutubePlaylistsView {
   playlists: PlaylistView[];
   status_information: StatusInformationView | null;

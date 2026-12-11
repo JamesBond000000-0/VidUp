@@ -69,6 +69,13 @@
 
   --color-image-outline: oklch(0 0 0 / 0.1);
 
+  /* Swatch text/outline for arbitrary server colors (schedule overview).
+     Not theme-dependent: the swatch colors themselves are fixed server
+     values, so these are declared once and never overridden in dark mode. */
+  --color-swatch-text-dark: oklch(0 0 0);
+  --color-swatch-text-light: oklch(1 0 0);
+  --color-swatch-outline: oklch(0 0 0 / 0.25);
+
   --color-focus-ring: oklch(0.55 0.15 255);
 
   --color-backdrop: oklch(0 0 0 / 0.4);
@@ -964,6 +971,118 @@ svg {
 
 .static-dialog a {
   overflow-wrap: break-word;
+}
+
+/* ------------------------------------------------------------------ schedule overview */
+
+.schedule-overview-body {
+  gap: var(--space-3);
+}
+
+.schedule-scroll {
+  overflow-x: auto;
+  overscroll-behavior: contain;
+  border-radius: var(--radius-sm);
+}
+
+.schedule-scroll:focus-visible {
+  outline: 2px solid var(--color-focus-ring);
+  outline-offset: 2px;
+}
+
+.schedule-table {
+  width: 100%;
+  min-width: 340px;
+  table-layout: fixed;
+  border-collapse: collapse;
+}
+
+.schedule-table th {
+  padding: var(--space-1);
+  border-bottom: 1px solid var(--color-border-subtle);
+  color: var(--color-text-muted);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  text-align: center;
+}
+
+.schedule-day {
+  padding: var(--space-1);
+  vertical-align: top;
+  min-width: 0;
+}
+
+.schedule-day-number {
+  display: block;
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+}
+
+.schedule-day-filler .schedule-day-number {
+  color: var(--color-text-muted);
+}
+
+.schedule-day-entries {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-1);
+  margin-top: var(--space-1);
+}
+
+.schedule-chip {
+  display: inline-block;
+  max-width: 100%;
+  padding: 0 var(--space-1);
+  border: 1px solid var(--color-swatch-outline);
+  border-radius: var(--radius-sm);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.schedule-chip-black {
+  color: var(--color-swatch-text-dark);
+}
+
+.schedule-chip-white {
+  color: var(--color-swatch-text-light);
+}
+
+.schedule-chip-default {
+  color: var(--color-text-primary);
+}
+
+.schedule-chip-empty {
+  border-color: var(--color-border-subtle);
+  background: var(--color-bg-subtle);
+  color: var(--color-text-muted);
+}
+
+.schedule-legend {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.schedule-legend-title {
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+
+.schedule-legend-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.schedule-legend-empty,
+.schedule-status {
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
 }
 
 /* ------------------------------------------------------------------ toasts */

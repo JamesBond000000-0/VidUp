@@ -6,6 +6,7 @@ import type { UnlistenFn } from "./api";
 import { AdvancedDrawer } from "./components/AdvancedDrawer";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { Ribbon, MAIN_TABS } from "./components/Ribbon";
+import { ScheduleOverviewDialog } from "./components/ScheduleOverviewDialog";
 import { StatusBar } from "./components/StatusBar";
 import { Toast, type ToastItem, type ToastKind } from "./components/Toast";
 import { UploadScreen } from "./screens/UploadScreen";
@@ -54,7 +55,7 @@ function isTauri(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
-type DialogKind = "about" | "donate" | null;
+type DialogKind = "about" | "donate" | "schedule" | null;
 
 const TAB_SCREENS = [
   {
@@ -805,6 +806,7 @@ export default function App() {
         onAutoSetPlaylistsChange={(value) => void applySettingsPatch({ auto_set_playlists: value })} // persisted; timer is Phase 6
         onOpenAbout={() => setDialog("about")}
         onOpenDonate={() => setDialog("donate")}
+        onOpenScheduleOverview={() => setDialog("schedule")}
       />
 
       <div className="app-body">
@@ -950,6 +952,12 @@ export default function App() {
         showCancel={false}
         onConfirm={() => setDialog(null)}
         onCancel={() => setDialog(null)}
+      />
+      {/* Account filter shared with the status bar, read at open time. */}
+      <ScheduleOverviewDialog
+        open={dialog === "schedule"}
+        accountFilter={accountFilter}
+        onClose={() => setDialog(null)}
       />
 
       <NewTemplateDialog

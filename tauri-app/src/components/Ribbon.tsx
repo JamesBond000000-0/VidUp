@@ -57,6 +57,7 @@ export interface RibbonProps {
   selectedTemplateGuid: Uuid | null;
   onSelectedTemplateChange: (guid: Uuid | null) => void;
   onNewTemplate: () => void;
+  onOpenScheduleOverview: () => void;
   // PLAYLISTS
   playlists: PlaylistView[];
   selectedPlaylistId: string | null;
@@ -316,8 +317,8 @@ function renderTemplates(props: RibbonProps) {
         <RibbonButton
           icon={Calendar}
           label="Schedule Overview"
-          disabled
-          title="Schedule Overview — Phase 5"
+          onClick={props.onOpenScheduleOverview}
+          title="Show this month's publish schedule"
         />
       </div>
     </div>

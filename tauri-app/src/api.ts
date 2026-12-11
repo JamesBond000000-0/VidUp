@@ -25,6 +25,7 @@ import type {
   NaiveDateTime,
   PlaylistView,
   ResumableSessionUriSetDto,
+  ScheduleOverviewView,
   SessionStartedDto,
   SettingsPatch,
   SettingsView,
@@ -206,6 +207,15 @@ export function setTemplateImage(
 
 export function getTemplateFinishedUploads(guid: Uuid): Promise<TemplateFinishedUploadView[]> {
   return invoke<TemplateFinishedUploadView[]>("get_template_finished_uploads", { guid });
+}
+
+/**
+ * This month's publish calendar (`get_schedule_overview`). `accountFilter`
+ * mirrors the status-bar filter: a `Uuid` scopes to that account, `null`
+ * is `All`. The command computes the grid server-side; render it as given.
+ */
+export function getScheduleOverview(accountFilter: Uuid | null): Promise<ScheduleOverviewView> {
+  return invoke<ScheduleOverviewView>("get_schedule_overview", { accountFilter });
 }
 
 // ---------------------------------------------------------------------------
