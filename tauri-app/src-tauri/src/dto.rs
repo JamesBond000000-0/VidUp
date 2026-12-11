@@ -669,6 +669,20 @@ pub struct StartUploadsAck {
     pub accepted: bool,
 }
 
+/// C# `PostUploadAction`: what to do after an upload session finishes.
+/// Session-only (never persisted). The variant names are exactly the
+/// frontend `PostUploadAction` union strings in `types.ts`; default
+/// serde naming puts them on the wire as PascalCase strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PostUploadAction {
+    None,
+    FlashTaskbar,
+    Close,
+    SleepMode,
+    Hibernate,
+    Shutdown,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

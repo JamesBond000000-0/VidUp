@@ -10,10 +10,10 @@ use crate::dto::{
     AccountView, AddFilesOutput, AddFilesResultView, AutoSetPlaylistsResultView, AutoSetTimerView,
     AutoSettingPlaylistsChangedView, CategoryView,
     CultureView, DeleteAccountResultView, FetchYoutubePlaylistsView, InitialState, PlaylistView,
-    ResumableSessionUriSetDto, ScheduleDayView, ScheduleEntryView, ScheduleLegendView,
-    ScheduleOverviewView, ScheduleWeekView, SessionStartedDto, SettingsView, StatusInformationView,
-    TemplateFinishedUploadView, TemplateView, UploadBytesSentDto, UploadFinishedDto,
-    UploadStartingDto, UploadStatsDto, UploadView,
+    PostUploadAction, ResumableSessionUriSetDto, ScheduleDayView, ScheduleEntryView,
+    ScheduleLegendView, ScheduleOverviewView, ScheduleWeekView, SessionStartedDto, SettingsView,
+    StatusInformationView, TemplateFinishedUploadView, TemplateView, UploadBytesSentDto,
+    UploadFinishedDto, UploadStartingDto, UploadStatsDto, UploadView,
 };
 use crate::os_windows::SleepInhibitionHandle;
 pub use crate::dto::{StartUploadsAck, UploaderResultDto, UploaderResultKind};
@@ -5125,6 +5125,46 @@ pub fn set_resume_uploads(state: tauri::State<'_, AppState>, resume_uploads: boo
     set_resume_uploads_impl(state.inner(), resume_uploads);
 }
 
+/// Stores and returns the applied session-only post-upload action
+/// selection (C# parity: session state, never written to settings).
+pub fn set_post_upload_action_impl(
+    state: &AppState,
+    action: PostUploadAction,
+) -> PostUploadAction {
+    *lock_unpoisoned(&state.post_upload_action) = action;
+    action
+}
+
+#[tauri::command]
+pub fn set_post_upload_action(
+    state: tauri::State<'_, AppState>,
+    action: PostUploadAction,
+) -> PostUploadAction {
+    set_post_upload_action_impl(state.inner(), action)
+}
+
+/// Stores the session-only postpone toggle and returns the applied
+/// value. Turning it off cancels a pending post-upload task and
+/// clears the slot (C# parity); turning it on neither reserves nor
+/// resumes one.
+pub fn set_postpone_post_upload_action_impl(state: &AppState, enabled: bool) -> bool {
+    state
+        .postpone_post_upload_action
+        .store(enabled, std::sync::atomic::Ordering::SeqCst);
+    if !enabled {
+        let pending = lock_unpoisoned(&state.pending_post_upload).take();
+        if let Some(token) = pending {
+            token.cancel();
+        }
+    }
+    enabled
+}
+
+#[tauri::command]
+pub fn set_postpone_post_upload_action(state: tauri::State<'_, AppState>, enabled: bool) -> bool {
+    set_postpone_post_upload_action_impl(state.inner(), enabled)
+}
+
 // ---------------------------------------------------------------------------
 // Image rendering (Task 4)
 // ---------------------------------------------------------------------------
@@ -5222,6 +5262,10 @@ mod tests {
             auto_set_notify: Arc::new(tokio::sync::Notify::new()),
             auto_set_cancel: tokio_util::sync::CancellationToken::new(),
             resume_uploads: std::sync::atomic::AtomicBool::new(true),
+            post_upload_action: std::sync::Mutex::new(PostUploadAction::None),
+            postpone_post_upload_action: std::sync::atomic::AtomicBool::new(false),
+            pending_post_upload: std::sync::Mutex::new(None),
+            session_generation: std::sync::atomic::AtomicU64::new(0),
             automation_executor: noop_automation_executor(),
             automation_session_state: Arc::new(AutomationSessionState::new()),
         }
@@ -5294,6 +5338,111 @@ mod tests {
         );
         assert_eq!(state.store.settings_snapshot(), before);
         assert!(!settings_path.exists());
+    }
+
+    // --- Phase 6c Task 2: post-upload session state + commands ---
+
+    #[test]
+    fn phase6c_task2_post_upload_state_defaults_match_frontend_and_set_round_trip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+
+        // App.tsx defaults: action `None`, postpone `false`, no pending task.
+        assert_eq!(
+            *lock_unpoisoned(&state.post_upload_action),
+            PostUploadAction::None
+        );
+        assert!(
+            !state
+                .postpone_post_upload_action
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+        assert!(lock_unpoisoned(&state.pending_post_upload).is_none());
+        assert_eq!(
+            state
+                .session_generation
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+
+        // Commands only SET: round-trip every action through the returned
+        // applied value and the stored state.
+        for action in [
+            PostUploadAction::FlashTaskbar,
+            PostUploadAction::Close,
+            PostUploadAction::SleepMode,
+            PostUploadAction::Hibernate,
+            PostUploadAction::Shutdown,
+            PostUploadAction::None,
+        ] {
+            let applied = set_post_upload_action_impl(&state, action);
+            assert_eq!(applied, action);
+            assert_eq!(*lock_unpoisoned(&state.post_upload_action), action);
+        }
+
+        assert!(set_postpone_post_upload_action_impl(&state, true));
+        assert!(
+            state
+                .postpone_post_upload_action
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+        assert!(!set_postpone_post_upload_action_impl(&state, false));
+        assert!(
+            !state
+                .postpone_post_upload_action
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+
+        // Session state only: nothing was written to settings.json.
+        assert!(!state.store.paths().dir.join("settings.json").exists());
+    }
+
+    #[test]
+    fn phase6c_task2_post_upload_action_wire_strings_match_frontend_union() {
+        // Exactly the `PostUploadAction` union in types.ts.
+        let cases = [
+            (PostUploadAction::None, "None"),
+            (PostUploadAction::FlashTaskbar, "FlashTaskbar"),
+            (PostUploadAction::Close, "Close"),
+            (PostUploadAction::SleepMode, "SleepMode"),
+            (PostUploadAction::Hibernate, "Hibernate"),
+            (PostUploadAction::Shutdown, "Shutdown"),
+        ];
+        for (action, wire) in cases {
+            assert_eq!(serde_json::to_value(action).unwrap(), serde_json::json!(wire));
+            assert_eq!(
+                serde_json::from_value::<PostUploadAction>(serde_json::json!(wire)).unwrap(),
+                action
+            );
+        }
+    }
+
+    #[test]
+    fn phase6c_task2_postpone_off_cancels_pending_token_and_clears_slot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let token = tokio_util::sync::CancellationToken::new();
+        *lock_unpoisoned(&state.pending_post_upload) = Some(token.clone());
+
+        assert!(!set_postpone_post_upload_action_impl(&state, false));
+
+        assert!(token.is_cancelled());
+        assert!(lock_unpoisoned(&state.pending_post_upload).is_none());
+    }
+
+    #[test]
+    fn phase6c_task2_postpone_on_leaves_pending_token_untouched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let token = tokio_util::sync::CancellationToken::new();
+        *lock_unpoisoned(&state.pending_post_upload) = Some(token.clone());
+
+        assert!(set_postpone_post_upload_action_impl(&state, true));
+
+        assert!(!token.is_cancelled());
+        let slot = lock_unpoisoned(&state.pending_post_upload);
+        assert!(slot.is_some());
+        assert!(!slot.as_ref().unwrap().is_cancelled());
     }
 
     #[test]
@@ -8413,6 +8562,10 @@ mod task3_tests {
             auto_set_notify: Arc::new(tokio::sync::Notify::new()),
             auto_set_cancel: tokio_util::sync::CancellationToken::new(),
             resume_uploads: std::sync::atomic::AtomicBool::new(true),
+            post_upload_action: std::sync::Mutex::new(PostUploadAction::None),
+            postpone_post_upload_action: std::sync::atomic::AtomicBool::new(false),
+            pending_post_upload: std::sync::Mutex::new(None),
+            session_generation: std::sync::atomic::AtomicU64::new(0),
             automation_executor: noop_automation_executor(),
             automation_session_state: Arc::new(AutomationSessionState::new()),
         }

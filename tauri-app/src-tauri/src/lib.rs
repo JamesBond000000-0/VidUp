@@ -77,6 +77,21 @@ pub struct AppState {
     /// `start_uploads(resume_uploads)` overrides it per run. Seeded
     /// from C# `UploadRibbonViewModel.resumeUploads = true`.
     pub resume_uploads: AtomicBool,
+    /// Session-only post-upload action selection (C# parity: never
+    /// persisted). Set by `set_post_upload_action`; defaults to
+    /// `None`, mirroring the frontend's initial state.
+    pub post_upload_action: Mutex<crate::dto::PostUploadAction>,
+    /// Session-only postpone toggle for the post-upload action
+    /// (default `false`, mirroring the frontend).
+    pub postpone_post_upload_action: AtomicBool,
+    /// Slot holding the pending post-upload task's cancellation token
+    /// (Task 3 registers it while the session claim is held).
+    /// Toggling postpone off cancels the token and clears the slot.
+    pub pending_post_upload: Mutex<Option<tokio_util::sync::CancellationToken>>,
+    /// Monotonic upload-session generation counter (Task 3 increments
+    /// it; the FlashTaskbar tail resets only when the value still
+    /// matches). Unused by the state/command layer.
+    pub session_generation: AtomicU64,
 }
 
 impl AppState {
@@ -216,6 +231,10 @@ pub fn run() {
                 session_claim: Arc::new(AtomicBool::new(false)),
                 auto_set_running: auto_set_running.clone(),
                 resume_uploads: AtomicBool::new(true),
+                post_upload_action: Mutex::new(crate::dto::PostUploadAction::None),
+                postpone_post_upload_action: AtomicBool::new(false),
+                pending_post_upload: Mutex::new(None),
+                session_generation: AtomicU64::new(0),
                 auto_set_notify: auto_set_notify.clone(),
                 auto_set_cancel: auto_set_cancel.clone(),
             });
@@ -241,6 +260,10 @@ pub fn run() {
                 session_claim: Arc::new(AtomicBool::new(false)),
                 auto_set_running,
                 resume_uploads: AtomicBool::new(true),
+                post_upload_action: Mutex::new(crate::dto::PostUploadAction::None),
+                postpone_post_upload_action: AtomicBool::new(false),
+                pending_post_upload: Mutex::new(None),
+                session_generation: AtomicU64::new(0),
                 auto_set_notify,
                 auto_set_cancel,
             });
@@ -308,6 +331,8 @@ pub fn run() {
             commands::stop_uploads,
             commands::set_max_upload_kbps,
             commands::set_resume_uploads,
+            commands::set_post_upload_action,
+            commands::set_postpone_post_upload_action,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

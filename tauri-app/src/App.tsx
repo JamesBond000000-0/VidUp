@@ -219,6 +219,13 @@ export default function App() {
   appStatusRef.current = appStatus;
   const resumeUploadsRef = useRef(resumeUploads);
   resumeUploadsRef.current = resumeUploads;
+  // Last server-applied values for the session-only post-upload controls:
+  // a failed invoke reverts the optimistic local value to these. Request
+  // counters drop stale replies when the control changed again meanwhile.
+  const serverPostUploadActionRef = useRef<PostUploadAction>("None");
+  const serverPostponePostUploadActionRef = useRef(false);
+  const postUploadActionRequestRef = useRef(0);
+  const postponePostUploadActionRequestRef = useRef(0);
   const accountsRef = useRef(accounts);
   accountsRef.current = accounts;
   const accountFilterRef = useRef(accountFilter);
@@ -454,6 +461,46 @@ export default function App() {
       setResumeUploads(value); // frontend local session truth
       resumeUploadsRef.current = value;
       void api.setResumeUploads(value).catch((error: unknown) => pushError(`Could not mirror resume toggle. ${errorMessage(error)}`)); // mirror
+    },
+    [pushError],
+  );
+
+  const handlePostUploadActionChange = useCallback(
+    (value: PostUploadAction) => {
+      const request = ++postUploadActionRequestRef.current;
+      setPostUploadAction(value); // optimistic so the select follows the choice
+      void api
+        .setPostUploadAction(value)
+        .then((applied) => {
+          if (request !== postUploadActionRequestRef.current) return; // stale reply
+          serverPostUploadActionRef.current = applied;
+          setPostUploadAction(applied);
+        })
+        .catch((error: unknown) => {
+          if (request !== postUploadActionRequestRef.current) return; // stale reply
+          setPostUploadAction(serverPostUploadActionRef.current); // revert to server truth
+          pushError(`Could not change post upload action. ${errorMessage(error)}`);
+        });
+    },
+    [pushError],
+  );
+
+  const handlePostponePostUploadActionChange = useCallback(
+    (value: boolean) => {
+      const request = ++postponePostUploadActionRequestRef.current;
+      setPostponePostUploadAction(value); // optimistic so the toggle follows the choice
+      void api
+        .setPostponePostUploadAction(value)
+        .then((applied) => {
+          if (request !== postponePostUploadActionRequestRef.current) return; // stale reply
+          serverPostponePostUploadActionRef.current = applied;
+          setPostponePostUploadAction(applied);
+        })
+        .catch((error: unknown) => {
+          if (request !== postponePostUploadActionRequestRef.current) return; // stale reply
+          setPostponePostUploadAction(serverPostponePostUploadActionRef.current); // revert to server truth
+          pushError(`Could not change the postpone setting. ${errorMessage(error)}`);
+        });
     },
     [pushError],
   );
@@ -944,9 +991,9 @@ export default function App() {
         accountFilter={accountFilter}
         onAccountFilterChange={setAccountFilter}
         postUploadAction={postUploadAction}
-        onPostUploadActionChange={setPostUploadAction} // session-only
-        postponePostUploadAction={postponePostUploadAction} // session-only
-        onPostponePostUploadActionChange={setPostponePostUploadAction}
+        onPostUploadActionChange={handlePostUploadActionChange} // session-only, mirrored to server
+        postponePostUploadAction={postponePostUploadAction} // session-only, mirrored to server
+        onPostponePostUploadActionChange={handlePostponePostUploadActionChange}
         postponeProcessName={settings?.postpone_post_upload_action_process_name ?? ""}
         onPostponeProcessNamePersist={(name) => void applySettingsPatch({ postpone_post_upload_action_process_name: name })} // persisted
         uploads={uploads}

@@ -24,6 +24,7 @@ import type {
   InitialState,
   NaiveDateTime,
   PlaylistView,
+  PostUploadAction,
   ResumableSessionUriSetDto,
   ScheduleOverviewView,
   SessionStartedDto,
@@ -301,6 +302,17 @@ export function setMaxUploadKbps(kbps: number): Promise<number> {
 
 export function setResumeUploads(resumeUploads: boolean): Promise<void> {
   return invoke<void>("set_resume_uploads", { resumeUploads });
+}
+
+/** Session-only; returns the applied post-upload action. */
+export function setPostUploadAction(action: PostUploadAction): Promise<PostUploadAction> {
+  return invoke<PostUploadAction>("set_post_upload_action", { action });
+}
+
+/** Session-only; returns the applied flag. Turning it off cancels a
+ * pending post-upload task. */
+export function setPostponePostUploadAction(enabled: boolean): Promise<boolean> {
+  return invoke<boolean>("set_postpone_post_upload_action", { enabled });
 }
 
 // ---------------------------------------------------------------------------

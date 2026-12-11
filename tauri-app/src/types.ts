@@ -581,7 +581,8 @@ export type ImageTarget = EntityTarget | PathTarget;
 /** Session app status driven by upload session events. */
 export type AppStatus = "idle" | "running" | "stopped" | "result";
 
-/** C# `PostUploadAction`. Session-only in Phase 4. */
+/** C# `PostUploadAction`. Session-only; mirrored to the server by
+ * `set_post_upload_action` (never persisted). */
 export type PostUploadAction =
   | "None"
   | "FlashTaskbar"
