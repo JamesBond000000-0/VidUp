@@ -4427,7 +4427,10 @@ impl AutomationHookSink {
         let settings = template.and_then(|t| t.automation_settings.as_ref());
         let record = FinishedRecord {
             guid: upload.guid,
-            file_path: upload.file_path.clone(),
+            // C# payload keys use `FileInfo(upload.FilePath).FullName`:
+            // absolutize at capture so relative stored paths key the
+            // same under the exe-parent cwd the executor spawns in.
+            file_path: absolute_path_string(std::path::Path::new(&upload.file_path)),
             status_name: upload.status.name().to_string(),
             template_guid: upload.template_id,
             template_name: template.map(|t| t.name.clone()),
@@ -4721,10 +4724,12 @@ pub fn session_finished_for_runner_error(
 
 /// Context handed to the session-end hook after `session_finished`
 /// has been emitted, while the command-layer claim is still held.
-/// On the runner-error path `result` mirrors the emitted payload
-/// kind (`PersistFailed`/`ScheduleFailed` -> `DataSent`;
-/// `AlreadyRunning` -> `NoDataSent`, whose record list is empty so
-/// the final hooks no-op).
+/// On the runner-error path `result` is derived from the error kind
+/// directly (`PersistFailed`/`ScheduleFailed` -> `DataSent`, mirroring
+/// the emitted payload; `AlreadyRunning` -> `NothingDone`, so the
+/// finals gate suppresses hooks by construction rather than relying
+/// on the empty-record invariant. The emitted payload itself is
+/// unchanged: `AlreadyRunning` still serializes as `NoDataSent`).
 pub struct SessionEndContext {
     pub result: crate::youtube::UploaderResult,
     pub upload_stopped: bool,
@@ -4808,14 +4813,19 @@ pub fn fire_final_automation_hooks(
 
     // `all`: one firing per distinct executable path across all
     // records (the same exe configured on several templates fires
-    // once, with every record in the payload).
+    // once, with every record in the payload). Dedupe keys on the
+    // absolutized path (C# `FileInfo.FullName`, ordinal case-sensitive
+    // compare — no lowercasing), matching the executor's spawn-time
+    // absolutization so relative/absolute spellings of one exe dedupe.
+    let mut all_exe_keys: Vec<String> = Vec::new();
     let mut all_exes: Vec<String> = Vec::new();
     for record in &records {
-        if record.enable_automation
-            && !record.execute_after_all_path.trim().is_empty()
-            && !all_exes.contains(&record.execute_after_all_path)
-        {
-            all_exes.push(record.execute_after_all_path.clone());
+        if record.enable_automation && !record.execute_after_all_path.trim().is_empty() {
+            let key = absolute_path_string(std::path::Path::new(&record.execute_after_all_path));
+            if !all_exe_keys.contains(&key) {
+                all_exe_keys.push(key);
+                all_exes.push(record.execute_after_all_path.clone());
+            }
         }
     }
     if !all_exes.is_empty() {
@@ -4866,7 +4876,14 @@ where
         Ok(result) => (session_finished_for_runner_result(result, stopped), result),
         Err(error) => {
             let payload = session_finished_for_runner_error(&error, stopped);
-            let result = uploader_result_of(&payload);
+            // Context result derives from the error kind directly:
+            // AlreadyRunning -> NothingDone (payload stays NoDataSent).
+            let result = match &error {
+                crate::youtube::UploadRunnerError::AlreadyRunning => {
+                    crate::youtube::UploaderResult::NothingDone
+                }
+                _ => uploader_result_of(&payload),
+            };
             (payload, result)
         }
     };
@@ -7624,6 +7641,53 @@ mod tests {
     }
 
     #[test]
+    fn phase6b_payload_keys_use_absolutized_file_path_at_capture() {
+        let tmp = tempfile::tempdir().unwrap();
+        let template_id = Uuid::from_u128(0x6a);
+        let u1 = Uuid::from_u128(0x6a1);
+        let each_exe = tmp.path().join("hooks").join("each.exe");
+        let template = hook_template(
+            template_id,
+            "Tpl Relative",
+            true,
+            Some(&each_exe.to_string_lossy()),
+            None,
+            None,
+        );
+        let store = hook_store_with(
+            tmp.path(),
+            vec![template],
+            vec![hook_upload(
+                u1,
+                r"videos\relative.mkv",
+                Some(template_id),
+                UplStatus::Finished,
+            )],
+        );
+        let (executor, recorder) = hook_executor();
+        let session_state = Arc::new(AutomationSessionState::new());
+        let (sink, _inner_events) = hook_sink(
+            store,
+            Arc::new(Tracer::new()),
+            executor,
+            session_state.clone(),
+        );
+
+        sink.emit(finished_event(u1));
+
+        let expected_key = absolute_path_string(std::path::Path::new(r"videos\relative.mkv"));
+        let records = session_state.records_snapshot();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].file_path, expected_key);
+        let calls = wait_for_hook_calls(&recorder, 1);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            hook_payload(&calls[0]),
+            serde_json::json!({"uploadedFiles": {expected_key: "Finished"}})
+        );
+    }
+
+    #[test]
     fn phase6b_template_hook_fires_only_when_last_non_ready_completes_paused_counts_done() {
         let tmp = tempfile::tempdir().unwrap();
         let t1 = Uuid::from_u128(0x62);
@@ -7874,14 +7938,28 @@ mod tests {
         Arc<HookRecorder>,
         Arc<AutomationSessionState>,
     ) {
+        seed_two_template_finished_with_exes(dir, all_exe, all_exe)
+    }
+
+    fn seed_two_template_finished_with_exes(
+        dir: &std::path::Path,
+        all_exe_a: &str,
+        all_exe_b: &str,
+    ) -> (
+        Arc<ContentStore>,
+        Arc<Tracer>,
+        Arc<crate::automation::AutomationExecutor>,
+        Arc<HookRecorder>,
+        Arc<AutomationSessionState>,
+    ) {
         let t1 = Uuid::from_u128(0x66);
         let t2 = Uuid::from_u128(0x67);
         let (u1, u2) = (Uuid::from_u128(0x661), Uuid::from_u128(0x671));
         let store = hook_store_with(
             dir,
             vec![
-                hook_template(t1, "Tpl A", true, None, None, Some(all_exe)),
-                hook_template(t2, "Tpl B", true, None, None, Some(all_exe)),
+                hook_template(t1, "Tpl A", true, None, None, Some(all_exe_a)),
+                hook_template(t2, "Tpl B", true, None, None, Some(all_exe_b)),
             ],
             vec![
                 hook_upload(u1, r"C:\Videos\a.mkv", Some(t1), UplStatus::Finished),
@@ -7925,6 +8003,47 @@ mod tests {
         let calls = wait_for_hook_calls(&recorder, 1);
         assert_eq!(calls.len(), 1, "shared all exe fired exactly once");
         assert_eq!(calls[0].exe, all_exe);
+        assert_eq!(
+            hook_payload(&calls[0]),
+            serde_json::json!({
+                "uploadedFiles": {
+                    r"C:\Videos\a.mkv": "Finished",
+                    r"C:\Videos\b.mkv": "Finished",
+                },
+            })
+        );
+        assert_hook_calls_settled(&recorder, 1);
+    }
+
+    #[test]
+    fn phase6b_final_all_hook_dedupes_relative_and_absolute_spellings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let absolute_exe = cwd.join("phase6b-relative-hooks").join("all.exe");
+        let absolute_str = absolute_exe.to_string_lossy().into_owned();
+        let relative_str = r"phase6b-relative-hooks\all.exe";
+        assert_eq!(
+            absolute_path_string(std::path::Path::new(relative_str)),
+            absolute_str,
+            "relative spelling absolutizes to the absolute spelling"
+        );
+        let (store, tracer, executor, recorder, session_state) =
+            seed_two_template_finished_with_exes(tmp.path(), relative_str, &absolute_str);
+
+        fire_final_automation_hooks(
+            &store,
+            &tracer,
+            &executor,
+            &session_state,
+            &SessionEndContext {
+                result: crate::youtube::UploaderResult::DataSent,
+                upload_stopped: false,
+            },
+        );
+
+        let calls = wait_for_hook_calls(&recorder, 1);
+        assert_eq!(calls.len(), 1, "relative+absolute spellings fired exactly once");
+        assert_eq!(calls[0].exe, absolute_exe);
         assert_eq!(
             hook_payload(&calls[0]),
             serde_json::json!({
@@ -8158,6 +8277,42 @@ mod tests {
         assert!(
             !claim.load(std::sync::atomic::Ordering::SeqCst),
             "claim released only after the session-end hook returned"
+        );
+    }
+
+    #[tokio::test]
+    async fn phase6b_session_end_context_already_running_maps_to_nothing_done_payload_unchanged() {
+        let claim = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let guard = SessionClaimGuard::try_acquire(claim.clone()).unwrap();
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = RecordingSessionSink { log: log.clone() };
+
+        let log_in_hook = log.clone();
+        let hook = move |context: &SessionEndContext| {
+            log_in_hook.lock().unwrap().push(format!(
+                "hook:nothing_done={}",
+                context.result == crate::youtube::UploaderResult::NothingDone
+            ));
+        };
+
+        let payload = run_upload_session_with(
+            &sink,
+            guard,
+            || async { Err(crate::youtube::UploadRunnerError::AlreadyRunning) },
+            || false,
+            Some(&hook as &(dyn Fn(&SessionEndContext) + Sync)),
+        )
+        .await;
+
+        assert_eq!(payload.result, UploaderResultKind::NoDataSent);
+        assert!(!payload.data_sent);
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                "started".to_string(),
+                "finished:data_sent=false:stopped=false".to_string(),
+                "hook:nothing_done=true".to_string(),
+            ]
         );
     }
 

@@ -28,10 +28,11 @@ after) remain split out, as in the design §3.2.
   verification, which **passed with one honestly recorded marker-log
   anomaly** (run 1 at delay 0: the template hook's payload was written
   but its marker-log line is absent; runs 2–3 recorded all lines — see
-  “Manual-check record”). No defect in app code was found; no code was
-  changed in Task 3.
+  “Manual-check record”). Task 3 changed no code; for run 1 the payload
+  was written correctly but the spawn outcome for that one invocation is
+  unproven (no tracer evidence cited; see “Manual-check record”).
 - Fresh full Rust suite for this report (GNU+MinGW procedure in
-  `tauri-app/TOOLCHAIN.md`): **628 passed, 0 failed** (601 lib + 0 bin +
+  `tauri-app/TOOLCHAIN.md`): **631 passed, 0 failed** (604 lib + 0 bin +
   18 domain_scenarios + 9 task5_events + 0 doc-tests), exit code 0.
   Schedule draft golden assertions: **166 checks passed**
   (`node --experimental-strip-types scripts/schedule-draft-assertions.mjs`,
@@ -40,10 +41,14 @@ after) remain split out, as in the design §3.2.
   `INEFFECTIVE_DYNAMIC_IMPORT` warning for plugin-dialog). See “Fresh
   verification run” — including one timing flake on a pre-existing
   engine test in the first full run, resolved on re-run (focused pass
-  in 0.06 s, then a fully green re-run). The 628 total matches the Task 2
-  completion state and the expected floor exactly (628 cargo / 166
-  assertions); the progression from the Phase 6a fresh run (599) is
-  attributed per task in “Phase 6b task inventory”.
+  in 0.06 s, then a fully green re-run). The 631 total is the Task 3
+  report's 628 plus 3 final-fix-wave tests
+  (`phase6b_final_all_hook_dedupes_relative_and_absolute_spellings`,
+  `phase6b_payload_keys_use_absolutized_file_path_at_capture`,
+  `phase6b_session_end_context_already_running_maps_to_nothing_done_payload_unchanged`);
+  the assertions floor is unchanged (166); the progression from the
+  Phase 6a fresh run (599) is attributed per task in “Phase 6b task
+  inventory”.
 - Hook outcomes: executor core, each, template (normal), template
   (abort), all, and startup cleanup are each **complete** or
   **complete-with-documented-deviation** per the table in “Per-hook
@@ -51,8 +56,10 @@ after) remain split out, as in the design §3.2.
   (explicit, §Documented deviations): captured-vs-live finished-record
   semantics (including the snapshot-miss skip); single-argument spawn
   vs C#'s unquoted concatenation; `BTreeMap` key order in `uploadedFiles`;
-  `AlreadyRunning → NoDataSent` session-end context mapping held safe
-  only by the empty-record invariant.
+  `AlreadyRunning` session-end context now derives `NothingDone`
+  directly (emitted payload still `NoDataSent`); final fix wave also
+  absolutized all-hook dedupe keys and `uploadedFiles` payload keys at
+  capture.
 - Live evidence (Task 3, bounded GNU dev launches over CDP against an
   isolated `VIDUP_FOLDER_SUFFIX` dir): all three hook types fired the
   production spawner against a temp marker `.bat`; payload filenames,
@@ -94,8 +101,8 @@ rustup run stable-x86_64-pc-windows-gnu cargo test
 Result (final run, exit code 0):
 
 ```text
-running 601 tests
-test result: ok. 601 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+running 604 tests
+test result: ok. 604 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 running 0 tests
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 running 18 tests
@@ -106,15 +113,16 @@ running 0 tests
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 ```
 
-Total: 601 + 0 + 18 + 9 + 0 = **628 passed**, by suite: lib 601, bin 0,
+Total: 604 + 0 + 18 + 9 + 0 = **631 passed**, by suite: lib 604, bin 0,
 `tests/domain_scenarios.rs` 18, `tests/task5_events.rs` 9, doc-tests 0.
-Reconciliation against the expected floor (cargo 628, assertions 166):
-**exact match, no delta**. Against the Phase 6a fresh run (599 = 572 lib
-+ 18 + 9), the +29 is the two post-6a-report fix-wave commits
-(`23d0e88`, `e03e34e`, in the 6b base) plus Task 1 (+8 lib) and Task 2
-(+12 lib: 11 `phase6b_` wiring tests + 1 absolutize test); arithmetic
-check: 589 (Task 1 completion lib) + 11 + 1 = 601 ✓. Task 3 changed no
-code and no test count.
+Reconciliation: the Task 3 report total was 628 (cargo) / 166
+(assertions); the final fix wave adds 3 lib tests (named in the
+executive summary), giving 631 / 166. Against the Phase 6a fresh run
+(599 = 572 lib + 18 + 9), the +32 is the two post-6a-report fix-wave
+commits (`23d0e88`, `e03e34e`, in the 6b base) plus Task 1 (+8 lib),
+Task 2 (+12 lib: 11 `phase6b_` wiring tests + 1 absolutize test), and
+the final fix wave (+3 lib); arithmetic check: 589 (Task 1 completion
+lib) + 11 + 1 + 3 = 604 ✓. Task 3 changed no code and no test count.
 
 **First-run flake, recorded honestly:** the first full-suite run of this
 report finished `600 passed; 1 failed` — `youtube::queue::tests::
@@ -123,7 +131,7 @@ end_to_end_initiation_chunks_thumbnail_playlist_persisted` panicked with
 assert). That test lives in the runner engine this phase is forbidden
 to touch (design §5: `youtube/queue.rs` unchanged) and exercises no 6b
 code. A focused re-run passed in 0.06 s and the full re-run above is
-green (628, exit 0). Booked as a load-sensitive timing flake in a
+green (631 after the final fix wave, exit 0). Booked as a load-sensitive timing flake in a
 pre-existing engine test, not a Phase 6b defect; no code was changed.
 
 Frontend (from `tauri-app/`): the draft assertions script
@@ -148,10 +156,11 @@ Commit SHAs below were verified against `git log` for this report
 |---|---|---|---|
 | 1 | `fa788d7` | Executor core: `automation.rs` (`ProcessSpawner` seam + production `CommandSpawner`, single-flight + live spacing, payload write via `write_upload_result`, C# filename derivation, `delete_automation_info_files`), `pub mod automation;` in `lib.rs` | 589 lib + 18 + 9 = 616 (+8 new `automation` tests) |
 | 2 | `ec5808a` | Hook firing wiring: `FinishedRecord` capture, `AutomationHookSink` decorator (each/template-normal), session-end callback inside the claim (abort-template/all), `AppState` executor/state, setup installation + startup cleanup, ride-alongs (exe absolutization, case-insensitive cleanup glob) | 601 lib + 18 + 9 = 628 (+11 `phase6b_` tests, +1 absolutize test; cleanup test extended) |
-| 3 | this report | Live marker-script verification (3 upload sessions + spacing + restart cleanup) and `PHASE6B_REPORT.md` | fresh run above: 628 passed, 166 assertions; no code change |
+| 3 | this report | Live marker-script verification (3 upload sessions + spacing + restart cleanup) and `PHASE6B_REPORT.md` | fresh run above: 631 passed (628 at Task 3 report + 3 final-fix-wave tests, named in the executive summary), 166 assertions; no code change in Task 3 |
 
 Lib progression check: 581 (6b base: 572 at the 6a report + 9 from the
-two post-report fix-wave commits) + 8 (Task 1) + 12 (Task 2) = 601 ✓.
+two post-report fix-wave commits) + 8 (Task 1) + 12 (Task 2) + 3 (final
+fix wave) = 604 ✓.
 
 ## Scope delivered
 
@@ -188,10 +197,10 @@ against the current source for this report.
 | Hook / core | C# source | Tauri implementation (files) | Evidence | Parity status |
 |---|---|---|---|---|
 | **Executor core** (`serializeandExecute`) | `UploadRibbonViewModel.cs:613-672` — blank-path pre-check (`:619-623`); `Task.Run` + `autoReset.WaitOne` single flight with BUG-19 `Set()`-in-catch (`:625-645`); spacing vs `AutomationExecutionDelayInSeconds` measured from `lastExecution` (`:630-635`); filename `:650`; write `:651`; `FileInfo.FullName` + parent-folder cwd (fallback serialization folder) `:653-655`; unquoted single `Arguments` path `:656`; `lastExecution` stamp immediately before `proc.Start()` `:657-658`; `finally Set()` `:660-666`; outer catch → tracer `:668-671` | `automation.rs`: `ProcessSpawner` trait (`:28-30`), production `CommandSpawner` (`:37-48`, `Command::new(exe).current_dir(cwd).arg(arg).spawn()`, child dropped, never waited); `AutomationExecutor` (`:65-216`) — RAII flight mutex across wait+write+spawn (lock released on every path incl. write/spawn failure), live settings read per execution (`automation_delay_in_seconds`, ≤0 immediate, first run never waits), `last_execution` stamped immediately before spawn, cwd = exe parent else store dir, blank path → traced no-op; `fire_and_forget` (`:185-215`) runs `execute` on a dedicated `automation-hook` thread, tracing any error; permanent test-only `delay_override` seam (`:74,91-93`, production never sets it); filename transcription at `:54-61` (`Uuid::simple()` ⇔ .NET `"N"`, `[..8]` ⇔ `Substring(0,8)`, `%Y-%m-%d_%H-%M-%S-%3f` ⇔ `yyyy-MM-dd_HH-mm-ss-fff`); payload via existing `ContentStore::write_upload_result` | Tests (`automation.rs`, recording fake only — no real process in any test): `execute_spawns_with_payload_and_template_name`, `execute_without_template_name_omits_the_field`, `execute_with_blank_exe_path_is_a_noop`, `execute_waits_the_spacing_between_consecutive_runs` (200 ms seam: first immediate, second ≥170 ms), `spawn_failure_releases_the_flight_lock`, `write_failure_releases_the_flight_lock`, `fire_and_forget_runs_execute_on_a_thread`, `execute_absolutizes_relative_exe_path_against_cwd` (Task 2 ride-along). Manual (Task 3): production `CommandSpawner` launched the temp marker `.bat` in all sessions; spacing run recorded Δ 2.00 s / 2.02 s between consecutive invocations at a 2 s setting | **Complete-with-documented-deviation** — single-argument spawn vs C# unquoted concatenation (below); relative-exe absolutization added in Task 2 ride-along |
-| **each** (per finished upload) | `UploadRibbonViewModel.cs:570-588` `uploadFinished`: record appended under lock, event published, then if template + `EnableAutomation` + non-blank `ExecuteAfterEachPath` → single-file payload (`FileInfo(upload.FilePath).FullName` → `upload.UploadStatus.ToString()`), no `TemplateName`, mid `"each"` | `commands.rs`: `AutomationHookSink` decorator intercepts `UploadFinished`, captures `FinishedRecord` from the graph snapshot, fires each via `executor.fire_and_forget` when captured `enable_automation` + non-blank each-path (single-file payload, `template_name = None`, mid `"each"`); every event forwarded to the inner sink unchanged, intercept `catch_unwind`-wrapped so the runner emit path can never block or panic on hook logic | Test: `phase6b_each_hook_fires_once_per_finished_upload_with_single_file_payload` (payload read back from disk). Manual (Task 3): each payload written and marker invoked in all 3 sessions (filenames `automationinfo_uploadfinished_each_…`, no `templateName` key, one `uploadedFiles` entry, status `Failed`) | **Complete-with-documented-deviation** — captured-record snapshot semantics (below); the intercept reads the snapshot the runner commits before emit, so the finished status is final |
+| **each** (per finished upload) | `UploadRibbonViewModel.cs:570-588` `uploadFinished`: record appended under lock, event published, then if template + `EnableAutomation` + non-blank `ExecuteAfterEachPath` → single-file payload (`FileInfo(upload.FilePath).FullName` → `upload.UploadStatus.ToString()`), no `TemplateName`, mid `"each"` | `commands.rs`: `AutomationHookSink` decorator intercepts `UploadFinished`, captures `FinishedRecord` from the graph snapshot (file path absolutized at capture, C# `FileInfo.FullName` parity — final fix wave), fires each via `executor.fire_and_forget` when captured `enable_automation` + non-blank each-path (single-file payload, `template_name = None`, mid `"each"`); every event forwarded to the inner sink unchanged, intercept `catch_unwind`-wrapped so the runner emit path can never block or panic on hook logic | Tests: `phase6b_each_hook_fires_once_per_finished_upload_with_single_file_payload` (payload read back from disk), `phase6b_payload_keys_use_absolutized_file_path_at_capture` (relative stored path keys absolutized). Manual (Task 3): each payload written and marker invoked in all 3 sessions (filenames `automationinfo_uploadfinished_each_…`, no `templateName` key, one `uploadedFiles` entry, status `Failed`) | **Complete-with-documented-deviation** — captured-record snapshot semantics (below); the intercept reads the snapshot the runner commits before emit, so the finished status is final |
 | **template (normal)** | `UploadRibbonViewModel.cs:590-610`: same gates on `ExecuteAfterTemplatePath`; fires when `upload.Template.Uploads.All(upl => upl.UploadStatus != ReadyForUpload)` (Paused/Failed count as done); payload = session-finished uploads of that template, `TemplateName` set, mid `"template"` | `commands.rs` decorator: after appending the record, same gate evaluated against **all** uploads of that template in the snapshot (`!= ReadyForUpload`); payload from captured session records of the template with `template_name` set, mid `"template"` | Test: `phase6b_template_hook_fires_only_when_last_non_ready_completes_paused_counts_done` (Paused sibling counts done; other-template isolation). Manual (Task 3): single-upload template — template payload written with `templateName: "P6B Manual Template"` in all 3 sessions and marker invoked in runs 2–3 (run-1 marker line absent, see rollup). Multi-upload ordering **not** exercised live | **Complete-with-documented-deviation** — captured records (below); live proof limited to the single-upload case (honest limitation, rollup) |
-| **template (abort)** | `UploadRibbonViewModel.cs:784-787` gate (`result != NothingDone && !uploadStopped`) → `executelFinalAutomationExecutions` (`:819-884`): if any upload still `ReadyForUpload` (aborted), per template with finished uploads **and** a Ready remainder → template payload (finished records of that template, `TemplateName` set, mid `"template"`); BUG-19 note: this path historically skipped the blank-path check (`:850-854`) | `commands.rs:4751-4807` `fire_final_automation_hooks`: same `!= NothingDone && !upload_stopped` gate; abort-template per distinct recorded template whose fresh snapshot still has a `ReadyForUpload` upload (payload + gate fields from captured records); invoked from `run_upload_session_with` **after** `session_finished` emission while the command-layer session claim is still held (`commands.rs:4873-4880`), panic-caught | Test: `phase6b_abort_template_hook_fires_only_for_template_with_ready_remaining`; claim-ordering pinned by `phase6b_session_end_hook_runs_after_finished_while_claim_held`. Manual: **not exercised live** (no aborted-session scenario driven; would need a second Ready upload + stop) — unit-evidenced only | **Complete-with-documented-deviation** — captured gate fields (deviation (a), below); live pass owed only as extra assurance, logic is snapshot-pure and unit-pinned |
-| **all** (session end) | `UploadRibbonViewModel.cs:860-883`: distinct `ExecuteAfterAllPath` files across templates with finished uploads (dedupe by `FileInfo.FullName`), one firing per file with **all** finished uploads, no `TemplateName`, mid `"all"`; runs inside the same final gate (`:784`), before `finishedUploads.Clear()` (`:789-792`) | `commands.rs:4809-4836`: same gate; distinct exe paths across captured records (raw-string compare, see §Residuals A T2-2), payload = all records, `template_name = None`, mid `"all"`; fired in the same claim-held callback, abort-template first then all; `session_started` clears records (C# clear-parity; C# clears after finals, Tauri clears at next start — same observable state between sessions) | Test: `phase6b_final_all_hook_dedupes_same_exe_across_templates`. Manual (Task 3): all-hook fired once per session with the marker as the all-path (distinct `…_all_…` payload + marker invocation in all 3 runs). Cross-template dedupe **not** exercised live (one template seeded) | **Complete-with-documented-deviation** — dedupe compares raw path strings vs C# `FullName` (ledger minor, §Residuals A) |
+| **template (abort)** | `UploadRibbonViewModel.cs:784-787` gate (`result != NothingDone && !uploadStopped`) → `executelFinalAutomationExecutions` (`:819-884`): if any upload still `ReadyForUpload` (aborted), per template with finished uploads **and** a Ready remainder → template payload (finished records of that template, `TemplateName` set, mid `"template"`); BUG-19 note: this path historically skipped the blank-path check (`:850-854`) | `commands.rs:4756-4812` `fire_final_automation_hooks`: same `!= NothingDone && !upload_stopped` gate; abort-template per distinct recorded template whose fresh snapshot still has a `ReadyForUpload` upload (payload + gate fields from captured records); invoked from `run_upload_session_with` **after** `session_finished` emission while the command-layer session claim is still held (`commands.rs:4890-4897`), panic-caught | Test: `phase6b_abort_template_hook_fires_only_for_template_with_ready_remaining`; claim-ordering pinned by `phase6b_session_end_hook_runs_after_finished_while_claim_held`. Manual: **not exercised live** (no aborted-session scenario driven; would need a second Ready upload + stop) — unit-evidenced only | **Complete-with-documented-deviation** — captured gate fields (deviation (a), below); live pass owed only as extra assurance, logic is snapshot-pure and unit-pinned |
+| **all** (session end) | `UploadRibbonViewModel.cs:860-883`: distinct `ExecuteAfterAllPath` files across templates with finished uploads (dedupe by `FileInfo.FullName`), one firing per file with **all** finished uploads, no `TemplateName`, mid `"all"`; runs inside the same final gate (`:784`), before `finishedUploads.Clear()` (`:789-792`) | `commands.rs:4813-4848`: same gate; distinct exe paths across captured records (dedupe keys on the absolutized path, ordinal case-sensitive compare, no lowercasing — C# `FileInfo.FullName` parity, final fix wave), payload = all records, `template_name = None`, mid `"all"`; fired in the same claim-held callback, abort-template first then all; `session_started` clears records (C# clear-parity; C# clears after finals, Tauri clears at next start — same observable state between sessions) | Tests: `phase6b_final_all_hook_dedupes_same_exe_across_templates`, `phase6b_final_all_hook_dedupes_relative_and_absolute_spellings` (final fix wave). Manual (Task 3): all-hook fired once per session with the marker as the all-path (distinct `…_all_…` payload + marker invocation in all 3 runs). Cross-template dedupe **not** exercised live (one template seeded) | **Complete** — dedupe now keys on absolutized paths (final fix wave, §Residuals A facet 6 closed); payload contents unchanged |
 | **Startup cleanup** | `MainWindowViewModel.cs:665-672` `deleteAutomationInfoFiles`: `Directory.GetFiles(StorageFolder, "automationinfo_uploadfinished_*.json")` → `File.Delete` each; called at startup (`:441`) | `automation.rs:222-244` `delete_automation_info_files(dir)`: non-recursive, best-effort per file, missing dir skipped; prefix/suffix matched case-insensitively (Task 2 ride-along, C# Windows `GetFiles` parity), multi-byte-safe via `str::get`; called in `lib.rs` setup right after store creation | Test: `delete_automation_info_files_removes_only_the_matching_pattern` (incl. case variants, non-matching and nested files kept, missing dir silent). Manual (Task 3): planted `automationinfo_uploadfinished_X_20240101.json` + 9 legit payloads (10 files) in the temp data dir → app restart → **0 payload files**, fake gone, marker script and store JSONs untouched | **Complete** — legit payloads from a previous session are also deleted at startup; that is C# parity, observed live and recorded in the rollup |
 
 ### Documented deviations (explicit)
@@ -200,8 +209,8 @@ against the current source for this report.
   C# keeps live `Upload` references in `finishedUploads`, so final-hook
   payloads reflect post-finish edits and include uploads deleted from
   the list after finishing. Tauri captures full record values
-  (`FinishedRecord`: guid, file path, PascalCase status name, template
-  guid/name, automation flag, three hook paths) at the `UploadFinished`
+  (`FinishedRecord`: guid, file path absolutized at capture, PascalCase
+  status name, template guid/name, automation flag, three hook paths) at the `UploadFinished`
   intercept and treats the capture as authoritative for final hooks;
   only condition predicates (e.g. Ready-remainder) re-read a fresh
   snapshot. Two accepted deltas: (a) post-finish edits to an upload or
@@ -219,16 +228,16 @@ against the current source for this report.
 - **`BTreeMap` key order.** `uploadedFiles` keys serialize sorted
   (Rust `BTreeMap` in the existing DTO) vs C# insertion order. Equal as
   JSON objects; no order-dependent consumer is assumed (design §7).
-- **`AlreadyRunning → NoDataSent` context mapping.** On the runner-`Err`
-  path `SessionEndContext.result` mirrors the emitted payload kind
-  (`PersistFailed`/`ScheduleFailed → DataSent`, both of which do fire
-  finals — bytes were sent; `AlreadyRunning → NoDataSent`, which passes
-  the `!= NothingDone` gate). Safety rests on the empty-record
-  invariant: records are cleared at `session_started` and the runner
-  never ran, so finals iterate nothing. Recorded as a ledger minor
-  with a suggested hardening (§Residuals A, T2-1) — a future wiring
-  change that populates records before the claim could break the
-  invariant silently.
+- **`AlreadyRunning` context mapping (final fix wave).** On the
+  runner-`Err` path `SessionEndContext.result` is derived from the
+  error kind directly (`PersistFailed`/`ScheduleFailed → DataSent`,
+  both of which do fire finals — bytes were sent;
+  `AlreadyRunning → NothingDone`, so the finals gate suppresses hooks
+  by construction and no longer relies on the empty-record invariant).
+  The emitted session-finished payload is unchanged (`AlreadyRunning`
+  still serializes as `NoDataSent`, `data_sent=false`). Pinned by
+  `phase6b_session_end_context_already_running_maps_to_nothing_done_payload_unchanged`
+  (§Residuals A facet 5 closed).
 - **Session-end callback signature (`+ Sync`).** The hook parameter is
   `Option<&(dyn Fn(&SessionEndContext) + Sync)>`, not the brief's literal
   unsynchronized form: without `Sync` the session future is not `Send`
@@ -294,12 +303,16 @@ as finished for hook purposes, as in C#.
   Marker log recorded the **each** (02:43:29.72) and **all** (.76)
   invocations with the payload path as argv[1]. The template payload
   file exists with correct content, but **no marker line for it appears
-  in run 1's log** — recorded honestly as a marker-side loss: three
-  `cmd.exe` appenders overlapped at delay 0 (payload write precedes
-  spawn under the flight lock, and run 3 below recorded the template
-  line at delay 0, so this is not a systematic app skip; the `.bat`
-  append is the only witness for that one invocation and it is absent).
-  8 of 9 expected marker lines across the three runs account for this.
+  in run 1's log** — recorded honestly as an unresolved witness loss:
+  the payload was written correctly, but the spawn outcome for that
+  one invocation is unproven (no tracer evidence cited for it); the
+  loss did not reproduce in runs 2–3 (run 3 recorded the template line
+  at delay 0), so it is not a systematic app skip, and it is most
+  consistent with concurrent detached-child appenders (three
+  `cmd.exe` appenders overlapped at delay 0; payload write precedes
+  spawn under the flight lock). The `.bat` append is the only witness
+  for that one invocation and it is absent. 8 of 9 expected marker
+  lines across the three runs account for this.
 - **Run 2 (spacing).** Via IPC `update_settings`
   (`automation_delay_in_seconds: 2`), `reset_upload_status`, second
   `start_uploads` → `Failed` again. Marker invocations, consecutive:
@@ -388,8 +401,9 @@ and the 1422-port deviation are disclosed rather than smoothed over.
 Source: `progress.md` deferred-minor lines (Task 1 ×1 line, Task 2 ×1
 line), cross-checked line-by-line for this report. **2 ledger lines, 7
 facets**; the two Task 1 ride-along facets were **closed** by Task 2
-(review-ruling timing), the remaining **5 facets are open at
-`ec5808a`**. Task 3 closed none of them (documentation only).
+(review-ruling timing), facets 5–6 were **closed by the final fix
+wave**, and **3 facets remain open** (3, 4, 7). Task 3 closed none of
+them (documentation only).
 
 | # | Ledger item | Status at HEAD |
 |---|---|---|
@@ -397,8 +411,8 @@ facets**; the two Task 1 ride-along facets were **closed** by Task 2
 | 2 | T1: cleanup glob case-sensitive vs C# Windows-insensitive (harmless stale file) — **ride-along** | **Closed in Task 2** (`eq_ignore_ascii_case` prefix/suffix, multi-byte-safe; cleanup test extended with mixed/upper-case cases) |
 | 3 | T1: payload filename timestamp segment shape unpinned by test (correct by inspection; `%3f` millisecond shape) | Open — optional pin assertion |
 | 4 | T1: `fire_and_forget` error branches unpinned (thread-spawn failure trace path; `Err` traced in the thread — correct by inspection) | Open — branches are short and trace-only |
-| 5 | T2: `AlreadyRunning → NoDataSent` in `SessionEndContext` passes the `!= NothingDone` gate; suppression relies on the empty-record invariant under the command claim — future wiring risk (suggested: map `AlreadyRunning → NothingDone` in context derivation, payload unchanged) | Open — hardening suggested, behavior today correct by invariant (see §Documented deviations) |
-| 6 | T2: all-hook dedupe compares raw path strings vs C# `FileInfo.FullName` (relative/absolute spellings of the same exe could double-fire; picker paths normally absolute) | Open — align by absolutizing before compare if strict parity preferred |
+| 5 | T2: `AlreadyRunning → NoDataSent` in `SessionEndContext` passes the `!= NothingDone` gate; suppression relies on the empty-record invariant under the command claim — future wiring risk (suggested: map `AlreadyRunning → NothingDone` in context derivation, payload unchanged) | **Closed in final fix wave** — context derivation maps `AlreadyRunning → NothingDone` directly, emitted payload unchanged (`NoDataSent`); pinned by `phase6b_session_end_context_already_running_maps_to_nothing_done_payload_unchanged` |
+| 6 | T2: all-hook dedupe compares raw path strings vs C# `FileInfo.FullName` (relative/absolute spellings of the same exe could double-fire; picker paths normally absolute) | **Closed in final fix wave** — dedupe keys on the absolutized path (ordinal case-sensitive); pinned by `phase6b_final_all_hook_dedupes_relative_and_absolute_spellings` |
 | 7 | T2: negative hook assertions use a fixed 250 ms settle sleep (flake-theoretical) | Open (test-only) |
 
 For completeness, Phase 6b items that are **not** deferred minors: the
@@ -487,8 +501,9 @@ driving all three C# hook types — each per finished upload, template
 when the template's last Ready upload finishes, all at session end
 inside the claim, plus the abort-template final — with C# payload
 filenames, `templateName` presence rules, PascalCase statuses, and
-startup cleanup of leftover payloads. Pinned by 628 green Rust tests
-(601 lib; +29 over the 6a-report baseline, each named above), 166 green
+startup cleanup of leftover payloads. Pinned by 631 green Rust tests
+(604 lib; +32 over the 6a-report baseline, each named above, including
+3 final-fix-wave tests), 166 green
 draft assertions (untouched layer), a green frontend build (2245
 modules), and live Task 3 sessions in which the production spawner
 launched a temp marker script on every hook type, spacing held at
@@ -496,12 +511,16 @@ launched a temp marker script on every hook type, spacing held at
 deleted at restart. The stated limits are explicit: captured-record
 semantics deviate from C# live references in two documented ways, the
 template-abort and cross-template-dedupe paths are unit-evidenced
-rather than live-driven, one run-1 marker line at delay 0 was lost
-marker-side (payload correct, not reproduced in runs 2–3), the dev
+rather than live-driven, one run-1 marker line at delay 0 is an
+unresolved witness loss (payload written correctly, spawn outcome for
+that one invocation unproven with no tracer evidence cited, not
+reproduced in runs 2–3, most consistent with concurrent
+detached-child appenders), the dev
 frontend ran on port 1422 because 1420 was held by a pre-existing
 unrelated process, and the MSVC, screen-reader, .NET-harness,
 real-Google, and elevated-`powercfg` gates are exactly as open as
 Phase 6a left them. What remains is the post-upload-actions plan
 (fake-seam mandatory), the folder-watcher plan (dependency + resync
-decisions pending), 5 open Phase 6b triage facets (§Residuals A), and
+decisions pending), 3 open Phase 6b triage facets (§Residuals A;
+facets 5–6 closed by the final fix wave), and
 the inherited Phase 4/5a/6a CARRY ahead of the Phase 7β/8 gates.
