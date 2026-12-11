@@ -298,8 +298,14 @@ export default function App() {
     [],
   );
 
-  /** Re-fetch full state. */
-  const refresh = useCallback(async (): Promise<InitialState | null> => {
+  /**
+   * Re-fetch full state. The auto-set timer seed is applied only on
+   * the mount refresh (`applyAutoSetSeed`): after mount, the
+   * event-driven indicator updates are authoritative, and a
+   * post-action refresh must not overwrite a just-shown completion
+   * (e.g. a failed manual run) with the seed next-text + success.
+   */
+  const refresh = useCallback(async (applyAutoSetSeed = false): Promise<InitialState | null> => {
     try {
       const state = await api.getInitialState();
       setUploads(state.uploads);
@@ -309,11 +315,13 @@ export default function App() {
       setPlaylists(state.playlists);
       setAccounts(state.accounts);
       setSettings(state.settings);
-      // Seed the auto-set indicator from the Rust-derived timer view
-      // (covers scheduler events fired before we subscribed).
-      setAutoSettingPlaylists(state.auto_set_timer.running);
-      setAutoSettingPlaylistsMessage(state.auto_set_timer.message);
-      setAutoSettingPlaylistsSuccess(true);
+      if (applyAutoSetSeed) {
+        // Seed the auto-set indicator from the Rust-derived timer
+        // view (covers scheduler events fired before we subscribed).
+        setAutoSettingPlaylists(state.auto_set_timer.running);
+        setAutoSettingPlaylistsMessage(state.auto_set_timer.message);
+        setAutoSettingPlaylistsSuccess(true);
+      }
       return state;
     } catch (error) {
       pushError(`Could not load state. ${errorMessage(error)}`);
@@ -579,7 +587,7 @@ export default function App() {
     }
 
     async function boot() {
-      const state = await refresh();
+      const state = await refresh(true); // mount refresh applies the auto-set seed
       if (disposed || !state) return;
       if (state.load.backup_recovered_files.length > 0) {
         pushToast(

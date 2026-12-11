@@ -3139,6 +3139,15 @@ const AUTO_SET_RUNNING_MESSAGE: &str = "Auto setting playlists is running...";
 /// transcribed exactly.
 const AUTO_SET_DISABLED_MESSAGE: &str = "Autosetting playlists is disabled.";
 
+/// C# `TinyHelpers.QuotaExceededString` (TinyHelpers.cs:7),
+/// transcribed verbatim — including the "limitted" typo and the
+/// embedded newline + space.
+const AUTO_SET_QUOTA_PREAMBLE: &str = "VidUp's YouTube access is limited to a few requests per minute, try again in one minute.\n Also total requests per day are limitted, if the problem persists, API access may also be completely closed for today (API quota exceeded). Try again after midnight pacific time (UTC-8).";
+
+/// C# `TinyHelpers.AuthenticationErrorString` (TinyHelpers.cs:8),
+/// transcribed verbatim.
+const AUTO_SET_AUTH_PREAMBLE: &str = "Authentication denied. If the error is permanent, maybe try re-sign in under Settings->YouTube Account->Kebab Menu.";
+
 /// Wall-clock format for timer texts. Format choice: fixed
 /// `%Y-%m-%d %H:%M:%S` (C# interpolates `DateTime` with the current
 /// culture/DateTime.ToString(); the port fixes one culture-independent
@@ -3196,32 +3205,43 @@ pub fn derive_auto_set_timer(
 }
 
 /// Completion-event text: C# `StatusInformationToStringConverter.
-/// GetStatusInformationString(messages, true, false)` — one
-/// `{DateTime} {Message}` line per message (error lines also carry
-/// ` ({code})`), trailing line break trimmed.
+/// GetStatusInformationString(messages, true, false)` — the
+/// quota/auth preamble lines first (converter :22-30: quota line
+/// when any message `IsQuotaError`, then the auth line when any
+/// message `IsAuthenticationApiResponseError`; both lines when both
+/// apply, quota first), then one `{DateTime} {Message}` line per
+/// message (error lines also carry ` ({code})`), trailing line
+/// break trimmed.
 fn join_auto_set_messages(
     messages: &[crate::domain::status_information::StatusInformation],
 ) -> String {
-    messages
+    let mut lines: Vec<String> = Vec::new();
+    if messages.iter().any(|message| message.is_quota_error()) {
+        lines.push(AUTO_SET_QUOTA_PREAMBLE.to_string());
+    }
+    if messages
         .iter()
-        .map(|message| {
-            if message.code.starts_with('E') {
-                format!(
-                    "{} {} ({})",
-                    format_auto_set_time(message.date_time),
-                    message.message,
-                    message.code
-                )
-            } else {
-                format!(
-                    "{} {}",
-                    format_auto_set_time(message.date_time),
-                    message.message
-                )
-            }
-        })
-        .collect::<Vec<String>>()
-        .join("\n")
+        .any(|message| message.is_authentication_api_response_error())
+    {
+        lines.push(AUTO_SET_AUTH_PREAMBLE.to_string());
+    }
+    lines.extend(messages.iter().map(|message| {
+        if message.code.starts_with('E') {
+            format!(
+                "{} {} ({})",
+                format_auto_set_time(message.date_time),
+                message.message,
+                message.code
+            )
+        } else {
+            format!(
+                "{} {}",
+                format_auto_set_time(message.date_time),
+                message.message
+            )
+        }
+    }));
+    lines.join("\n")
 }
 
 /// RAII claim for one `run_auto_set_playlists` execution (C#
@@ -3311,6 +3331,19 @@ pub async fn run_auto_set_playlists_with_endpoints(
         running: true,
         message: AUTO_SET_RUNNING_MESSAGE.to_string(),
     });
+    // Every post-claim `Err` return (all serialize failures below)
+    // must end in a terminal failure completion so neither the manual
+    // nor the scheduler path leaves the indicator stuck at "running";
+    // claim failure above stays silent (no event). The closure emits
+    // exactly once per failing call and returns the error unchanged.
+    let fail_completion = |error: String| -> String {
+        emit(AutoSettingPlaylistsChangedView {
+            success: false,
+            running: false,
+            message: error.clone(),
+        });
+        error
+    };
     let cancel = tokio_util::sync::CancellationToken::new();
     let now = now_wall_clock();
 
@@ -3511,7 +3544,7 @@ pub async fn run_auto_set_playlists_with_endpoints(
                         }
                     });
                 }
-                serialize_playlist_list(state)?;
+                serialize_playlist_list(state).map_err(|error| fail_completion(error))?;
                 removed_playlist_count += removed_playlists.len();
             }
             if original_playlist_count != working.len() {
@@ -3533,7 +3566,7 @@ pub async fn run_auto_set_playlists_with_endpoints(
                     "INF0015",
                     "All playlists with videos to add were removed on Youtube.".to_string(),
                 );
-                serialize_all_uploads(state)?;
+                serialize_all_uploads(state).map_err(|error| fail_completion(error))?;
                 continue;
             }
 
@@ -3598,7 +3631,7 @@ pub async fn run_auto_set_playlists_with_endpoints(
                     "INF0014",
                     "All videos to add to playlists were already in playlist.".to_string(),
                 );
-                serialize_all_uploads(state)?;
+                serialize_all_uploads(state).map_err(|error| fail_completion(error))?;
                 continue;
             }
 
@@ -3633,7 +3666,7 @@ pub async fn run_auto_set_playlists_with_endpoints(
                         "ERR0003",
                         format!("Could not check if videos are public:\n{}", detail.message),
                     );
-                    serialize_all_uploads(state)?;
+                    serialize_all_uploads(state).map_err(|error| fail_completion(error))?;
                     continue;
                 }
                 Ok(outcome) if outcome.status_information.is_some() => {
@@ -3644,7 +3677,7 @@ pub async fn run_auto_set_playlists_with_endpoints(
                         "ERR0003",
                         format!("Could not check if videos are public:\n{}", detail.message),
                     );
-                    serialize_all_uploads(state)?;
+                    serialize_all_uploads(state).map_err(|error| fail_completion(error))?;
                     continue;
                 }
                 Ok(outcome) => outcome.is_public_by_video_id,
@@ -3695,7 +3728,7 @@ pub async fn run_auto_set_playlists_with_endpoints(
                     "INF0013",
                     "All videos to add to playlists were removed on Youtube.".to_string(),
                 );
-                serialize_all_uploads(state)?;
+                serialize_all_uploads(state).map_err(|error| fail_completion(error))?;
                 continue;
             }
 
@@ -3716,7 +3749,7 @@ pub async fn run_auto_set_playlists_with_endpoints(
                     "INF0011",
                     "All videos without playlist are still private.".to_string(),
                 );
-                serialize_all_uploads(state)?;
+                serialize_all_uploads(state).map_err(|error| fail_completion(error))?;
                 continue;
             }
 
@@ -3828,7 +3861,7 @@ pub async fn run_auto_set_playlists_with_endpoints(
                     ),
                 );
             }
-            serialize_all_uploads(state)?;
+            serialize_all_uploads(state).map_err(|error| fail_completion(error))?;
         }
     }
 
@@ -3842,7 +3875,7 @@ pub async fn run_auto_set_playlists_with_endpoints(
     state
         .store
         .serialize_settings()
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| fail_completion(error.to_string()))?;
     if settings_snapshot.auto_set_playlists {
         let next = next_auto_set_run_at(finished_at, finished_at, true)
             .unwrap_or(finished_at);
@@ -3933,7 +3966,13 @@ fn duration_until_auto_set(next: NaiveDateTime, now: NaiveDateTime) -> std::time
 /// disabled state once per entry, wait for a wakeup; enabled: compute
 /// the next run via `next_auto_set_run_at` (a pre-stamp failure arms
 /// attempt-end + 12h instead, without stamping), announce it only
-/// when the armed time changes, then sleep interruptibly. A due run
+/// when the armed time changes, then sleep interruptibly. After the
+/// scheduler's OWN run (Ok or pre-stamp Err) the recomputed next time
+/// is recorded silently: the run's completion event — which already
+/// carries INF0018 on the Ok path, or the failure text on the Err
+/// path — stays the last word (C# publishes the completion last,
+/// PlaylistRibbonViewModel.cs:558; the standalone next publish is
+/// arming-only: startup with a future next, toggle-on). A due run
 /// that loses the claim to a manual run waits for that run's
 /// completion signal (guard drop in `AutoSetRunGuard`) and recomputes
 /// from the new stamp — never a tight refire loop. `auto_set_cancel`
@@ -3973,6 +4012,13 @@ async fn run_auto_set_playlist_scheduler_with_endpoints(
     let cancel = state.auto_set_cancel.clone();
     let mut disabled_announced = false;
     let mut last_emitted_next: Option<NaiveDateTime> = None;
+    // Set after the scheduler's own run (Ok or pre-stamp Err): the
+    // next loop iteration records the recomputed next time in
+    // `last_emitted_next` WITHOUT emitting, so the run's completion
+    // remains the last event (final fix wave). Cleared on the
+    // disabled arm, on the unreachable no-next arm, and at every due
+    // fire, so it can never suppress a later legitimate arm announce.
+    let mut suppress_next_announce = false;
     let mut retry_at: Option<NaiveDateTime> = None;
 
     while !cancel.is_cancelled() {
@@ -3989,6 +4035,7 @@ async fn run_auto_set_playlist_scheduler_with_endpoints(
         if !settings.auto_set_playlists {
             retry_at = None;
             last_emitted_next = None;
+            suppress_next_announce = false;
             if !disabled_announced {
                 disabled_announced = true;
                 emit(AutoSettingPlaylistsChangedView {
@@ -4017,6 +4064,7 @@ async fn run_auto_set_playlist_scheduler_with_endpoints(
             (None, None) => None,
         };
         let Some(next) = next else {
+            suppress_next_announce = false;
             // Unreachable while enabled (stamp_next is always Some);
             // wait rather than spin if that ever changes.
             tokio::select! {
@@ -4027,7 +4075,14 @@ async fn run_auto_set_playlist_scheduler_with_endpoints(
         };
 
         if next > now {
-            if last_emitted_next != Some(next) {
+            if suppress_next_announce {
+                // The scheduler's own run just completed and its
+                // completion already announced this next time (or the
+                // failure): record it silently so the completion
+                // stays the last word.
+                suppress_next_announce = false;
+                last_emitted_next = Some(next);
+            } else if last_emitted_next != Some(next) {
                 last_emitted_next = Some(next);
                 emit(AutoSettingPlaylistsChangedView {
                     success: true,
@@ -4047,6 +4102,7 @@ async fn run_auto_set_playlist_scheduler_with_endpoints(
         // Due (next <= now): fire on the production endpoints.
         retry_at = None;
         last_emitted_next = None;
+        suppress_next_announce = false;
         let outcome = run_auto_set_playlists_with_endpoints(
             &state,
             playlist_items_endpoint,
@@ -4058,7 +4114,10 @@ async fn run_auto_set_playlist_scheduler_with_endpoints(
         match outcome {
             Ok(_) => {
                 // Stamp advanced; the loop recomputes the next time
-                // and announces it once.
+                // and records it silently — the completion event just
+                // emitted already carries INF0018 naming that time,
+                // and must remain the last word.
+                suppress_next_announce = true;
             }
             Err(error) if error.starts_with(ALREADY_RUNNING_ERROR_PREFIX) => {
                 // A manual run holds the claim: wait for its
@@ -4081,14 +4140,17 @@ async fn run_auto_set_playlist_scheduler_with_endpoints(
                 // Pre-stamp failure (e.g. settings serialize): re-arm
                 // at attempt-end + 12h WITHOUT stamping (documented
                 // deviation from C# no-rearm-on-throw, design §4.3).
-                // Still interruptible via notify/cancel above.
+                // Still interruptible via notify/cancel above. The
+                // runner's failure completion stays the last word:
+                // record the retry next time silently on the next
+                // iteration instead of announcing over it.
                 let attempt_end = now_wall_clock();
                 retry_at = Some(
                     attempt_end
                         .checked_add_signed(auto_set_interval())
                         .unwrap_or(attempt_end),
                 );
-                last_emitted_next = None;
+                suppress_next_announce = true;
             }
         }
     }
@@ -5749,6 +5811,375 @@ mod tests {
             .await
             .expect("scheduler exits on cancel")
             .unwrap();
+    }
+
+    // --- Final fix wave: completion remains the last word, converter
+    // preamble, pre-stamp failure completion ---
+
+    #[test]
+    fn p6a_join_auto_set_messages_prepends_quota_preamble() {
+        use crate::domain::enums::StatusInformationType;
+        let quota = crate::domain::status_information::StatusInformation {
+            date_time: p6a_now(),
+            code: "ERR0004".to_string(),
+            message: "Could not add public videos to playlists:\nquota".to_string(),
+            status_information_type: StatusInformationType::QuotaError
+                | StatusInformationType::Other,
+        };
+        let joined = join_auto_set_messages(&[quota]);
+        let expected_preamble = "VidUp's YouTube access is limited to a few requests per minute, try again in one minute.\n Also total requests per day are limitted, if the problem persists, API access may also be completely closed for today (API quota exceeded). Try again after midnight pacific time (UTC-8).";
+        assert!(
+            joined.starts_with(expected_preamble),
+            "completion must start with the verbatim quota preamble: {joined}"
+        );
+        assert!(joined.contains("Could not add public videos to playlists:"));
+        // Both flags: quota line first, then the auth line (converter
+        // order, StatusInformationToStringConverter.cs:22-30).
+        let both = crate::domain::status_information::StatusInformation {
+            status_information_type: StatusInformationType::QuotaError
+                | StatusInformationType::AuthenticationApiResponseError
+                | StatusInformationType::Other,
+            ..crate::domain::status_information::StatusInformation {
+                date_time: p6a_now(),
+                code: "ERR0004".to_string(),
+                message: "both".to_string(),
+                status_information_type: StatusInformationType::Other,
+            }
+        };
+        let joined = join_auto_set_messages(&[both]);
+        assert!(
+            joined.starts_with(expected_preamble),
+            "quota line must come first when both flags apply: {joined}"
+        );
+        assert!(
+            joined.contains(
+                "\nAuthentication denied. If the error is permanent, maybe try re-sign in under Settings->YouTube Account->Kebab Menu.\n"
+            ),
+            "auth line must follow the quota line when both flags apply: {joined}"
+        );
+    }
+
+    #[test]
+    fn p6a_join_auto_set_messages_prepends_auth_preamble_only() {
+        use crate::domain::enums::StatusInformationType;
+        let auth = crate::domain::status_information::StatusInformation {
+            date_time: p6a_now(),
+            code: "ERR0003".to_string(),
+            message: "auth failed".to_string(),
+            status_information_type: StatusInformationType::AuthenticationApiResponseError
+                | StatusInformationType::Other,
+        };
+        let joined = join_auto_set_messages(&[auth]);
+        let expected_preamble = "Authentication denied. If the error is permanent, maybe try re-sign in under Settings->YouTube Account->Kebab Menu.";
+        assert!(
+            joined.starts_with(expected_preamble),
+            "completion must start with the verbatim auth preamble: {joined}"
+        );
+        assert!(!joined.contains("limitted"), "{joined}");
+    }
+
+    #[test]
+    fn p6a_join_auto_set_messages_without_flags_is_unchanged() {
+        let messages = vec![
+            auto_set_message(p6a_now(), "INF0002", "Starting autosetting playlists."),
+            auto_set_message(p6a_now(), "INF0016", "No videos to add to playlists."),
+        ];
+        assert_eq!(
+            join_auto_set_messages(&messages),
+            "2026-12-11 08:00:00 Starting autosetting playlists.\n\
+             2026-12-11 08:00:00 No videos to add to playlists."
+        );
+        assert_eq!(join_auto_set_messages(&[]), "");
+    }
+
+    /// Polls until a non-running scheduler event appears, then waits a
+    /// settle window so an erroneous standalone "next" event (emitted
+    /// immediately after the run on the pre-fix scheduler) would land
+    /// before the caller snapshots the event list.
+    async fn p6a_wait_for_scheduler_terminal(
+        events: &Arc<std::sync::Mutex<Vec<AutoSettingPlaylistsChangedView>>>,
+    ) -> Vec<AutoSettingPlaylistsChangedView> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if events.lock().unwrap().iter().any(|view| !view.running) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "scheduler never emitted a terminal event: {:?}",
+                events.lock().unwrap()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        events.lock().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn p6a_scheduler_own_run_completion_remains_last_event() {
+        // Final-fix-wave pin: after a scheduler-triggered run the
+        // completion event (which already carries INF0018) must remain
+        // the last word — the scheduler must record the recomputed
+        // next time silently instead of replacing the completion with
+        // a standalone success=true "Next auto set playlists: …".
+        let tmp = tempfile::tempdir().unwrap();
+        let state = Arc::new(test_state(tmp.path()));
+        let mut settings = state.store.settings_snapshot();
+        settings.auto_set_playlists = true;
+        settings.last_auto_add_to_playlist =
+            now_wall_clock() - chrono::Duration::hours(13);
+        state.store.set_settings(settings);
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = events.clone();
+        let emit = move |view: AutoSettingPlaylistsChangedView| {
+            recorded.lock().unwrap().push(view);
+        };
+        let scheduler_state = state.clone();
+        let handle = tokio::spawn(async move {
+            run_auto_set_playlist_scheduler_with_endpoints(
+                scheduler_state,
+                "http://127.0.0.1:1/playlistItems",
+                "http://127.0.0.1:1/videos",
+                "http://127.0.0.1:1/playlistItems",
+                &emit,
+                None,
+            )
+            .await;
+        });
+
+        let snapshot = p6a_wait_for_scheduler_terminal(&events).await;
+        state.auto_set_cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("scheduler exits on cancel")
+            .unwrap();
+
+        assert_eq!(snapshot.len(), 2, "{snapshot:?}");
+        assert!(snapshot[0].running && snapshot[0].success, "{snapshot:?}");
+        let completion = snapshot.last().unwrap();
+        assert!(!completion.running && completion.success, "{snapshot:?}");
+        assert!(
+            completion.message.contains("No videos to add to playlists."),
+            "{}",
+            completion.message
+        );
+        assert!(
+            completion.message.contains("Next auto set playlists:"),
+            "INF0018 must be inside the completion: {}",
+            completion.message
+        );
+    }
+
+    #[tokio::test]
+    async fn p6a_scheduler_own_failed_run_completion_remains_last_event() {
+        // Same pin for a scheduler-own run whose completion carries
+        // success=false (playlist gone on YouTube): the standalone
+        // next announce must not overwrite it with success=true.
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut owned_state = test_state(tmp.path());
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "ya29.query-token",
+                "expires_in": 3600,
+                "token_type": "Bearer"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/playlistItems"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("gone"))
+            .mount(&server)
+            .await;
+        owned_state.token_service = Arc::new(crate::youtube::TokenService::with_token_endpoint(
+            format!("{}/token", server.uri()),
+        ));
+
+        let account = Uuid::parse_str(ACCT).unwrap();
+        let upload_guid = Uuid::parse_str("11111111-0000-4000-8000-000000000007").unwrap();
+        let graph = ContentGraph {
+            accounts: vec![task8_account(ACCT, "Main")],
+            playlists: vec![Playlist {
+                playlist_id: "PL-GONE".to_string(),
+                title: "Gone Playlist".to_string(),
+                created: stamp(),
+                last_modified: stamp(),
+                not_exists_on_youtube: false,
+                youtube_account_id: account,
+            }],
+            templates: vec![task8_template(
+                T1,
+                account,
+                Some("PL-GONE"),
+                true,
+                vec![upload_guid],
+            )],
+            uploads_all: vec![task8_upload(
+                &upload_guid.to_string(),
+                account,
+                Some(Uuid::parse_str(T1).unwrap()),
+                UplStatus::Finished,
+                Some("vid-x"),
+                None,
+            )],
+            upload_list_order: vec![upload_guid],
+        };
+        owned_state.store.replace_graph(graph);
+        let mut settings = owned_state.store.settings_snapshot();
+        settings.auto_set_playlists = true;
+        settings.last_auto_add_to_playlist =
+            now_wall_clock() - chrono::Duration::hours(13);
+        owned_state.store.set_settings(settings);
+        let state = Arc::new(owned_state);
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = events.clone();
+        let emit = move |view: AutoSettingPlaylistsChangedView| {
+            recorded.lock().unwrap().push(view);
+        };
+        let playlist_items = format!("{}/playlistItems", server.uri());
+        let videos = format!("{}/videos", server.uri());
+        let scheduler_state = state.clone();
+        let handle = tokio::spawn(async move {
+            run_auto_set_playlist_scheduler_with_endpoints(
+                scheduler_state,
+                &playlist_items,
+                &videos,
+                &playlist_items,
+                &emit,
+                None,
+            )
+            .await;
+        });
+
+        // Wait until the failed (success=false) completion shows.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let ready = events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|view| !view.running && !view.success);
+            if ready {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "scheduler never emitted the failed completion: {:?}",
+                events.lock().unwrap()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let snapshot = events.lock().unwrap().clone();
+        state.auto_set_cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("scheduler exits on cancel")
+            .unwrap();
+
+        assert_eq!(snapshot.len(), 2, "{snapshot:?}");
+        assert!(snapshot[0].running && snapshot[0].success, "{snapshot:?}");
+        let completion = snapshot.last().unwrap();
+        assert!(!completion.running && !completion.success, "{snapshot:?}");
+        assert!(
+            completion
+                .message
+                .contains("All playlists with videos to add were removed on Youtube."),
+            "{}",
+            completion.message
+        );
+        assert!(
+            completion.message.contains("Next auto set playlists:"),
+            "INF0018 must be inside the completion: {}",
+            completion.message
+        );
+    }
+
+    #[tokio::test]
+    async fn p6a_run_serialize_failure_emits_failure_completion_exactly_once() {
+        // Failure injection without a new seam: a directory at the
+        // atomic writer's tmp path (`settings.json.tmp`) makes the
+        // final `serialize_settings` fail. The shared runner must end
+        // in exactly one terminal failure completion (success=false,
+        // running=false, message = the error) so the manual indicator
+        // cannot stick at "running".
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("settings.json.tmp")).unwrap();
+        let state = test_state(tmp.path());
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = events.clone();
+        let result = run_auto_set_playlists_with_endpoints(
+            &state,
+            "http://127.0.0.1:1/playlistItems",
+            "http://127.0.0.1:1/videos",
+            "http://127.0.0.1:1/playlistItems",
+            &move |view: AutoSettingPlaylistsChangedView| recorded.lock().unwrap().push(view),
+        )
+        .await;
+        let error = result.unwrap_err();
+        assert!(!error.is_empty());
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(events[0].running && events[0].success, "{events:?}");
+        assert!(!events[1].running && !events[1].success, "{events:?}");
+        assert_eq!(events[1].message, error, "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn p6a_scheduler_own_failure_completion_remains_last_event() {
+        // Scheduler-own pre-stamp failure path: the runner's failure
+        // completion is the last word; the retry re-arm must be
+        // recorded silently, not announced over it.
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("settings.json.tmp")).unwrap();
+        let state = Arc::new(test_state(tmp.path()));
+        let mut settings = state.store.settings_snapshot();
+        settings.auto_set_playlists = true;
+        settings.last_auto_add_to_playlist =
+            now_wall_clock() - chrono::Duration::hours(13);
+        state.store.set_settings(settings);
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = events.clone();
+        let emit = move |view: AutoSettingPlaylistsChangedView| {
+            recorded.lock().unwrap().push(view);
+        };
+        let scheduler_state = state.clone();
+        let handle = tokio::spawn(async move {
+            run_auto_set_playlist_scheduler_with_endpoints(
+                scheduler_state,
+                "http://127.0.0.1:1/playlistItems",
+                "http://127.0.0.1:1/videos",
+                "http://127.0.0.1:1/playlistItems",
+                &emit,
+                None,
+            )
+            .await;
+        });
+
+        let snapshot = p6a_wait_for_scheduler_terminal(&events).await;
+        state.auto_set_cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("scheduler exits on cancel")
+            .unwrap();
+
+        assert_eq!(snapshot.len(), 2, "{snapshot:?}");
+        assert!(snapshot[0].running && snapshot[0].success, "{snapshot:?}");
+        let completion = snapshot.last().unwrap();
+        assert!(!completion.running && !completion.success, "{snapshot:?}");
+        assert!(!completion.message.is_empty(), "{snapshot:?}");
+        assert!(
+            !completion.message.starts_with("Next auto set playlists:"),
+            "failure completion must not be replaced by a next announce: {}",
+            completion.message
+        );
     }
 
     #[test]
