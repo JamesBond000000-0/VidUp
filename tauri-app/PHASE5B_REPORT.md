@@ -32,7 +32,8 @@ explicitly.
   `INEFFECTIVE_DYNAMIC_IMPORT` warning for plugin-dialog). See “Fresh
   verification run”. The 580 total matches the Task 2 completion state;
   Tasks 3–4 changed no Rust. No delta against the expected floors (580 /
-  166) — nothing to reconcile.
+  166) — the +1 lib-test baseline delta against Phase 5a is fully
+  attributed below (544 + 1 + 8 = 553; see the reconciliation note).
 - Editor outcomes: the detailed PublishAtSchedule editor is **complete** or
   **complete-with-documented-deviation** for every frequency section per the
   table in “Per-frequency completion”; none is partial as implementation.
@@ -99,19 +100,16 @@ Reconciliation: 544 lib at the Phase 5a report → 553 lib now = +9 (8 new
 completion result (580) recorded in `task-2-report.md` and the ledger
 (⚠️-adjudicated).
 
-> **Note on the +9 vs +8 arithmetic (stated, not hidden):** the Task 2
-> report records “553 passed (545 pre-existing + 8 new)”. The Phase 5a
-> report’s lib count was 544. 544 + 8 = 552 ≠ 553; the Task 2 report’s own
-> baseline (545) differs from the Phase 5a report’s 544 by one test whose
-> origin is **not identifiable from the records available to this report**
-> (no intervening Rust commit between `c716062` and Phase 5b Task 2 other
-> than the docs commit `1d706f7` and the Phase-5a-final fix wave `70580b5`
-> “propagate schedule overview errors and final-review report fixes” — the
-> likely source, but not verified name-by-name here). This is a one-test
-> baseline discrepancy between two prior reports, disclosed rather than
-> silently absorbed; it does not affect the fresh 580 total, which was
-> measured directly. The 8 new Phase 5b test names are grep-verified in
-> “Per-frequency completion”.
+> **Note on the +9 vs +8 arithmetic (attributed):** the Task 2 report
+> records “553 passed (545 pre-existing + 8 new)”. The Phase 5a report’s
+> lib count was 544. The +1 is `70580b5` (Phase-5a-final fix wave
+> “propagate schedule overview errors and final-review report fixes”),
+> committed after the Phase 5a fresh run recorded 544: it added exactly
+> one test,
+> `schedule_overview_invalid_schedule_mid_walk_returns_error_not_partial`
+> (`commands.rs:7838`). Hence 544 + 1 (`70580b5`) + 8 (Task 2) = 553,
+> and the Task 2 baseline 545 = 544 + 1. The 8 new Phase 5b test names
+> are grep-verified in “Per-frequency completion”.
 
 Frontend (from repo root): the draft assertions script
 (`node --experimental-strip-types tauri-app/scripts/schedule-draft-assertions.mjs`)
@@ -135,7 +133,7 @@ Commit SHAs below were verified against `git log` for this report
 
 | Task | Commit(s) | Deliverable | Full-suite count at completion (task report) |
 |---|---|---|---|
-| 1 | `23a7dd7`, fix `34236f9` | TS draft conversion/validation layer in `logic.ts` (clone/default/reset/apply/enablement/validate, quarter lists) + `types.ts` slot-record tightening + golden assertions script | no Rust change (571); 166 assertions; npm build green (2243 modules) |
+| 1 | `23a7dd7`, fix `34236f9` | TS draft conversion/validation layer in `logic.ts` (clone/default/reset/apply/enablement/validate, quarter lists) + `types.ts` slot-record tightening + golden assertions script | no Rust change (572); 166 assertions; npm build green (2243 modules) |
 | 2 | `29813e4` | `Schedule::validate_structure` in `domain/schedule.rs` + pre-mutation wiring in `update_template_impl`; 6 domain + 2 command tests | 553 lib + 18 + 9 = 580; no frontend change |
 | 3 | `1be36fb` | `ScheduleEditorDialog.tsx` + `ScheduleEditorControls.tsx` + styles + `monthlyRelativeSlotsOf` read helper in `logic.ts` (unmounted until Task 4) | no Rust change (580); 166 assertions re-run; npm build green (2243 modules) |
 | 4 | `a80f63a` | Wiring into `TemplateScreen.tsx`: placeholder removed, shadow-sourced draft, awaitable `commitSchedule`, dialog-only error path + shadow rollback, pending guard in dialog | no Rust change (580); 166 assertions; npm build green (2245 modules) |

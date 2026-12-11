@@ -320,6 +320,7 @@ export function ScheduleEditorDialog({ open, schedule, now, onAccept, onCancel }
     // the touch-only 24h rule starts fresh (C# Reset also reinitializes all views).
     setTouchedSpecific(false);
     setApplyErrors({});
+    setSaveError(null);
     setSelectedDateDay(1);
     setRelativePosition(next.monthlyMonthRelativeBasedCombinations[0]?.dayPosition ?? "First");
     setRelativeWeekday(next.monthlyMonthRelativeBasedCombinations[0]?.dayOfWeek ?? "Monday");
@@ -600,8 +601,11 @@ export function ScheduleEditorDialog({ open, schedule, now, onAccept, onCancel }
       (combination) => combination.dayPosition === relativePosition && combination.dayOfWeek === relativeWeekday,
     );
     const relativeActive = currentCombinationIndex >= 0;
-    const relativeToggleId = fid("monthly-relative-active");
-    const dateToggleId = fid("monthly-date-active");
+    // Per-selection error keys (same scheme as the slot keys below): a
+    // snap-back error for one day/combination must not surface under the
+    // toggle once a different day/combination is selected.
+    const relativeToggleId = fid(`monthly-relative-${relativePosition}-${relativeWeekday}-active`);
+    const dateToggleId = fid(`monthly-date-${selectedDateDay}-active`);
     const modeId = fid("monthly-mode");
     const dateDayId = fid("monthly-date-day");
     const positionId = fid("monthly-relative-position");
