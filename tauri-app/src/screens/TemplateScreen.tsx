@@ -4,6 +4,7 @@ import { Pencil } from "lucide-react";
 import * as api from "../api";
 import { CharCounter } from "../components/CharCounter";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { CopyTemplateDialog } from "../components/CopyTemplateDialog";
 import { KebabMenu } from "../components/KebabMenu";
 import { PathField } from "../components/PathField";
 import {
@@ -374,6 +375,7 @@ export function TemplateScreen(props: {
 
   // --- kebab actions ---
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [copyOpen, setCopyOpen] = useState(false);
   const [schedulePlaceholderOpen, setSchedulePlaceholderOpen] = useState(false);
   const [finishedPlaceholderOpen, setFinishedPlaceholderOpen] = useState(false);
   const [pendingAccount, setPendingAccount] = useState<Uuid | null>(null);
@@ -386,17 +388,7 @@ export function TemplateScreen(props: {
           setFinishedPlaceholderOpen(true);
           break;
         case "copy":
-          enqueue(async () => {
-            try {
-              const copy = await api.copyTemplate(template.guid);
-              // App appends via replace-or-append helper below.
-              onReplaceTemplate(copy);
-              onSelectGuid(copy.guid);
-              onInfo(`Copied template “${template.name}”.`);
-            } catch (error) {
-              onError(`Could not copy template. ${errorMessage(error)}`);
-            }
-          });
+          setCopyOpen(true);
           break;
         case "remove-playlist":
           patchTemplate({ playlist_id: null });
@@ -417,7 +409,7 @@ export function TemplateScreen(props: {
           break;
       }
     },
-    [enqueue, onError, onInfo, onReplaceTemplate, onSelectGuid, patchTemplate, template],
+    [patchTemplate, template],
   );
 
   const confirmDelete = useCallback(() => {
@@ -433,6 +425,27 @@ export function TemplateScreen(props: {
       })
       .catch((error: unknown) => onError(`Could not delete template. ${errorMessage(error)}`));
   }, [onError, onInfo, onRemoveTemplate, template]);
+
+  const confirmCopy = useCallback(
+    (name: string) => {
+      setCopyOpen(false);
+      if (!template) return;
+      const guid = template.guid;
+      enqueue(async () => {
+        try {
+          const copy = await api.copyTemplate(guid, name);
+          // App upserts the returned DTO (replace-or-append), then the
+          // selection follows the new template.
+          onReplaceTemplate(copy);
+          onSelectGuid(copy.guid);
+          onInfo(`Copied template “${copy.name}”.`);
+        } catch (error) {
+          onError(`Could not copy template. ${errorMessage(error)}`);
+        }
+      });
+    },
+    [enqueue, onError, onInfo, onReplaceTemplate, onSelectGuid, template],
+  );
 
   const confirmAccountChange = useCallback(() => {
     const target = pendingAccount;
@@ -1134,6 +1147,12 @@ export function TemplateScreen(props: {
           </fieldset>
         </div>
       )}
+      <CopyTemplateDialog
+        open={copyOpen}
+        initialName={template ? `Copy of ${template.name}` : ""}
+        onConfirm={confirmCopy}
+        onCancel={() => setCopyOpen(false)}
+      />
       <ConfirmDialog
         open={confirmDeleteOpen}
         title={`Delete template “${template?.name ?? ""}”?`}

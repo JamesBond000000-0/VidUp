@@ -2220,14 +2220,30 @@ pub fn update_template(
     update_template_impl(state.inner(), guid, patch)
 }
 
-pub fn copy_template_impl(state: &AppState, guid: uuid::Uuid) -> Result<TemplateView, String> {
+pub fn copy_template_impl(
+    state: &AppState,
+    guid: uuid::Uuid,
+    name: Option<String>,
+) -> Result<TemplateView, String> {
     let now = now_wall_clock();
     let original = {
         let graph = state.store.graph_snapshot();
         let template_pos = template_index(&graph, guid)?;
         graph.templates[template_pos].clone()
     };
-    let name = format!("Copy of {}", original.name);
+    // C# `CopyTemplateViewModel`: the dialog name wins; the default
+    // `Copy of …` naming stays for callers that omit it. Same rule as
+    // `create_template` (trimmed emptiness is rejected, the value is
+    // stored as given).
+    let name = match name {
+        Some(name) => {
+            if name.trim().is_empty() {
+                return Err("Template name must not be null or empty.".to_string());
+            }
+            name
+        }
+        None => format!("Copy of {}", original.name),
+    };
     let template_image_dir = state.store.paths().dir.join("TemplateImages");
     let source_image_path = original.image_file_path.clone();
     let image_file_path =
@@ -2288,8 +2304,9 @@ pub fn copy_template_impl(state: &AppState, guid: uuid::Uuid) -> Result<Template
 pub fn copy_template(
     state: tauri::State<AppState>,
     guid: uuid::Uuid,
+    name: Option<String>,
 ) -> Result<TemplateView, String> {
-    copy_template_impl(state.inner(), guid)
+    copy_template_impl(state.inner(), guid, name)
 }
 
 pub fn delete_template_impl(state: &AppState, guid: uuid::Uuid) -> Result<(), String> {
@@ -5881,7 +5898,7 @@ mod task3_tests {
         )
         .unwrap();
         assert_eq!(updated.title.as_deref(), Some("Title"));
-        let copied = copy_template_impl(&state, guid).unwrap();
+        let copied = copy_template_impl(&state, guid, None).unwrap();
         assert_eq!(copied.name, "Copy of New");
         assert_eq!(copied.title.as_deref(), Some("Title"));
         assert_ne!(copied.guid, guid);
@@ -5928,6 +5945,90 @@ mod task3_tests {
 
         delete_template_impl(&state, guid).unwrap();
         assert!(state.store.graph_snapshot().template_by_id(&guid).is_none());
+    }
+
+    #[test]
+    fn copy_template_name_parameter_defaults_applies_and_rejects_blank() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let mut original = template(TEMPLATE_ID, None);
+        original.name = "Original".to_string();
+        replace_graph(&state, vec![original], Vec::new());
+
+        // (a) No name: the C# default naming is kept.
+        let default_copy = copy_template_impl(&state, TEMPLATE_ID, None).unwrap();
+        assert_eq!(default_copy.name, "Copy of Original");
+
+        // (b) A given name is used.
+        let named_copy =
+            copy_template_impl(&state, TEMPLATE_ID, Some("Renamed".to_string())).unwrap();
+        assert_eq!(named_copy.name, "Renamed");
+
+        // (c) Whitespace-only names fail and leave the graph untouched.
+        let template_count = state.store.graph_snapshot().templates.len();
+        let error = copy_template_impl(&state, TEMPLATE_ID, Some(" \t ".to_string())).unwrap_err();
+        assert_eq!(error, "Template name must not be null or empty.");
+        assert_eq!(state.store.graph_snapshot().templates.len(), template_count);
+
+        // (d) Duplicate names are allowed (C# has no uniqueness constraint).
+        let duplicate_copy =
+            copy_template_impl(&state, TEMPLATE_ID, Some("Original".to_string())).unwrap();
+        assert_eq!(duplicate_copy.name, "Original");
+        let graph = state.store.graph_snapshot();
+        assert_eq!(
+            graph.templates.iter().filter(|t| t.name == "Original").count(),
+            2
+        );
+    }
+
+    #[test]
+    fn copy_template_clones_schedule_automation_and_copies_banner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let state = test_state(&data);
+        let source_dir = tmp.path().join("source");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        let source_image = source_dir.join("image1.png");
+        std::fs::write(&source_image, b"image").unwrap();
+
+        let mut original = template(TEMPLATE_ID, None);
+        original.image_file_path = Some(source_image.to_string_lossy().into_owned());
+        original.is_default = true;
+        original.upload_ids = vec![Uuid::from_u128(9)];
+        original.use_publish_at_schedule = true;
+        original.publish_at_schedule = Some(Schedule::new(now()));
+        original.enable_automation = true;
+        original.automation_settings = Some(crate::domain::automation_settings::AutomationSettings {
+            file_filter: Some("*.mkv".to_string()),
+            ..Default::default()
+        });
+        replace_graph(&state, vec![original.clone()], Vec::new());
+
+        let copied = copy_template_impl(&state, TEMPLATE_ID, None).unwrap();
+        assert!(!copied.is_default, "a copy is never the default template");
+        assert!(copied.upload_ids.is_empty(), "upload links are not cloned");
+        assert!(copied.use_publish_at_schedule);
+        assert_eq!(copied.publish_at_schedule, original.publish_at_schedule);
+        assert!(copied.enable_automation);
+        assert_eq!(
+            copied
+                .automation_settings
+                .as_ref()
+                .and_then(|settings| settings.file_filter.as_deref()),
+            Some("*.mkv")
+        );
+        let copied_image = copied.image_file_path.clone().unwrap();
+        assert!(std::path::Path::new(&copied_image).exists());
+        assert_eq!(
+            std::path::Path::new(&copied_image).parent().unwrap(),
+            data.join("TemplateImages").as_path()
+        );
+
+        // A second copy collides and is renamed instead of overwritten.
+        let second = copy_template_impl(&state, TEMPLATE_ID, None).unwrap();
+        let second_image = second.image_file_path.unwrap();
+        assert_ne!(second_image, copied_image);
+        assert!(std::path::Path::new(&second_image).exists());
     }
 
     #[test]

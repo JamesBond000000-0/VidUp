@@ -184,8 +184,8 @@ export function updateTemplate(guid: Uuid, patch: TemplatePatch): Promise<Templa
   return invoke<TemplateView>("update_template", { guid, patch });
 }
 
-export function copyTemplate(guid: Uuid): Promise<TemplateView> {
-  return invoke<TemplateView>("copy_template", { guid });
+export function copyTemplate(guid: Uuid, name?: string): Promise<TemplateView> {
+  return invoke<TemplateView>("copy_template", { guid, name: name ?? null });
 }
 
 export function deleteTemplate(guid: Uuid): Promise<void> {
