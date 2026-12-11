@@ -466,6 +466,40 @@ function fresh() {
   let offq = fresh();
   offq.dailyDayTimes["0"] = ["07:17:00", "09:00:00", null];
   eq(validateScheduleDraft(offq, { now: NOW }).valid, true, "I19 off-quarter legacy passes (no quarter rule)");
+
+  // Monthly missing-entry validation is mode-conditional (fix round 1):
+  // the rule applies only to the selected monthly mode, on both branches.
+  const crossA = cloneSchedule(fresh());
+  crossA.monthlyMonthDateBased = true; // date mode selected
+  crossA.monthlyHasAdvancedSchedule = true;
+  crossA.monthlyMonthRelativeBasedDayTimes = []; // active First-Monday combo, entry missing
+  const vCrossA = validateScheduleDraft(crossA, { now: NOW });
+  eq(vCrossA.errors["monthly.time1"], undefined, "I20 cross-mode A: relative missing entry not flagged in date mode");
+  eq(vCrossA.valid, true, "I20b cross-mode A draft valid");
+
+  const crossB = cloneSchedule(fresh());
+  crossB.monthlyMonthDateBased = false; // relative mode selected
+  crossB.monthlyHasAdvancedSchedule = true;
+  delete crossB.monthlyMonthDateBasedDayTimes["0"]; // active date day 1, entry missing
+  const vCrossB = validateScheduleDraft(crossB, { now: NOW });
+  eq(vCrossB.errors["monthly.time1"], undefined, "I21 cross-mode B: date missing entry not flagged in relative mode");
+  eq(vCrossB.valid, true, "I21b cross-mode B draft valid");
+
+  const selDate = cloneSchedule(fresh());
+  selDate.monthlyMonthDateBased = true; // date mode selected
+  selDate.monthlyHasAdvancedSchedule = true;
+  delete selDate.monthlyMonthDateBasedDayTimes["0"]; // active date day 1, entry missing
+  const vSelDate = validateScheduleDraft(selDate, { now: NOW });
+  eq(vSelDate.errors["monthly.time1"], "Monthly Time 1 must not be unset.", "I22 selected date mode: missing entry flagged");
+  eq(vSelDate.valid, false, "I22b selected date mode draft invalid");
+
+  const selRel = cloneSchedule(fresh());
+  selRel.monthlyMonthDateBased = false; // relative mode selected
+  selRel.monthlyHasAdvancedSchedule = true;
+  selRel.monthlyMonthRelativeBasedDayTimes = []; // active combo, entry missing
+  const vSelRel = validateScheduleDraft(selRel, { now: NOW });
+  eq(vSelRel.errors["monthly.time1"], "Monthly Time 1 must not be unset.", "I23 selected relative mode: missing entry flagged");
+  eq(vSelRel.valid, false, "I23b selected relative mode draft invalid");
 }
 
 // ---------------------------------------------------------------------------

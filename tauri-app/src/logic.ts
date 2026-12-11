@@ -1531,9 +1531,12 @@ function isPositiveFrequency(value: number): boolean {
  * `"weekly.{Weekday}.time{s}"`, `"weekly.active"` (no active weekday),
  * `"monthly.active"` (zero active dates / zero relative combinations /
  * duplicate combination), and `"monthly.time{s}"` (both monthly modes,
- * first violation per slot). All day-times entries are validated,
- * including dormant ones; an advanced+active day/combination with no
- * entry is reported as an unset time 1. Slot-triple precedence is
+ * first violation per slot). All day-times entries that exist are
+ * validated in either monthly mode, including dormant ones; the
+ * missing-entry rule (advanced+active day/combination with no entry,
+ * reported as an unset time 1) applies only to the selected monthly mode,
+ * mirroring the Rust/C# setters that fill only the selected mode.
+ * Slot-triple precedence is
  * documented on `firstSlotViolation`. Map keys outside the editor ranges
  * (daily 0-2, monthly-date 0-30) are ignored here and left to the
  * server-side structural validation (Task 2).
@@ -1606,7 +1609,11 @@ export function validateScheduleDraft(
     const entry = draft.monthlyMonthDateBasedDayTimes[String(dayIndex)];
     if (entry !== undefined) {
       addMonthlyViolation(padSlots(entry));
-    } else if (draft.monthlyHasAdvancedSchedule && draft.monthlyMonthDateBasedDates[dayIndex]) {
+    } else if (
+      draft.monthlyMonthDateBased &&
+      draft.monthlyHasAdvancedSchedule &&
+      draft.monthlyMonthDateBasedDates[dayIndex]
+    ) {
       addMonthlyViolation([null, null, null]);
     }
   }
