@@ -1,3 +1,4 @@
+pub mod automation;
 pub mod commands;
 pub mod cultures;
 pub mod domain;
