@@ -963,6 +963,7 @@ export default function App() {
       <NewTemplateDialog
         open={newTemplateOpen}
         accounts={accounts}
+        templates={templates}
         accountFilter={accountFilter}
         onClose={() => setNewTemplateOpen(false)}
         onCreated={(view) => {

@@ -300,6 +300,41 @@ export function resolveFallbackAccountId(accounts: AccountView[], filter: Accoun
 }
 
 // ---------------------------------------------------------------------------
+// Template image file-name collision (C#
+// `StringIsNullOrNotFileExistsCollapsedConverter` :56-75 approximation)
+// ---------------------------------------------------------------------------
+
+/**
+ * File name part of a Windows path, handling both `\` and `/`
+ * separators (the picker returns `\` paths). Trailing separators are
+ * ignored so a folder-like value yields its last real segment.
+ */
+export function fileNameOfPath(path: string): string {
+  const trimmed = path.replace(/[\\/]+$/, "");
+  const separator = Math.max(trimmed.lastIndexOf("\\"), trimmed.lastIndexOf("/"));
+  return separator >= 0 ? trimmed.slice(separator + 1) : trimmed;
+}
+
+/**
+ * Whether `chosenPath`'s file name collides (case-insensitively, as on
+ * Windows) with the file name of any existing template's
+ * `image_file_path`. Frontend stand-in for the C# converter's
+ * filesystem check: the file will be renamed when copied into VidUp's
+ * template images folder. No filesystem access from the frontend.
+ */
+export function imageFileNameCollides(templates: TemplateView[], chosenPath: string | null): boolean {
+  if (chosenPath === null || chosenPath === "") return false;
+  const chosenName = fileNameOfPath(chosenPath).toLowerCase();
+  if (chosenName === "") return false;
+  return templates.some(
+    (template) =>
+      template.image_file_path !== null &&
+      template.image_file_path !== "" &&
+      fileNameOfPath(template.image_file_path).toLowerCase() === chosenName,
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Display names (C# `DescriptionAttribute`s + `UplStatusStringValuesConverter`)
 // ---------------------------------------------------------------------------
 

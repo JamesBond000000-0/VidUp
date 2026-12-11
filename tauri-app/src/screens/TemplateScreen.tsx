@@ -26,6 +26,7 @@ import {
   filterTemplatesByAccount,
   formatNaiveDateTime,
   hasYoutubeInvalidChars,
+  imageFileNameCollides,
   naiveDateTimeDate,
   parseTagsRaw,
   resolveFallbackAccountId,
@@ -1197,13 +1198,14 @@ export function TemplateScreen(props: {
 export interface NewTemplateDialogProps {
   open: boolean;
   accounts: import("../types").AccountView[];
+  templates: TemplateView[];
   accountFilter: AccountFilter;
   onClose: () => void;
   onCreated: (view: TemplateView) => void;
   onError: (message: string) => void;
 }
 
-export function NewTemplateDialog({ open, accounts, accountFilter, onClose, onCreated, onError }: NewTemplateDialogProps) {
+export function NewTemplateDialog({ open, accounts, templates, accountFilter, onClose, onCreated, onError }: NewTemplateDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const nameRef = useRef<HTMLInputElement>(null);
   const baseId = useId();
@@ -1249,12 +1251,16 @@ export function NewTemplateDialog({ open, accounts, accountFilter, onClose, onCr
     }
     setBusy(true);
     try {
+      // C# passes both mode fields as entered regardless of the active
+      // mode (`TemplateRibbonViewModel.cs:239`); Rust stores both as
+      // given (`create_template_impl`). Switching mode keeps the
+      // inactive field's state, so submit both unchanged.
       const view = await api.createTemplate({
         name,
         image_file_path: imagePath,
         template_mode: mode,
-        root_folder_path: mode === "FolderBased" ? rootFolder : null,
-        part_of_file_name: mode === "FileNameBased" ? partOfName || null : null,
+        root_folder_path: rootFolder,
+        part_of_file_name: partOfName || null,
         youtube_account_id: accountId,
       });
       onCreated(view);
@@ -1265,6 +1271,12 @@ export function NewTemplateDialog({ open, accounts, accountFilter, onClose, onCr
       setBusy(false);
     }
   }
+
+  // C# shows an info icon when the chosen file's name already exists in
+  // the template images folder (`StringIsNullOrNotFileExistsCollapsedConverter`
+  // + `NewTemplateControl.xaml:35` tooltip). The frontend approximates the
+  // filesystem check against existing templates' image file names.
+  const imageCollides = imageFileNameCollides(templates, imagePath);
 
   return (
     <dialog
@@ -1306,7 +1318,10 @@ export function NewTemplateDialog({ open, accounts, accountFilter, onClose, onCr
         </div>
 
         <PathField label="Template image" value={imagePath} kind="image" onChange={setImagePath} onError={onError} />
-        <p className="field-hint">Banner for uploads in the upload list. Recommended size: 620 × 50 px.</p>
+        {imageCollides ? (
+          <p className="field-hint">File does exist. Current file will be renamed in VidUp&rsquo;s template images folder.</p>
+        ) : null}
+        <p className="field-hint">Banner for uploads in the upload list. Recommended size: 618 × 50 px.</p>
 
         <AccountSelect
           label="YouTube account"

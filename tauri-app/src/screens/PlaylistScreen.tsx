@@ -320,19 +320,22 @@ function ImportPlaylistsDialog({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, fetchFor]);
 
+  // C# excludes every already-registered playlist id, whichever
+  // account it belongs to (`PlaylistRibbonViewModel.cs:255` passes the
+  // full playlist list; `NewPlaylistViewModel.cs:135` skips ids it contains).
   const registeredIds = useMemo(() => {
     const ids = new Set<string>();
-    if (accountId !== "") {
-      for (const playlist of playlists) {
-        if (playlist.account_id === accountId) ids.add(playlist.id);
-      }
+    for (const playlist of playlists) {
+      ids.add(playlist.id);
     }
     return ids;
-  }, [accountId, playlists]);
+  }, [playlists]);
 
   const visible = useMemo(() => {
     if (fetched === null) return [];
-    const searchLower = search.trim().toLowerCase();
+    // No trim: C# matches the raw search text case-insensitively
+    // (`NewPlaylistViewModel.cs:158,169`). Checked items stay visible.
+    const searchLower = search.toLowerCase();
     const available = fetched.filter((playlist) => !registeredIds.has(playlist.id));
     const matches = available.filter(
       (playlist) =>
@@ -344,11 +347,15 @@ function ImportPlaylistsDialog({
   }, [checked, fetched, registeredIds, search]);
 
   async function addSelected() {
-    if (accountId === "") return;
+    // C# ACCEPT is always enabled and simply closes with nothing
+    // checked (`NewPlaylistControl.xaml:49`, `PlaylistRibbonViewModel.cs:258-270`).
+    // Close without calling the server (which would also be safe with
+    // empty ids) so no import toast appears.
     if (checked.size === 0) {
-      setActionError("Select at least one playlist to import.");
+      onClose();
       return;
     }
+    if (accountId === "") return;
     setBusy(true);
     setActionError(null);
     try {
