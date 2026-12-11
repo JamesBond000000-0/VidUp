@@ -66,6 +66,8 @@ function parseWholeNumber(raw: string): number | null {
  */
 export function SettingsScreen(props: {
   accounts: AccountView[];
+  /** Newest-created account (C# settings-selected follow); `null` = none yet. */
+  focusedAccountGuid: Uuid | null;
   settings: SettingsView | null;
   uploads: UploadView[];
   templates: TemplateView[];
@@ -76,8 +78,25 @@ export function SettingsScreen(props: {
   onError: (message: string) => void;
   onInfo: (message: string) => void;
 }) {
-  const { accounts, settings, uploads, templates, playlists, onReplaceAccount, onSettingsPatch, onRefresh, onError, onInfo } = props;
+  const { accounts, focusedAccountGuid, settings, uploads, templates, playlists, onReplaceAccount, onSettingsPatch, onRefresh, onError, onInfo } = props;
   const baseId = useId();
+
+  // Scroll-once follow for the newest-created account: the section is
+  // scrolled into view (never focused — creation must not steal the
+  // dialog's focus return) exactly once per focused guid per mount;
+  // later-tab reopen scrolls again only because the screen remounts.
+  // The highlight persists until the next creation replaces the guid
+  // (or the account is deleted, after which it matches nothing).
+  const sectionRefs = useRef(new Map<Uuid, HTMLDivElement | null>());
+  const scrolledGuidRef = useRef<Uuid | null>(null);
+  useEffect(() => {
+    if (focusedAccountGuid === null || scrolledGuidRef.current === focusedAccountGuid) return;
+    const section = sectionRefs.current.get(focusedAccountGuid);
+    if (!section) return; // accounts not yet carrying the section; retry on accounts change
+    scrolledGuidRef.current = focusedAccountGuid;
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    section.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth", block: "nearest" });
+  }, [focusedAccountGuid, accounts]);
 
   const [signingInGuid, setSigningInGuid] = useState<Uuid | null>(null);
   const cancelledSignInsRef = useRef<Set<Uuid>>(new Set());
@@ -178,6 +197,11 @@ export function SettingsScreen(props: {
             key={account.guid}
             account={account}
             baseId={`${baseId}-acct-${account.guid}`}
+            focused={account.guid === focusedAccountGuid}
+            sectionRef={(element) => {
+              if (element) sectionRefs.current.set(account.guid, element);
+              else sectionRefs.current.delete(account.guid);
+            }}
             signingIn={signingInGuid === account.guid}
             onReplaceAccount={onReplaceAccount}
             onSignIn={() => signIn(account)}
@@ -233,6 +257,9 @@ export function SettingsScreen(props: {
 function AccountSection(props: {
   account: AccountView;
   baseId: string;
+  /** Newest-created account: highlighted (outline + text badge, not color-only). */
+  focused: boolean;
+  sectionRef: (element: HTMLDivElement | null) => void;
   signingIn: boolean;
   onReplaceAccount: (view: AccountView) => void;
   onSignIn: () => void;
@@ -241,7 +268,7 @@ function AccountSection(props: {
   onDelete: () => void;
   onError: (message: string) => void;
 }) {
-  const { account, baseId, signingIn, onReplaceAccount, onSignIn, onCancelSignIn, onSignOut, onDelete, onError } = props;
+  const { account, baseId, focused, sectionRef, signingIn, onReplaceAccount, onSignIn, onCancelSignIn, onSignOut, onDelete, onError } = props;
   const queueRef = useRef<Promise<void>>(Promise.resolve());
 
   const commitName = useCallback(
@@ -260,7 +287,7 @@ function AccountSection(props: {
   const [nameDraft, changeName, , flushName] = useDebouncedField(account.name, commitName);
 
   return (
-    <div className="account-section">
+    <div ref={sectionRef} className={`account-section${focused ? " account-section-focused" : ""}`}>
       <div className="account-section-head">
         <div className="field account-name-field">
           <label className="field-label" htmlFor={`${baseId}-name`}>
@@ -279,6 +306,7 @@ function AccountSection(props: {
         <span className={`auth-badge${account.is_authenticated ? " auth-badge-on" : ""}`}>
           {account.is_authenticated ? "Signed in" : "Not signed in"}
         </span>
+        {focused ? <span className="auth-badge account-section-new-badge">Just added</span> : null}
         <KebabMenu
           label={`Actions for account ${account.name}`}
           items={[

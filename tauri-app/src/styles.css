@@ -1951,6 +1951,19 @@ svg {
   background: var(--color-bg-inset);
 }
 
+/* Newest-created account follow (C# settings-selected on create): focus
+   ring treatment + "Just added" text badge, so the cue is not color-only. */
+.account-section-focused {
+  border-color: var(--color-focus-ring);
+  outline: 2px solid var(--color-focus-ring);
+  outline-offset: 2px;
+}
+
+.account-section-new-badge {
+  color: var(--color-accent-text);
+  border-color: var(--color-accent-text);
+}
+
 .account-section-head {
   display: flex;
   align-items: flex-end;

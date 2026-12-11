@@ -199,6 +199,13 @@ export default function App() {
   const [selectedPlaylistId, setSelectedPlaylistId] = useState<string | null>(null);
   const [newTemplateOpen, setNewTemplateOpen] = useState(false);
   const [newAccountOpen, setNewAccountOpen] = useState(false);
+  // Newest-created account guid for the Settings list follow (C#
+  // `SettingsRibbonViewModel.SelectedYoutubeAccount` set on create,
+  // `SettingsRibbonViewModel.cs:114` — a selection *distinct* from the
+  // status-bar `accountFilter`, which creation must not touch). The
+  // Settings screen highlights/scrolls to this account's section; the
+  // next creation replaces it.
+  const [focusedAccountGuid, setFocusedAccountGuid] = useState<Uuid | null>(null);
   const [playlistImportOpen, setPlaylistImportOpen] = useState(false);
   const [setPlaylistsBusy, setSetPlaylistsBusy] = useState(false);
   const [autoSetResult, setAutoSetResult] = useState<AutoSetPlaylistsResultView | null>(null);
@@ -890,6 +897,7 @@ export default function App() {
             ) : activeTab === 3 ? (
               <SettingsScreen
                 accounts={accounts}
+                focusedAccountGuid={focusedAccountGuid}
                 settings={settings}
                 uploads={uploads}
                 templates={templates}
@@ -978,6 +986,7 @@ export default function App() {
         onClose={() => setNewAccountOpen(false)}
         onCreated={(view) => {
           replaceAccount(view);
+          setFocusedAccountGuid(view.guid);
           pushToast("success", `Account “${view.name}” added. Sign in under Settings → YouTube accounts.`);
         }}
         onError={pushError}
