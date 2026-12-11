@@ -5246,27 +5246,81 @@ async fn run_detached_post_upload_action<R: tauri::Runtime>(
     execute_post_upload_action(&state, &token, registered_generation, &deps).await;
 }
 
-/// Registers and launches the detached post-upload task when the
-/// gate passes and the slot is free. Called from the session-end
-/// callback (after the final automation hooks, while the claim is
-/// still held): registration reads the managed state via the
-/// `AppHandle`, then the task is spawned detached.
-fn launch_post_upload_action<R: tauri::Runtime>(
+/// Shared hand-off slot for a claim-held registration: the
+/// session-end hook stores the pending action here; the
+/// `start_uploads` spawn frame takes it and spawns the detached
+/// task only after session teardown (sleep inhibition and taskbar
+/// guard dropped).
+type PendingPostUploadStash =
+    std::sync::Arc<std::sync::Mutex<Option<PendingPostUploadAction>>>;
+
+/// Claim-held registration into the spawn-frame stash: runs the
+/// registration gate + slot insert (token generation unchanged)
+/// and stores the pending action for the spawn frame instead of
+/// spawning immediately. Returns whether a pending action was
+/// stashed.
+fn stash_pending_post_upload_action(
+    state: &AppState,
+    context: &SessionEndContext,
+    stash: &PendingPostUploadStash,
+) -> bool {
+    match register_pending_post_upload_action(state, context) {
+        Some(pending) => {
+            *lock_unpoisoned(stash) = Some(pending);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Registers the pending post-upload action into the stash,
+/// reading the managed state via the `AppHandle`. Called from the
+/// session-end callback (after the final automation hooks, while
+/// the claim is still held); the detached task is spawned later
+/// by the spawn frame (see
+/// [`spawn_pending_post_upload_after_teardown`]).
+fn register_post_upload_action_to_stash<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     context: &SessionEndContext,
+    stash: &PendingPostUploadStash,
 ) {
     let Some(state) = app.try_state::<AppState>() else {
         return;
     };
-    let Some(pending) = register_pending_post_upload_action(state.inner(), context) else {
-        return;
-    };
-    drop(state);
-    let _session_task = tauri::async_runtime::spawn(run_detached_post_upload_action(
-        app,
-        pending.token,
-        pending.generation,
-    ));
+    stash_pending_post_upload_action(state.inner(), context, stash);
+}
+
+/// Spawns the stashed detached post-upload task AFTER session
+/// teardown. The caller has already awaited
+/// `run_upload_session_with`, so its claim guard has dropped.
+/// This helper explicitly drops the sleep-inhibition handle
+/// (signal + join) first and the taskbar reset guard second,
+/// and only then takes the pending action out of the stash and
+/// invokes `spawn_detached` — the detached worker can therefore
+/// never race the claim release, the inhibition-thread join, or
+/// the unconditional taskbar reset to `None`.
+///
+/// Gap safety: registration (claim-held) and spawn are separated
+/// by the claim release. A new session starting in that gap
+/// acquires the claim, bumps the generation, and cancels the
+/// slot token, so the spawned task dispatch-suppresses on
+/// token/claim and tail-reset-suppresses on generation. If the
+/// spawn frame itself unwinds (panic) before this call, the
+/// stash is dropped with the frame and no action fires —
+/// fail-safe, no action.
+fn spawn_pending_post_upload_after_teardown<SleepGuard, TaskbarGuard, Spawn>(
+    sleep_inhibition: SleepGuard,
+    taskbar_guard: TaskbarGuard,
+    stash: &PendingPostUploadStash,
+    spawn_detached: Spawn,
+) where
+    Spawn: FnOnce(PendingPostUploadAction),
+{
+    drop(sleep_inhibition);
+    drop(taskbar_guard);
+    if let Some(pending) = lock_unpoisoned(stash).take() {
+        spawn_detached(pending);
+    }
 }
 
 /// New-session start bookkeeping (design §4.1): bump the session
@@ -5442,6 +5496,13 @@ where
             let final_executor = std::sync::Arc::clone(&automation_executor);
             let final_session_state = std::sync::Arc::clone(&automation_session_state);
             let end_app = app.clone();
+            // Stash hand-off: the session-end hook registers the
+            // pending post-upload action here while the claim is
+            // still held; the spawn frame below takes it out and
+            // spawns the detached task only after teardown.
+            let pending_stash: PendingPostUploadStash =
+                std::sync::Arc::new(std::sync::Mutex::new(None));
+            let stash_for_hook = std::sync::Arc::clone(&pending_stash);
             let on_session_end = move |context: &SessionEndContext| {
                 fire_final_automation_hooks(
                     &final_store,
@@ -5450,24 +5511,30 @@ where
                     &final_session_state,
                     context,
                 );
-                // Post-upload action: register + launch AFTER the
-                // final hooks, at the same claim-held point, so a
-                // new session cannot slip between session end and
-                // registration (design §4.1).
-                launch_post_upload_action(end_app.clone(), context);
+                // Post-upload action: register into the stash
+                // AFTER the final hooks, at the same claim-held
+                // point, so a new session cannot slip between
+                // session end and registration (design §4.1). The
+                // detached spawn is deferred to after the session
+                // frame drops its guards (below).
+                register_post_upload_action_to_stash(
+                    end_app.clone(),
+                    context,
+                    &stash_for_hook,
+                );
             };
             // Scoped to the session call: dropping the guard (normal
             // return, `Err`, or panic unwind) always hides the
             // taskbar progress bar.
-            let _taskbar_guard = TaskbarResetGuard(app);
+            let taskbar_guard = TaskbarResetGuard(app.clone());
             // Sleep inhibition for the session: the handle owns a
             // dedicated thread that acquires/releases the
-            // thread-scoped guard on itself. It drops (signal +
-            // join) after the run returns on every exit path —
-            // normal, `Err`, and panic unwind — because it is a
-            // named binding in this spawn frame. Acquire failure
-            // is trace-only inside the owner thread.
-            let _sleep_inhibition = SleepInhibitionHandle::start(tracer);
+            // thread-scoped guard on itself. It is dropped
+            // explicitly below (signal + join) after the run
+            // returns, before the detached post-upload spawn.
+            // Acquire failure is trace-only inside the owner
+            // thread.
+            let sleep_inhibition = SleepInhibitionHandle::start(tracer);
             let _payload = run_upload_session_with(
                 &events,
                 claim_guard,
@@ -5476,6 +5543,26 @@ where
                 Some(&on_session_end as &(dyn Fn(&SessionEndContext) + Sync)),
             )
             .await;
+            // Session teardown complete: `run_upload_session_with`
+            // has dropped the claim guard. Now drop the sleep
+            // inhibition (signal + join) and the taskbar guard,
+            // and only then spawn the detached post-upload task
+            // from the stash — never before those drops.
+            let spawn_app = app.clone();
+            spawn_pending_post_upload_after_teardown(
+                sleep_inhibition,
+                taskbar_guard,
+                &pending_stash,
+                move |pending| {
+                    let _session_task = tauri::async_runtime::spawn(
+                        run_detached_post_upload_action(
+                            spawn_app,
+                            pending.token,
+                            pending.generation,
+                        ),
+                    );
+                },
+            );
         });
     })
 }
@@ -6430,6 +6517,243 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst),
             2
         );
+    }
+
+    // --- Final fix wave: spawn-after-teardown sequencing + gap safety ---
+
+    /// Fake session-frame guard whose `Drop` records into a shared
+    /// sequence log, standing in for the taskbar reset guard and
+    /// the sleep-inhibition handle.
+    struct RecordingDropGuard {
+        log: Arc<std::sync::Mutex<Vec<String>>>,
+        label: &'static str,
+    }
+
+    impl Drop for RecordingDropGuard {
+        fn drop(&mut self) {
+            lock_unpoisoned(&self.log).push(self.label.to_string());
+        }
+    }
+
+    #[tokio::test]
+    async fn phase6c_final_spawn_observable_only_after_guard_drops() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = Arc::new(post_upload_test_state(
+            tmp.path(),
+            PostUploadAction::SleepMode,
+            false,
+            None,
+        ));
+        let stash: PendingPostUploadStash = Arc::new(std::sync::Mutex::new(None));
+        assert!(
+            stash_pending_post_upload_action(&state, &data_sent_context(), &stash),
+            "claim-held registration stashes the pending action"
+        );
+        assert!(lock_unpoisoned(&stash).is_some());
+
+        let sequence = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let executor = Arc::new(FakePostUploadExecutor::new(vec![], false));
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let taskbar = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let handle_slot: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+
+        let sequence_spawn = Arc::clone(&sequence);
+        let executor_spawn = Arc::clone(&executor);
+        let state_spawn = Arc::clone(&state);
+        let order_spawn = Arc::clone(&order);
+        let taskbar_spawn = Arc::clone(&taskbar);
+        let handle_spawn = Arc::clone(&handle_slot);
+        // The production call path: drop sleep inhibition, drop
+        // taskbar guard, THEN spawn the detached task from the
+        // stash. The spawn closure records synchronously and runs
+        // the real `execute_post_upload_action` body on the
+        // recording fake executor inside the spawned task.
+        spawn_pending_post_upload_after_teardown(
+            RecordingDropGuard {
+                log: Arc::clone(&sequence),
+                label: "drop:sleep-inhibition",
+            },
+            RecordingDropGuard {
+                log: Arc::clone(&sequence),
+                label: "drop:taskbar-guard",
+            },
+            &stash,
+            move |pending| {
+                lock_unpoisoned(&sequence_spawn).push("spawn".to_string());
+                let handle = tokio::spawn(async move {
+                    let deps = recording_post_upload_deps(
+                        &executor_spawn,
+                        &order_spawn,
+                        &taskbar_spawn,
+                        None,
+                        std::time::Duration::ZERO,
+                        std::time::Duration::ZERO,
+                    );
+                    execute_post_upload_action(
+                        &*state_spawn,
+                        &pending.token,
+                        pending.generation,
+                        &deps,
+                    )
+                    .await;
+                });
+                *lock_unpoisoned(&handle_spawn) = Some(handle);
+            },
+        );
+
+        let handle = lock_unpoisoned(&handle_slot)
+            .take()
+            .expect("spawn closure ran and stored its task handle");
+        handle.await.unwrap();
+        assert!(lock_unpoisoned(&stash).is_none(), "stash taken at spawn");
+
+        let recorded = lock_unpoisoned(&sequence).clone();
+        assert_eq!(
+            recorded,
+            vec![
+                "drop:sleep-inhibition".to_string(),
+                "drop:taskbar-guard".to_string(),
+                "spawn".to_string(),
+            ],
+            "spawn must be observable only after both guard drops"
+        );
+        let spawn_index = recorded.iter().position(|e| e == "spawn").unwrap();
+        for guard in ["drop:sleep-inhibition", "drop:taskbar-guard"] {
+            let guard_index = recorded.iter().position(|e| e == guard).unwrap();
+            assert!(
+                guard_index < spawn_index,
+                "{guard} must drop before spawn: {recorded:?}"
+            );
+        }
+        assert_eq!(
+            executor.calls_snapshot(),
+            vec!["suspend:false".to_string()],
+            "the detached task spawned after teardown still executes"
+        );
+    }
+
+    #[tokio::test]
+    async fn phase6c_final_new_session_in_registration_gap_suppresses_dispatch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = post_upload_test_state(tmp.path(), PostUploadAction::SleepMode, false, None);
+        let stash: PendingPostUploadStash = Arc::new(std::sync::Mutex::new(None));
+        assert!(stash_pending_post_upload_action(
+            &state,
+            &data_sent_context(),
+            &stash
+        ));
+        let registered_token = lock_unpoisoned(&stash)
+            .as_ref()
+            .expect("pending action stashed")
+            .token
+            .clone();
+        assert!(!registered_token.is_cancelled());
+
+        // Gap: claim released after registration, then a new
+        // session starts before the spawn frame spawns. The new
+        // session is the claim holder: it bumps the generation,
+        // cancels the slot token, and holds the claim.
+        cancel_pending_post_upload_at_new_session_start(&state);
+        state
+            .session_claim
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(registered_token.is_cancelled());
+        assert_eq!(
+            state
+                .session_generation
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        let captured: Arc<std::sync::Mutex<Option<PendingPostUploadAction>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let captured_spawn = Arc::clone(&captured);
+        spawn_pending_post_upload_after_teardown((), (), &stash, move |pending| {
+            *lock_unpoisoned(&captured_spawn) = Some(pending);
+        });
+        assert!(
+            lock_unpoisoned(&stash).is_none(),
+            "stash taken at spawn even in the gap case"
+        );
+        let pending = lock_unpoisoned(&captured)
+            .take()
+            .expect("detached task was spawned from the stash");
+
+        let executor = FakePostUploadExecutor::new(vec![], false);
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let taskbar = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let deps = recording_post_upload_deps(
+            &executor,
+            &order,
+            &taskbar,
+            None,
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+        );
+        execute_post_upload_action(&state, &pending.token, pending.generation, &deps).await;
+
+        assert!(
+            executor.calls_snapshot().is_empty(),
+            "new session in the gap must suppress dispatch entirely"
+        );
+        assert!(
+            lock_unpoisoned(&taskbar).is_empty(),
+            "tail reset is generation-suppressed after the bump"
+        );
+        assert!(lock_unpoisoned(&state.pending_post_upload).is_none());
+    }
+
+    #[tokio::test]
+    async fn phase6c_final_mid_wait_action_reread_executes_new_action() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Registered under SleepMode; the action flips to Hibernate
+        // after the first exists-check, during the postpone wait.
+        let state = post_upload_test_state(
+            tmp.path(),
+            PostUploadAction::SleepMode,
+            true,
+            Some("PlayerOne.exe"),
+        );
+        let pending = register_pending_post_upload_action(&state, &data_sent_context())
+            .expect("gate passes and slot is free");
+        let executor = FakePostUploadExecutor::new(vec![true, true, false], false);
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let taskbar = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let deps = recording_post_upload_deps(
+            &executor,
+            &order,
+            &taskbar,
+            None,
+            std::time::Duration::from_millis(5),
+            std::time::Duration::ZERO,
+        );
+        // Bumper pattern (cf. the generation-changed test above):
+        // flip the selection as soon as the first exists-check has
+        // been recorded, while the wait is still polling.
+        let flipper = async {
+            while executor.exists_call_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+            set_post_upload_action_impl(&state, PostUploadAction::Hibernate);
+        };
+
+        tokio::join!(
+            execute_post_upload_action(&state, &pending.token, pending.generation, &deps),
+            flipper
+        );
+
+        assert_eq!(
+            executor.calls_snapshot(),
+            vec![
+                "exists:PlayerOne".to_string(),
+                "exists:PlayerOne".to_string(),
+                "exists:PlayerOne".to_string(),
+                "suspend:true".to_string(),
+            ],
+            "the action re-read after the wait executes, not the entered one"
+        );
+        assert!(lock_unpoisoned(&state.pending_post_upload).is_none());
     }
 
     #[test]

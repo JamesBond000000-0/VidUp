@@ -88,9 +88,9 @@ pub struct AppState {
     /// (Task 3 registers it while the session claim is held).
     /// Toggling postpone off cancels the token and clears the slot.
     pub pending_post_upload: Mutex<Option<tokio_util::sync::CancellationToken>>,
-    /// Monotonic upload-session generation counter (Task 3 increments
-    /// it; the FlashTaskbar tail resets only when the value still
-    /// matches). Unused by the state/command layer.
+    /// Monotonic upload-session generation counter: bumped by the
+    /// command layer at each new-session start, captured at
+    /// post-upload registration, compared in tail reset / cleanup.
     pub session_generation: AtomicU64,
 }
 

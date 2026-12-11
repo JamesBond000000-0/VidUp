@@ -270,10 +270,10 @@ pub struct OsPostUploadExecutor;
 
 /// Strips ONE trailing extension from a file name (the part after
 /// the last `.`), mirroring .NET `Path.GetFileNameWithoutExtension`
-/// for a plain file name: no dot keeps the whole name, a trailing
-/// dot strips the empty extension, and a leading dot (dotfile-style
-/// name such as `.exe`) is not an extension separator, so the name
-/// is kept intact.
+/// for a plain file name WITH ONE deliberate deviation: a
+/// leading-dot-only name such as `.exe` is kept intact here,
+/// whereas .NET returns `""` for it (behavior unchanged;
+/// dotfile-shaped names are not expected in postpone settings).
 fn strip_one_extension(name: &str) -> &str {
     match name.rfind('.') {
         Some(0) | None => name,
