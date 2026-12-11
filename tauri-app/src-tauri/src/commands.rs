@@ -3800,13 +3800,58 @@ impl crate::youtube::BrowserOpener for TauriBrowserOpener {
     }
 }
 
-/// Emits runner events as secret-free DTOs. Emission failures and
+/// Maps the 0..1 stats progress fraction
+/// (`UploadStatsSnapshot::total_progress_percentage`) to the 0..=100
+/// integer percentage `ProgressBarState.progress` takes. The stats
+/// side already guards its zero denominator; this clamps again
+/// because the fraction is arithmetic-derived and can exceed 1.
+/// `f32::clamp` propagates NaN, so NaN is mapped explicitly.
+pub fn taskbar_progress_percent(pct: f32) -> u32 {
+    if pct.is_nan() {
+        return 0;
+    }
+    (pct.clamp(0.0, 1.0) * 100.0).round() as u32
+}
+
+/// Best-effort taskbar progress on the `main` window. A missing
+/// window, a dispatch failure, or a panic in the window layer is
+/// ignored: same philosophy as [`safe_emit`], the taskbar display can
+/// never abort or panic an upload session.
+fn set_taskbar_progress<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    status: tauri::window::ProgressBarStatus,
+    progress: Option<u64>,
+) {
+    use tauri::Manager;
+
+    let app = app.clone();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.set_progress_bar(tauri::window::ProgressBarState {
+                status: Some(status),
+                progress,
+            });
+        }
+    }));
+}
+
+/// Emits runner events as secret-free DTOs and mirrors upload stats
+/// into the Windows taskbar progress bar. Emission failures and
 /// panics from the Tauri event layer are ignored; an event can never
 /// abort or panic an upload session.
 pub struct TauriUploadEventSink(pub tauri::AppHandle);
 
 impl crate::youtube::UploadEventSink for TauriUploadEventSink {
     fn emit(&self, event: crate::youtube::UploadEvent) {
+        if let crate::youtube::UploadEvent::UploadStatsUpdated { stats } = &event {
+            set_taskbar_progress(
+                &self.0,
+                tauri::window::ProgressBarStatus::Normal,
+                Some(u64::from(taskbar_progress_percent(
+                    stats.total_progress_percentage,
+                ))),
+            );
+        }
         let (name, payload) = upload_event_to_emission(&event);
         safe_emit(&self.0, name, payload);
     }
@@ -3882,6 +3927,7 @@ struct TauriSessionEventSink<R: tauri::Runtime>(pub tauri::AppHandle<R>);
 
 impl<R: tauri::Runtime> SessionEventSink for TauriSessionEventSink<R> {
     fn session_started(&self) {
+        set_taskbar_progress(&self.0, tauri::window::ProgressBarStatus::Normal, Some(0));
         safe_emit(
             &self.0,
             UPLOAD_SESSION_STARTED_EVENT,
@@ -3890,7 +3936,21 @@ impl<R: tauri::Runtime> SessionEventSink for TauriSessionEventSink<R> {
     }
 
     fn session_finished(&self, payload: UploaderResultDto) {
+        // Deliberately does NOT reset the taskbar: `TaskbarResetGuard`
+        // owns reset exclusively (RAII, panic-unwind safe).
         safe_emit(&self.0, UPLOAD_SESSION_FINISHED_EVENT, payload);
+    }
+}
+
+/// RAII taskbar reset scoped to one upload session. Created in the
+/// `start_uploads` spawn before [`run_upload_session_with`]; `Drop`
+/// hides the progress bar (`None`) on every exit path, including
+/// panic unwind. Reset failures are ignored: `Drop` must never panic.
+struct TaskbarResetGuard<R: tauri::Runtime>(tauri::AppHandle<R>);
+
+impl<R: tauri::Runtime> Drop for TaskbarResetGuard<R> {
+    fn drop(&mut self) {
+        set_taskbar_progress(&self.0, tauri::window::ProgressBarStatus::None, None);
     }
 }
 
@@ -4140,9 +4200,13 @@ where
                     credentials,
                 }
             };
-            let events = TauriSessionEventSink(app);
+            let events = TauriSessionEventSink(app.clone());
             let runner_for_run = std::sync::Arc::clone(&runner);
             let runner_for_status = std::sync::Arc::clone(&runner);
+            // Scoped to the session call: dropping the guard (normal
+            // return, `Err`, or panic unwind) always hides the
+            // taskbar progress bar.
+            let _taskbar_guard = TaskbarResetGuard(app);
             let _payload = run_upload_session_with(
                 &events,
                 claim_guard,
@@ -4499,6 +4563,18 @@ mod tests {
 
         let session_claim = app.state::<AppState>().session_claim.clone();
         assert!(!session_claim.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    // --- Phase 6a Task 1: Windows taskbar progress ---
+
+    #[test]
+    fn taskbar_progress_percent_maps_fraction_and_clamps_to_0_100() {
+        assert_eq!(taskbar_progress_percent(0.0), 0);
+        assert_eq!(taskbar_progress_percent(0.5), 50);
+        assert_eq!(taskbar_progress_percent(1.0), 100);
+        assert_eq!(taskbar_progress_percent(-0.25), 0);
+        assert_eq!(taskbar_progress_percent(1.25), 100);
+        assert_eq!(taskbar_progress_percent(f32::NAN), 0);
     }
 
     // --- Task 8: accounts + auto-set playlists ---
