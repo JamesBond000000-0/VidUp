@@ -133,6 +133,12 @@ impl AutomationExecutor {
             return Ok(());
         }
 
+        // C# parity (`new FileInfo(executeFile).FullName`, :653): a
+        // relative exe path resolves against the process cwd before
+        // spawn and before the parent-folder derivation below.
+        let exe: PathBuf =
+            std::path::absolute(exe_path).unwrap_or_else(|_| PathBuf::from(exe_path));
+
         // Single flight: the guard lives until this returns or
         // unwinds, so spacing, write and spawn are serialized and
         // the lock can never be leaked by an error path (BUG-19).
@@ -157,7 +163,6 @@ impl AutomationExecutor {
             .write_upload_result(&file_name, &info)
             .map_err(|error| format!("failed to write automation payload {file_name}: {error}"))?;
 
-        let exe = Path::new(exe_path);
         let json_path = store.paths().dir.join(&file_name);
         let cwd: PathBuf = exe
             .parent()
@@ -167,7 +172,7 @@ impl AutomationExecutor {
 
         *lock_unpoisoned(&self.last_execution) = Some(Instant::now());
         self.spawner
-            .spawn(exe, &json_path, &cwd)
+            .spawn(&exe, &json_path, &cwd)
             .map_err(|error| format!("failed to spawn automation executable {exe_path}: {error}"))
     }
 
@@ -222,9 +227,16 @@ pub fn delete_automation_info_files(dir: &Path) {
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
+        // C# `Directory.GetFiles` pattern matching on Windows is
+        // case-insensitive, so prefix/suffix compare ignoring ASCII
+        // case. `get` (not slicing) keeps multi-byte names safe.
         if name.len() >= PREFIX.len() + SUFFIX.len()
-            && name.starts_with(PREFIX)
-            && name.ends_with(SUFFIX)
+            && name
+                .get(..PREFIX.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(PREFIX))
+            && name
+                .get(name.len() - SUFFIX.len()..)
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(SUFFIX))
         {
             let _ = std::fs::remove_file(entry.path());
         }
@@ -551,10 +563,15 @@ mod tests {
             "automationinfo_uploadfinished_each_2026-01-01_00-00-00-000_abcd1234.json",
             "automationinfo_uploadfinished_template_x.json",
             "automationinfo_uploadfinished_.json",
+            // C# Directory.GetFiles pattern matching on Windows is
+            // case-insensitive, so mixed/upper-case leftovers go too.
+            "AUTOMATIONINFO_UPLOADFINISHED_EACH_2026.JSON",
+            "AutomationInfo_UploadFinished_Template_X.Json",
         ];
         let kept = [
             "automationinfo_uploadfinished_each_x.txt",
             "automationinfo_other_2026.json",
+            "AUTOMATIONINFO_OTHER_2026.JSON",
             "uploads.json",
             "xautomationinfo_uploadfinished_each_x.json",
         ];
@@ -578,5 +595,33 @@ mod tests {
 
         // A missing directory is skipped silently.
         delete_automation_info_files(&dir.join("does-not-exist"));
+    }
+
+    #[test]
+    fn execute_absolutizes_relative_exe_path_against_cwd() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = store_in(tmp.path());
+        let tracer = Tracer::new();
+        let (executor, state) = executor_with_recorder();
+        let cwd = std::env::current_dir().unwrap();
+
+        executor
+            .execute(
+                &store,
+                &tracer,
+                "tools/hook.exe",
+                "each",
+                None,
+                &sample_files(),
+            )
+            .unwrap();
+
+        let calls = lock_unpoisoned(&state.calls);
+        assert_eq!(calls.len(), 1);
+        // C# `new FileInfo(executeFile).FullName` parity: a relative
+        // exe path resolves against the process cwd before spawn and
+        // before the parent-folder cwd derivation.
+        assert_eq!(calls[0].exe, cwd.join("tools").join("hook.exe"));
+        assert_eq!(calls[0].cwd, cwd.join("tools"));
     }
 }

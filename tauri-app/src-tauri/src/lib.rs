@@ -50,6 +50,13 @@ pub struct AppState {
     pub auth: Arc<AuthService>,
     /// Single shared sequential upload runner.
     pub runner: Arc<UploadRunner>,
+    /// Single shared automation-hook executor (Phase 6b):
+    /// production `CommandSpawner`, serialized and spaced. Tests
+    /// substitute a recording/no-op spawner at construction sites.
+    pub automation_executor: Arc<crate::automation::AutomationExecutor>,
+    /// Session finished-upload records shared by the upload
+    /// decorator sink, the session sink and the final-hook callback.
+    pub automation_session_state: Arc<commands::AutomationSessionState>,
     /// Per-account cancellation tokens for pending `sign_in` flows.
     pub sign_in_cancel: Mutex<HashMap<Uuid, tokio_util::sync::CancellationToken>>,
     /// Command-layer upload-session claim; acquired synchronously by
@@ -154,6 +161,11 @@ pub fn run() {
             store.replace_graph(outcome.graph);
             store.set_settings(settings);
 
+            // Phase 6b startup cleanup (C# parity): stale automation
+            // payload files from a previous run. Best-effort inside;
+            // never blocks startup.
+            crate::automation::delete_automation_info_files(&dir);
+
             let tracer = Arc::new(Tracer::new());
             tracer.init(&store.settings_snapshot(), &dir);
 
@@ -164,8 +176,21 @@ pub fn run() {
             // are applied live and never written back to settings.
             let token_service = Arc::new(TokenService::new());
             let auth = Arc::new(AuthService::new());
+            // Phase 6b: one shared executor (production spawner) and
+            // one shared session-record state; the runner's sink is
+            // the automation decorator over the Tauri emit sink.
+            let automation_executor = Arc::new(crate::automation::AutomationExecutor::new(
+                Arc::new(crate::automation::CommandSpawner),
+            ));
+            let automation_session_state = Arc::new(commands::AutomationSessionState::new());
             let upload_sink: Arc<dyn crate::youtube::UploadEventSink> =
-                Arc::new(commands::TauriUploadEventSink(app.handle().clone()));
+                Arc::new(commands::AutomationHookSink::new(
+                    Arc::new(commands::TauriUploadEventSink(app.handle().clone())),
+                    store.clone(),
+                    tracer.clone(),
+                    automation_executor.clone(),
+                    automation_session_state.clone(),
+                ));
             let throttle = Arc::new(crate::youtube::Throttle::new(Arc::new(AtomicU64::new(0))));
             let runner = Arc::new(UploadRunner::new(
                 store.clone(),
@@ -185,6 +210,8 @@ pub fn run() {
                 image_cache: crate::image_render::new_image_cache(),
                 auth: auth.clone(),
                 runner: runner.clone(),
+                automation_executor: automation_executor.clone(),
+                automation_session_state: automation_session_state.clone(),
                 sign_in_cancel: Mutex::new(HashMap::new()),
                 session_claim: Arc::new(AtomicBool::new(false)),
                 auto_set_running: auto_set_running.clone(),
@@ -208,6 +235,8 @@ pub fn run() {
                 image_cache: crate::image_render::new_image_cache(),
                 auth,
                 runner,
+                automation_executor,
+                automation_session_state,
                 sign_in_cancel: Mutex::new(HashMap::new()),
                 session_claim: Arc::new(AtomicBool::new(false)),
                 auto_set_running,

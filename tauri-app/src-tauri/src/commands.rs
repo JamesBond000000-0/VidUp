@@ -4315,6 +4315,193 @@ impl crate::youtube::UploadEventSink for TauriUploadEventSink {
     }
 }
 
+/// One finished upload captured at the `UploadFinished` intercept
+/// (design §4.2): every value the automation hooks need is frozen
+/// here, so later edits cannot change a payload already decided and
+/// an upload deleted after finishing still contributes its captured
+/// entry. Paths are empty strings when the template (or its
+/// automation settings) is absent; `status_name` is the PascalCase
+/// `UplStatus` member name `UploadView` serializes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinishedRecord {
+    pub guid: Uuid,
+    pub file_path: String,
+    pub status_name: String,
+    pub template_guid: Option<Uuid>,
+    pub template_name: Option<String>,
+    pub enable_automation: bool,
+    pub execute_after_each_path: String,
+    pub execute_after_template_path: String,
+    pub execute_after_all_path: String,
+}
+
+/// Session-scoped finished-upload records shared between the upload
+/// decorator sink, the session sink (clears on session-started) and
+/// the session-end callback. Callers wrap it in `Arc`.
+pub struct AutomationSessionState {
+    finished: std::sync::Mutex<Vec<FinishedRecord>>,
+}
+
+impl Default for AutomationSessionState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AutomationSessionState {
+    pub fn new() -> Self {
+        Self {
+            finished: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn clear(&self) {
+        lock_unpoisoned(&self.finished).clear();
+    }
+
+    pub fn records_snapshot(&self) -> Vec<FinishedRecord> {
+        lock_unpoisoned(&self.finished).clone()
+    }
+
+    fn append_record(&self, record: FinishedRecord) {
+        lock_unpoisoned(&self.finished).push(record);
+    }
+
+    fn records_for_template(&self, template_guid: Uuid) -> Vec<FinishedRecord> {
+        lock_unpoisoned(&self.finished)
+            .iter()
+            .filter(|record| record.template_guid == Some(template_guid))
+            .cloned()
+            .collect()
+    }
+}
+
+/// Decorator over the production upload sink: intercepts
+/// `UploadFinished` to capture a [`FinishedRecord`], fire the
+/// per-upload (`each`) and per-template (`template`) automation
+/// hooks, then forwards every event to the inner sink unchanged
+/// (including the taskbar stats handling inside
+/// `TauriUploadEventSink`). Firing goes through `fire_and_forget`
+/// threads, so a spacing wait never blocks the runner's emit;
+/// intercept failures are traced best-effort and never panic or
+/// swallow the event.
+pub struct AutomationHookSink {
+    inner: std::sync::Arc<dyn crate::youtube::UploadEventSink>,
+    store: std::sync::Arc<crate::persistence::save::ContentStore>,
+    tracer: std::sync::Arc<crate::tracer::Tracer>,
+    executor: std::sync::Arc<crate::automation::AutomationExecutor>,
+    session_state: std::sync::Arc<AutomationSessionState>,
+}
+
+impl AutomationHookSink {
+    pub fn new(
+        inner: std::sync::Arc<dyn crate::youtube::UploadEventSink>,
+        store: std::sync::Arc<crate::persistence::save::ContentStore>,
+        tracer: std::sync::Arc<crate::tracer::Tracer>,
+        executor: std::sync::Arc<crate::automation::AutomationExecutor>,
+        session_state: std::sync::Arc<AutomationSessionState>,
+    ) -> Self {
+        Self {
+            inner,
+            store,
+            tracer,
+            executor,
+            session_state,
+        }
+    }
+
+    fn intercept_finished(&self, upload_guid: Uuid) {
+        let graph = self.store.graph_snapshot();
+        let Some(upload) = graph.uploads_all.iter().find(|u| u.guid == upload_guid) else {
+            // Documented deviation: an upload absent from the snapshot
+            // (deleted mid-session) cannot be captured, so it stays
+            // out of every hook payload. Traced, never fatal.
+            self.tracer.trace(&format!(
+                "AutomationHookSink: upload {upload_guid} not found in graph snapshot at UploadFinished intercept; skipping automation record"
+            ));
+            return;
+        };
+        let template = upload
+            .template_id
+            .and_then(|template_id| graph.template_by_id(&template_id));
+        let settings = template.and_then(|t| t.automation_settings.as_ref());
+        let record = FinishedRecord {
+            guid: upload.guid,
+            file_path: upload.file_path.clone(),
+            status_name: upload.status.name().to_string(),
+            template_guid: upload.template_id,
+            template_name: template.map(|t| t.name.clone()),
+            enable_automation: template.is_some_and(|t| t.enable_automation),
+            execute_after_each_path: settings
+                .and_then(|s| s.execute_after_each_path.clone())
+                .unwrap_or_default(),
+            execute_after_template_path: settings
+                .and_then(|s| s.execute_after_template_path.clone())
+                .unwrap_or_default(),
+            execute_after_all_path: settings
+                .and_then(|s| s.execute_after_all_path.clone())
+                .unwrap_or_default(),
+        };
+        self.session_state.append_record(record.clone());
+
+        if record.enable_automation && !record.execute_after_each_path.trim().is_empty() {
+            self.executor.fire_and_forget(
+                self.store.clone(),
+                self.tracer.clone(),
+                record.execute_after_each_path.clone(),
+                "each".to_string(),
+                None,
+                vec![(record.file_path.clone(), record.status_name.clone())],
+            );
+        }
+
+        if record.enable_automation && !record.execute_after_template_path.trim().is_empty() {
+            if let Some(template_guid) = record.template_guid {
+                // C# `uploadFinished` predicate: every upload of this
+                // template is no longer ReadyForUpload (Paused and
+                // Failed count as done).
+                let all_done = graph
+                    .uploads_all
+                    .iter()
+                    .filter(|u| u.template_id == Some(template_guid))
+                    .all(|u| u.status != crate::domain::enums::UplStatus::ReadyForUpload);
+                if all_done {
+                    let uploaded_files = self
+                        .session_state
+                        .records_for_template(template_guid)
+                        .iter()
+                        .map(|r| (r.file_path.clone(), r.status_name.clone()))
+                        .collect();
+                    self.executor.fire_and_forget(
+                        self.store.clone(),
+                        self.tracer.clone(),
+                        record.execute_after_template_path.clone(),
+                        "template".to_string(),
+                        record.template_name.clone(),
+                        uploaded_files,
+                    );
+                }
+            }
+        }
+    }
+}
+
+impl crate::youtube::UploadEventSink for AutomationHookSink {
+    fn emit(&self, event: crate::youtube::UploadEvent) {
+        if let crate::youtube::UploadEvent::UploadFinished { upload_guid } = event {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.intercept_finished(upload_guid);
+            }));
+            if outcome.is_err() {
+                self.tracer.trace(&format!(
+                    "AutomationHookSink: intercept of UploadFinished for {upload_guid} failed; forwarding event anyway"
+                ));
+            }
+        }
+        self.inner.emit(event);
+    }
+}
+
 fn safe_emit<R, S>(app: &tauri::AppHandle<R>, event: &str, payload: S)
 where
     R: tauri::Runtime,
@@ -4381,13 +4568,19 @@ pub trait SessionEventSink: Send + Sync {
     fn session_finished(&self, payload: UploaderResultDto);
 }
 
-struct TauriSessionEventSink<R: tauri::Runtime>(pub tauri::AppHandle<R>);
+struct TauriSessionEventSink<R: tauri::Runtime> {
+    app: tauri::AppHandle<R>,
+    automation_state: std::sync::Arc<AutomationSessionState>,
+}
 
 impl<R: tauri::Runtime> SessionEventSink for TauriSessionEventSink<R> {
     fn session_started(&self) {
-        set_taskbar_progress(&self.0, tauri::window::ProgressBarStatus::Normal, Some(0));
+        // New session, clean slate: finished records never leak
+        // across sessions (C# clears `finishedUploads` at start).
+        self.automation_state.clear();
+        set_taskbar_progress(&self.app, tauri::window::ProgressBarStatus::Normal, Some(0));
         safe_emit(
-            &self.0,
+            &self.app,
             UPLOAD_SESSION_STARTED_EVENT,
             SessionStartedDto::default(),
         );
@@ -4396,7 +4589,7 @@ impl<R: tauri::Runtime> SessionEventSink for TauriSessionEventSink<R> {
     fn session_finished(&self, payload: UploaderResultDto) {
         // Deliberately does NOT reset the taskbar: `TaskbarResetGuard`
         // owns reset exclusively (RAII, panic-unwind safe).
-        safe_emit(&self.0, UPLOAD_SESSION_FINISHED_EVENT, payload);
+        safe_emit(&self.app, UPLOAD_SESSION_FINISHED_EVENT, payload);
     }
 }
 
@@ -4440,6 +4633,32 @@ impl Drop for SessionClaimGuard {
 
 fn already_running_error() -> String {
     format!("{ALREADY_RUNNING_ERROR_PREFIX}: an upload session is already active")
+}
+
+/// Test-only spawner for `test_state` executors: launches nothing,
+/// so no test can ever spawn a real process through
+/// `AppState.automation_executor` (production uses `CommandSpawner`).
+#[cfg(test)]
+struct NoopProcessSpawner;
+
+#[cfg(test)]
+impl crate::automation::ProcessSpawner for NoopProcessSpawner {
+    fn spawn(
+        &self,
+        _exe: &std::path::Path,
+        _arg: &std::path::Path,
+        _cwd: &std::path::Path,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Test-only automation executor (never `CommandSpawner`).
+#[cfg(test)]
+fn noop_automation_executor() -> std::sync::Arc<crate::automation::AutomationExecutor> {
+    std::sync::Arc::new(crate::automation::AutomationExecutor::new(
+        std::sync::Arc::new(NoopProcessSpawner),
+    ))
 }
 
 /// Pure gate + spawn seam. `start` (which production uses to spawn)
@@ -4500,15 +4719,136 @@ pub fn session_finished_for_runner_error(
     }
 }
 
+/// Context handed to the session-end hook after `session_finished`
+/// has been emitted, while the command-layer claim is still held.
+/// On the runner-error path `result` mirrors the emitted payload
+/// kind (`PersistFailed`/`ScheduleFailed` -> `DataSent`;
+/// `AlreadyRunning` -> `NoDataSent`, whose record list is empty so
+/// the final hooks no-op).
+pub struct SessionEndContext {
+    pub result: crate::youtube::UploaderResult,
+    pub upload_stopped: bool,
+}
+
+fn uploader_result_of(payload: &UploaderResultDto) -> crate::youtube::UploaderResult {
+    match payload.result {
+        UploaderResultKind::NothingDone => crate::youtube::UploaderResult::NothingDone,
+        UploaderResultKind::NoDataSent => crate::youtube::UploaderResult::NoDataSent,
+        UploaderResultKind::DataSent => crate::youtube::UploaderResult::DataSent,
+    }
+}
+
+/// Final automation hooks (C# `executelFinalAutomationExecutions`):
+/// gated on `result != NothingDone && !upload_stopped`. First the
+/// abort-template hook per distinct template that still has a
+/// `ReadyForUpload` upload in a fresh snapshot (payload from the
+/// captured records of that template, `templateName` set); then the
+/// `all` hook once per distinct executable path across all records
+/// (payload = every record, no template name). Gate fields come
+/// from the captured records. Decision-making runs synchronously
+/// here (the caller holds the session claim); the firing itself is
+/// fire-and-forget so spacing waits never block the session.
+pub fn fire_final_automation_hooks(
+    store: &std::sync::Arc<crate::persistence::save::ContentStore>,
+    tracer: &std::sync::Arc<crate::tracer::Tracer>,
+    executor: &std::sync::Arc<crate::automation::AutomationExecutor>,
+    session_state: &AutomationSessionState,
+    context: &SessionEndContext,
+) {
+    if context.result == crate::youtube::UploaderResult::NothingDone || context.upload_stopped {
+        return;
+    }
+    let records = session_state.records_snapshot();
+    if records.is_empty() {
+        return;
+    }
+    let graph = store.graph_snapshot();
+
+    // Distinct templates with finished records, first-seen order.
+    let mut template_guids: Vec<Uuid> = Vec::new();
+    for record in &records {
+        if let Some(template_guid) = record.template_guid {
+            if !template_guids.contains(&template_guid) {
+                template_guids.push(template_guid);
+            }
+        }
+    }
+
+    for template_guid in &template_guids {
+        let template_records: Vec<&FinishedRecord> = records
+            .iter()
+            .filter(|record| record.template_guid == Some(*template_guid))
+            .collect();
+        let Some(first) = template_records.first() else {
+            continue;
+        };
+        if !first.enable_automation || first.execute_after_template_path.trim().is_empty() {
+            continue;
+        }
+        let ready_remaining = graph.uploads_all.iter().any(|upload| {
+            upload.template_id == Some(*template_guid)
+                && upload.status == crate::domain::enums::UplStatus::ReadyForUpload
+        });
+        if !ready_remaining {
+            continue;
+        }
+        let uploaded_files = template_records
+            .iter()
+            .map(|record| (record.file_path.clone(), record.status_name.clone()))
+            .collect();
+        executor.fire_and_forget(
+            store.clone(),
+            tracer.clone(),
+            first.execute_after_template_path.clone(),
+            "template".to_string(),
+            first.template_name.clone(),
+            uploaded_files,
+        );
+    }
+
+    // `all`: one firing per distinct executable path across all
+    // records (the same exe configured on several templates fires
+    // once, with every record in the payload).
+    let mut all_exes: Vec<String> = Vec::new();
+    for record in &records {
+        if record.enable_automation
+            && !record.execute_after_all_path.trim().is_empty()
+            && !all_exes.contains(&record.execute_after_all_path)
+        {
+            all_exes.push(record.execute_after_all_path.clone());
+        }
+    }
+    if !all_exes.is_empty() {
+        let uploaded_files: Vec<(String, String)> = records
+            .iter()
+            .map(|record| (record.file_path.clone(), record.status_name.clone()))
+            .collect();
+        for exe_path in all_exes {
+            executor.fire_and_forget(
+                store.clone(),
+                tracer.clone(),
+                exe_path,
+                "all".to_string(),
+                None,
+                uploaded_files.clone(),
+            );
+        }
+    }
+}
+
 /// Session ordering + exactly-once + claim-release core. The `run`
 /// output remains the raw runner `Result`; both `Ok` and `Err` are
-/// converted to one session-finished payload. `_claim_guard` releases
-/// on every normal and panic-unwind exit.
+/// converted to one session-finished payload. After that emission —
+/// and before `_claim_guard` drops — `on_session_end` (when given)
+/// runs inside the claim, so final-hook traversal cannot race a new
+/// session. `_claim_guard` releases on every normal and panic-unwind
+/// exit; a panicking hook is caught and swallowed.
 pub async fn run_upload_session_with<E, F, Fut, U>(
     events: &E,
     claim_guard: SessionClaimGuard,
     run: F,
     upload_stopped: U,
+    on_session_end: Option<&(dyn Fn(&SessionEndContext) + Sync)>,
 ) -> UploaderResultDto
 where
     E: SessionEventSink + ?Sized,
@@ -4522,11 +4862,22 @@ where
     events.session_started();
     let runner_result = run().await;
     let stopped = upload_stopped();
-    let payload = match runner_result {
-        Ok(result) => session_finished_for_runner_result(result, stopped),
-        Err(error) => session_finished_for_runner_error(&error, stopped),
+    let (payload, result) = match runner_result {
+        Ok(result) => (session_finished_for_runner_result(result, stopped), result),
+        Err(error) => {
+            let payload = session_finished_for_runner_error(&error, stopped);
+            let result = uploader_result_of(&payload);
+            (payload, result)
+        }
     };
     events.session_finished(payload);
+    if let Some(hook) = on_session_end {
+        let context = SessionEndContext {
+            result,
+            upload_stopped: stopped,
+        };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(&context)));
+    }
     payload
 }
 
@@ -4641,6 +4992,8 @@ where
     let runner = std::sync::Arc::clone(&state.runner);
     let store = std::sync::Arc::clone(&state.store);
     let tracer = std::sync::Arc::clone(&state.tracer);
+    let automation_executor = std::sync::Arc::clone(&state.automation_executor);
+    let automation_session_state = std::sync::Arc::clone(&state.automation_session_state);
     let session_claim = std::sync::Arc::clone(&state.session_claim);
 
     start_uploads_with(&session_claim, move |claim_guard| {
@@ -4648,6 +5001,8 @@ where
         let runner = std::sync::Arc::clone(&runner);
         let store = std::sync::Arc::clone(&store);
         let tracer = std::sync::Arc::clone(&tracer);
+        let automation_executor = std::sync::Arc::clone(&automation_executor);
+        let automation_session_state = std::sync::Arc::clone(&automation_session_state);
         let _session_task = tauri::async_runtime::spawn(async move {
             let params = {
                 let settings = store.settings_snapshot();
@@ -4660,9 +5015,28 @@ where
                     credentials,
                 }
             };
-            let events = TauriSessionEventSink(app.clone());
+            let events = TauriSessionEventSink {
+                app: app.clone(),
+                automation_state: std::sync::Arc::clone(&automation_session_state),
+            };
             let runner_for_run = std::sync::Arc::clone(&runner);
             let runner_for_status = std::sync::Arc::clone(&runner);
+            // Final automation hooks: invoked by
+            // `run_upload_session_with` after the session-finished
+            // emission, while the claim is still held.
+            let final_store = std::sync::Arc::clone(&store);
+            let final_tracer = std::sync::Arc::clone(&tracer);
+            let final_executor = std::sync::Arc::clone(&automation_executor);
+            let final_session_state = std::sync::Arc::clone(&automation_session_state);
+            let on_session_end = move |context: &SessionEndContext| {
+                fire_final_automation_hooks(
+                    &final_store,
+                    &final_tracer,
+                    &final_executor,
+                    &final_session_state,
+                    context,
+                );
+            };
             // Scoped to the session call: dropping the guard (normal
             // return, `Err`, or panic unwind) always hides the
             // taskbar progress bar.
@@ -4680,6 +5054,7 @@ where
                 claim_guard,
                 move || async move { runner_for_run.run(&params).await },
                 move || runner_for_status.upload_stopped(),
+                Some(&on_session_end as &(dyn Fn(&SessionEndContext) + Sync)),
             )
             .await;
         });
@@ -4830,6 +5205,8 @@ mod tests {
             auto_set_notify: Arc::new(tokio::sync::Notify::new()),
             auto_set_cancel: tokio_util::sync::CancellationToken::new(),
             resume_uploads: std::sync::atomic::AtomicBool::new(true),
+            automation_executor: noop_automation_executor(),
+            automation_session_state: Arc::new(AutomationSessionState::new()),
         }
     }
 
@@ -6944,6 +7321,873 @@ mod tests {
         let view = get_settings_impl(&state);
         assert_eq!(view.last_auto_add_to_playlist, dotnet_min_naive());
     }
+
+    // --- Phase 6b automation hook wiring ---
+    //
+    // All spawns go through a recording fake `ProcessSpawner`; no
+    // test ever launches a real executable (the production
+    // `CommandSpawner` is never constructed here).
+    use crate::youtube::UploadEventSink as _;
+
+    #[derive(Clone)]
+    struct HookSpawnCall {
+        exe: std::path::PathBuf,
+        arg: std::path::PathBuf,
+        cwd: std::path::PathBuf,
+    }
+
+    #[derive(Default)]
+    struct HookRecorder {
+        calls: std::sync::Mutex<Vec<HookSpawnCall>>,
+    }
+
+    struct HookRecordingSpawner {
+        recorder: Arc<HookRecorder>,
+    }
+
+    impl crate::automation::ProcessSpawner for HookRecordingSpawner {
+        fn spawn(
+            &self,
+            exe: &std::path::Path,
+            arg: &std::path::Path,
+            cwd: &std::path::Path,
+        ) -> Result<(), String> {
+            self.recorder.calls.lock().unwrap().push(HookSpawnCall {
+                exe: exe.to_path_buf(),
+                arg: arg.to_path_buf(),
+                cwd: cwd.to_path_buf(),
+            });
+            Ok(())
+        }
+    }
+
+    fn hook_executor() -> (
+        Arc<crate::automation::AutomationExecutor>,
+        Arc<HookRecorder>,
+    ) {
+        let recorder = Arc::new(HookRecorder::default());
+        let spawner: Arc<dyn crate::automation::ProcessSpawner> = Arc::new(HookRecordingSpawner {
+            recorder: recorder.clone(),
+        });
+        (
+            Arc::new(crate::automation::AutomationExecutor::new(spawner)),
+            recorder,
+        )
+    }
+
+    fn hook_calls(recorder: &HookRecorder) -> Vec<HookSpawnCall> {
+        recorder.calls.lock().unwrap().clone()
+    }
+
+    /// Polls the recording fake (fire_and_forget threads) with a deadline.
+    fn wait_for_hook_calls(recorder: &HookRecorder, expected: usize) -> Vec<HookSpawnCall> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let calls = hook_calls(recorder);
+            if calls.len() >= expected || std::time::Instant::now() >= deadline {
+                return calls;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Bounded negative wait: proves no further hook thread spawns.
+    fn assert_hook_calls_settled(recorder: &HookRecorder, expected: usize) {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        assert_eq!(
+            hook_calls(recorder).len(),
+            expected,
+            "hook spawn count settled at {expected}"
+        );
+    }
+
+    fn hook_payload(call: &HookSpawnCall) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(&call.arg).unwrap()).unwrap()
+    }
+
+    struct RecordingUploadSink {
+        events: Arc<std::sync::Mutex<Vec<crate::youtube::UploadEvent>>>,
+    }
+
+    impl RecordingUploadSink {
+        fn new() -> (
+            Self,
+            Arc<std::sync::Mutex<Vec<crate::youtube::UploadEvent>>>,
+        ) {
+            let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+            (
+                Self {
+                    events: events.clone(),
+                },
+                events,
+            )
+        }
+    }
+
+    impl crate::youtube::UploadEventSink for RecordingUploadSink {
+        fn emit(&self, event: crate::youtube::UploadEvent) {
+            self.events.lock().unwrap().push(event);
+        }
+    }
+
+    fn hook_template(
+        guid: Uuid,
+        name: &str,
+        enable_automation: bool,
+        each_path: Option<&str>,
+        template_path: Option<&str>,
+        all_path: Option<&str>,
+    ) -> crate::domain::template::Template {
+        crate::domain::template::Template {
+            guid,
+            created: stamp(),
+            last_modified: stamp(),
+            name: name.to_string(),
+            title: None,
+            description: None,
+            tags: Vec::new(),
+            visibility: Visibility::Private,
+            upload_ids: Vec::new(),
+            image_file_path: None,
+            template_mode: crate::domain::enums::TemplateMode::FolderBased,
+            root_folder_path: None,
+            part_of_file_name: None,
+            thumbnail_folder_path: None,
+            thumbnail_fallback_file_path: None,
+            is_default: false,
+            placeholder_folder_path: None,
+            playlist_id: None,
+            use_publish_at_schedule: false,
+            publish_at_schedule: None,
+            set_playlist_after_publication: false,
+            video_language: None,
+            description_language: None,
+            category_id: None,
+            youtube_account_id: Uuid::parse_str(ACCT).unwrap(),
+            enable_automation,
+            automation_settings: Some(crate::domain::automation_settings::AutomationSettings {
+                execute_after_each_path: each_path.map(str::to_string),
+                execute_after_template_path: template_path.map(str::to_string),
+                execute_after_all_path: all_path.map(str::to_string),
+                ..Default::default()
+            }),
+        }
+    }
+
+    fn hook_upload(
+        guid: Uuid,
+        file_path: &str,
+        template_id: Option<Uuid>,
+        status: UplStatus,
+    ) -> Upload {
+        Upload {
+            guid,
+            created: stamp(),
+            last_modified: stamp(),
+            upload_start: None,
+            upload_end: None,
+            file_path: file_path.to_string(),
+            thumbnail_file_path: None,
+            playlist_id: None,
+            template_id,
+            status,
+            status_on_deserialization: None,
+            publish_at: None,
+            status_information: Vec::new(),
+            title: "Hook Upload".to_string(),
+            description: None,
+            tags: Vec::new(),
+            visibility: Visibility::Private,
+            resumable_session_uri: None,
+            bytes_sent: 0,
+            video_id: None,
+            not_exists_on_youtube: false,
+            video_language: None,
+            description_language: None,
+            category_id: None,
+            youtube_account_id: Uuid::parse_str(ACCT).unwrap(),
+        }
+    }
+
+    fn replace_hook_graph(
+        store: &ContentStore,
+        templates: Vec<crate::domain::template::Template>,
+        uploads: Vec<Upload>,
+    ) {
+        let order = uploads.iter().map(|upload| upload.guid).collect();
+        store.replace_graph(ContentGraph {
+            accounts: Vec::new(),
+            playlists: Vec::new(),
+            templates,
+            uploads_all: uploads,
+            upload_list_order: order,
+        });
+    }
+
+    fn hook_store_with(
+        dir: &std::path::Path,
+        templates: Vec<crate::domain::template::Template>,
+        uploads: Vec<Upload>,
+    ) -> Arc<ContentStore> {
+        let store = ContentStore::new_arc(StoragePaths::from_dir(dir.to_path_buf()));
+        replace_hook_graph(&store, templates, uploads);
+        store
+    }
+
+    fn hook_sink(
+        store: Arc<ContentStore>,
+        tracer: Arc<Tracer>,
+        executor: Arc<crate::automation::AutomationExecutor>,
+        session_state: Arc<AutomationSessionState>,
+    ) -> (
+        AutomationHookSink,
+        Arc<std::sync::Mutex<Vec<crate::youtube::UploadEvent>>>,
+    ) {
+        let (inner, events) = RecordingUploadSink::new();
+        (
+            AutomationHookSink::new(Arc::new(inner), store, tracer, executor, session_state),
+            events,
+        )
+    }
+
+    fn finished_event(guid: Uuid) -> crate::youtube::UploadEvent {
+        crate::youtube::UploadEvent::UploadFinished { upload_guid: guid }
+    }
+
+    #[test]
+    fn phase6b_each_hook_fires_once_per_finished_upload_with_single_file_payload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let template_id = Uuid::from_u128(0x61);
+        let u1 = Uuid::from_u128(0x611);
+        let u2 = Uuid::from_u128(0x612);
+        let each_exe = tmp.path().join("hooks").join("each.exe");
+        let template = hook_template(
+            template_id,
+            "Tpl Hooks",
+            true,
+            Some(&each_exe.to_string_lossy()),
+            None,
+            None,
+        );
+        let store = hook_store_with(
+            tmp.path(),
+            vec![template],
+            vec![
+                hook_upload(
+                    u1,
+                    r"C:\Videos\a.mkv",
+                    Some(template_id),
+                    UplStatus::Finished,
+                ),
+                hook_upload(
+                    u2,
+                    r"C:\Videos\b.mkv",
+                    Some(template_id),
+                    UplStatus::Finished,
+                ),
+            ],
+        );
+        let (executor, recorder) = hook_executor();
+        let session_state = Arc::new(AutomationSessionState::new());
+        let (sink, inner_events) = hook_sink(
+            store,
+            Arc::new(Tracer::new()),
+            executor,
+            session_state.clone(),
+        );
+
+        sink.emit(finished_event(u1));
+        sink.emit(finished_event(u2));
+
+        let calls = wait_for_hook_calls(&recorder, 2);
+        assert_eq!(calls.len(), 2, "each hook fired once per finished upload");
+        for call in &calls {
+            assert_eq!(call.exe, each_exe);
+            assert_eq!(call.cwd, tmp.path().join("hooks"));
+        }
+        let mut payloads: Vec<serde_json::Value> = calls.iter().map(hook_payload).collect();
+        payloads.sort_by_key(|value| value.to_string());
+        assert_eq!(
+            payloads[0],
+            serde_json::json!({"uploadedFiles": {r"C:\Videos\a.mkv": "Finished"}})
+        );
+        assert_eq!(
+            payloads[1],
+            serde_json::json!({"uploadedFiles": {r"C:\Videos\b.mkv": "Finished"}})
+        );
+        // Forwarding to the inner sink is unchanged and in order.
+        assert_eq!(
+            *inner_events.lock().unwrap(),
+            vec![finished_event(u1), finished_event(u2)]
+        );
+        assert_eq!(session_state.records_snapshot().len(), 2);
+    }
+
+    #[test]
+    fn phase6b_template_hook_fires_only_when_last_non_ready_completes_paused_counts_done() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t1 = Uuid::from_u128(0x62);
+        let t2 = Uuid::from_u128(0x63);
+        let (u1, u2, u3, u4) = (
+            Uuid::from_u128(0x621),
+            Uuid::from_u128(0x622),
+            Uuid::from_u128(0x623),
+            Uuid::from_u128(0x624),
+        );
+        let template_exe = tmp.path().join("hooks").join("template.exe");
+        let tpl1 = hook_template(
+            t1,
+            "Tpl One",
+            true,
+            None,
+            Some(&template_exe.to_string_lossy()),
+            None,
+        );
+        let tpl2 = hook_template(t2, "Tpl Two", true, None, None, None);
+        let store = hook_store_with(
+            tmp.path(),
+            vec![tpl1.clone(), tpl2.clone()],
+            vec![
+                hook_upload(
+                    u1,
+                    r"C:\Videos\one.mkv",
+                    Some(t1),
+                    UplStatus::ReadyForUpload,
+                ),
+                hook_upload(
+                    u2,
+                    r"C:\Videos\two.mkv",
+                    Some(t1),
+                    UplStatus::ReadyForUpload,
+                ),
+                // Paused siblings count as done (C# predicate parity).
+                hook_upload(u3, r"C:\Videos\three.mkv", Some(t1), UplStatus::Paused),
+                hook_upload(u4, r"C:\Videos\four.mkv", Some(t2), UplStatus::Finished),
+            ],
+        );
+        let (executor, recorder) = hook_executor();
+        let session_state = Arc::new(AutomationSessionState::new());
+        let (sink, inner_events) = hook_sink(
+            store.clone(),
+            Arc::new(Tracer::new()),
+            executor,
+            session_state.clone(),
+        );
+
+        // Another template completing must not fire Tpl One's template hook
+        // while Tpl One still has a ReadyForUpload upload.
+        sink.emit(finished_event(u4));
+        assert_hook_calls_settled(&recorder, 0);
+
+        // First Tpl One completion: u2 still Ready, no fire.
+        replace_hook_graph(
+            &store,
+            vec![tpl1.clone(), tpl2.clone()],
+            vec![
+                hook_upload(u1, r"C:\Videos\one.mkv", Some(t1), UplStatus::Finished),
+                hook_upload(
+                    u2,
+                    r"C:\Videos\two.mkv",
+                    Some(t1),
+                    UplStatus::ReadyForUpload,
+                ),
+                hook_upload(u3, r"C:\Videos\three.mkv", Some(t1), UplStatus::Paused),
+                hook_upload(u4, r"C:\Videos\four.mkv", Some(t2), UplStatus::Finished),
+            ],
+        );
+        sink.emit(finished_event(u1));
+        assert_hook_calls_settled(&recorder, 0);
+
+        // Last non-ready completion: template hook fires once with the
+        // session records of this template only (u4 of Tpl Two excluded).
+        replace_hook_graph(
+            &store,
+            vec![tpl1, tpl2],
+            vec![
+                hook_upload(u1, r"C:\Videos\one.mkv", Some(t1), UplStatus::Finished),
+                hook_upload(u2, r"C:\Videos\two.mkv", Some(t1), UplStatus::Finished),
+                hook_upload(u3, r"C:\Videos\three.mkv", Some(t1), UplStatus::Paused),
+                hook_upload(u4, r"C:\Videos\four.mkv", Some(t2), UplStatus::Finished),
+            ],
+        );
+        sink.emit(finished_event(u2));
+
+        let calls = wait_for_hook_calls(&recorder, 1);
+        assert_eq!(calls.len(), 1, "template hook fired exactly once");
+        assert_eq!(calls[0].exe, template_exe);
+        assert_eq!(
+            hook_payload(&calls[0]),
+            serde_json::json!({
+                "templateName": "Tpl One",
+                "uploadedFiles": {
+                    r"C:\Videos\one.mkv": "Finished",
+                    r"C:\Videos\two.mkv": "Finished",
+                },
+            })
+        );
+        assert_eq!(inner_events.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn phase6b_disabled_automation_fires_nothing_and_finals_stay_silent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let template_id = Uuid::from_u128(0x64);
+        let u1 = Uuid::from_u128(0x641);
+        let exe = |name: &str| {
+            tmp.path()
+                .join("hooks")
+                .join(name)
+                .to_string_lossy()
+                .into_owned()
+        };
+        let template = hook_template(
+            template_id,
+            "Tpl Disabled",
+            false,
+            Some(&exe("each.exe")),
+            Some(&exe("template.exe")),
+            Some(&exe("all.exe")),
+        );
+        let store = hook_store_with(
+            tmp.path(),
+            vec![template],
+            vec![hook_upload(
+                u1,
+                r"C:\Videos\a.mkv",
+                Some(template_id),
+                UplStatus::Finished,
+            )],
+        );
+        let (executor, recorder) = hook_executor();
+        let session_state = Arc::new(AutomationSessionState::new());
+        let tracer = Arc::new(Tracer::new());
+        let (sink, _inner_events) = hook_sink(
+            store.clone(),
+            tracer.clone(),
+            executor.clone(),
+            session_state.clone(),
+        );
+
+        sink.emit(finished_event(u1));
+        assert_hook_calls_settled(&recorder, 0);
+        // The record is still captured (finals gate on the captured flag).
+        let records = session_state.records_snapshot();
+        assert_eq!(records.len(), 1);
+        assert!(!records[0].enable_automation);
+
+        fire_final_automation_hooks(
+            &store,
+            &tracer,
+            &executor,
+            &session_state,
+            &SessionEndContext {
+                result: crate::youtube::UploaderResult::DataSent,
+                upload_stopped: false,
+            },
+        );
+        assert_hook_calls_settled(&recorder, 0);
+    }
+
+    #[test]
+    fn phase6b_session_started_clears_finished_records_no_cross_session_leakage() {
+        let tmp = tempfile::tempdir().unwrap();
+        let template_id = Uuid::from_u128(0x65);
+        let (u1, u2) = (Uuid::from_u128(0x651), Uuid::from_u128(0x652));
+        let each_exe = tmp.path().join("hooks").join("each.exe");
+        let template = hook_template(
+            template_id,
+            "Tpl Hooks",
+            true,
+            Some(&each_exe.to_string_lossy()),
+            None,
+            None,
+        );
+        let store = hook_store_with(
+            tmp.path(),
+            vec![template],
+            vec![
+                hook_upload(
+                    u1,
+                    r"C:\Videos\a.mkv",
+                    Some(template_id),
+                    UplStatus::Finished,
+                ),
+                hook_upload(
+                    u2,
+                    r"C:\Videos\b.mkv",
+                    Some(template_id),
+                    UplStatus::Finished,
+                ),
+            ],
+        );
+        let (executor, recorder) = hook_executor();
+        let session_state = Arc::new(AutomationSessionState::new());
+        let (sink, _inner_events) = hook_sink(
+            store,
+            Arc::new(Tracer::new()),
+            executor,
+            session_state.clone(),
+        );
+
+        sink.emit(finished_event(u1));
+        assert_eq!(
+            session_state
+                .records_snapshot()
+                .iter()
+                .map(|record| record.guid)
+                .collect::<Vec<_>>(),
+            vec![u1]
+        );
+        assert_eq!(wait_for_hook_calls(&recorder, 1).len(), 1);
+
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let session_sink = TauriSessionEventSink {
+            app: app.handle().clone(),
+            automation_state: session_state.clone(),
+        };
+        session_sink.session_started();
+        assert!(session_state.records_snapshot().is_empty());
+
+        sink.emit(finished_event(u2));
+        assert_eq!(
+            session_state
+                .records_snapshot()
+                .iter()
+                .map(|record| record.guid)
+                .collect::<Vec<_>>(),
+            vec![u2],
+            "second session holds only its own record"
+        );
+    }
+
+    /// Two templates, one finished upload each, both configured with the
+    /// same `all` exe; records seeded through the decorator.
+    fn seed_two_template_finished(
+        dir: &std::path::Path,
+        all_exe: &str,
+    ) -> (
+        Arc<ContentStore>,
+        Arc<Tracer>,
+        Arc<crate::automation::AutomationExecutor>,
+        Arc<HookRecorder>,
+        Arc<AutomationSessionState>,
+    ) {
+        let t1 = Uuid::from_u128(0x66);
+        let t2 = Uuid::from_u128(0x67);
+        let (u1, u2) = (Uuid::from_u128(0x661), Uuid::from_u128(0x671));
+        let store = hook_store_with(
+            dir,
+            vec![
+                hook_template(t1, "Tpl A", true, None, None, Some(all_exe)),
+                hook_template(t2, "Tpl B", true, None, None, Some(all_exe)),
+            ],
+            vec![
+                hook_upload(u1, r"C:\Videos\a.mkv", Some(t1), UplStatus::Finished),
+                hook_upload(u2, r"C:\Videos\b.mkv", Some(t2), UplStatus::Finished),
+            ],
+        );
+        let (executor, recorder) = hook_executor();
+        let session_state = Arc::new(AutomationSessionState::new());
+        let tracer = Arc::new(Tracer::new());
+        let (sink, _inner_events) = hook_sink(
+            store.clone(),
+            tracer.clone(),
+            executor.clone(),
+            session_state.clone(),
+        );
+        sink.emit(finished_event(u1));
+        sink.emit(finished_event(u2));
+        assert_eq!(session_state.records_snapshot().len(), 2);
+        assert!(hook_calls(&recorder).is_empty(), "no each/template paths");
+        (store, tracer, executor, recorder, session_state)
+    }
+
+    #[test]
+    fn phase6b_final_all_hook_dedupes_same_exe_across_templates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let all_exe = tmp.path().join("hooks").join("all.exe");
+        let (store, tracer, executor, recorder, session_state) =
+            seed_two_template_finished(tmp.path(), &all_exe.to_string_lossy());
+
+        fire_final_automation_hooks(
+            &store,
+            &tracer,
+            &executor,
+            &session_state,
+            &SessionEndContext {
+                result: crate::youtube::UploaderResult::DataSent,
+                upload_stopped: false,
+            },
+        );
+
+        let calls = wait_for_hook_calls(&recorder, 1);
+        assert_eq!(calls.len(), 1, "shared all exe fired exactly once");
+        assert_eq!(calls[0].exe, all_exe);
+        assert_eq!(
+            hook_payload(&calls[0]),
+            serde_json::json!({
+                "uploadedFiles": {
+                    r"C:\Videos\a.mkv": "Finished",
+                    r"C:\Videos\b.mkv": "Finished",
+                },
+            })
+        );
+        assert_hook_calls_settled(&recorder, 1);
+    }
+
+    #[test]
+    fn phase6b_final_hooks_suppressed_by_nothing_done_gate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let all_exe = tmp.path().join("hooks").join("all.exe");
+        let (store, tracer, executor, recorder, session_state) =
+            seed_two_template_finished(tmp.path(), &all_exe.to_string_lossy());
+
+        fire_final_automation_hooks(
+            &store,
+            &tracer,
+            &executor,
+            &session_state,
+            &SessionEndContext {
+                result: crate::youtube::UploaderResult::NothingDone,
+                upload_stopped: false,
+            },
+        );
+
+        assert_hook_calls_settled(&recorder, 0);
+    }
+
+    #[test]
+    fn phase6b_final_hooks_suppressed_when_upload_stopped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let all_exe = tmp.path().join("hooks").join("all.exe");
+        let (store, tracer, executor, recorder, session_state) =
+            seed_two_template_finished(tmp.path(), &all_exe.to_string_lossy());
+
+        fire_final_automation_hooks(
+            &store,
+            &tracer,
+            &executor,
+            &session_state,
+            &SessionEndContext {
+                result: crate::youtube::UploaderResult::DataSent,
+                upload_stopped: true,
+            },
+        );
+
+        assert_hook_calls_settled(&recorder, 0);
+    }
+
+    #[test]
+    fn phase6b_abort_template_hook_fires_only_for_template_with_ready_remaining() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (t1, t2) = (Uuid::from_u128(0x68), Uuid::from_u128(0x69));
+        let (u1, u2, u3, u4) = (
+            Uuid::from_u128(0x681),
+            Uuid::from_u128(0x682),
+            Uuid::from_u128(0x691),
+            Uuid::from_u128(0x692),
+        );
+        let tpl1_exe = tmp.path().join("hooks").join("t1-template.exe");
+        let tpl2_exe = tmp.path().join("hooks").join("t2-template.exe");
+        let tpl1 = hook_template(
+            t1,
+            "Tpl Abort",
+            true,
+            None,
+            Some(&tpl1_exe.to_string_lossy()),
+            None,
+        );
+        let tpl2 = hook_template(
+            t2,
+            "Tpl Done",
+            true,
+            None,
+            Some(&tpl2_exe.to_string_lossy()),
+            None,
+        );
+        let store = hook_store_with(
+            tmp.path(),
+            vec![tpl1.clone(), tpl2.clone()],
+            vec![
+                hook_upload(u1, r"C:\Videos\a.mkv", Some(t1), UplStatus::Finished),
+                hook_upload(u2, r"C:\Videos\b.mkv", Some(t1), UplStatus::ReadyForUpload),
+                hook_upload(u3, r"C:\Videos\c.mkv", Some(t2), UplStatus::Finished),
+                hook_upload(u4, r"C:\Videos\d.mkv", Some(t2), UplStatus::ReadyForUpload),
+            ],
+        );
+        let (executor, recorder) = hook_executor();
+        let session_state = Arc::new(AutomationSessionState::new());
+        let tracer = Arc::new(Tracer::new());
+        let (sink, _inner_events) = hook_sink(
+            store.clone(),
+            tracer.clone(),
+            executor.clone(),
+            session_state.clone(),
+        );
+        sink.emit(finished_event(u1));
+        sink.emit(finished_event(u3));
+        assert!(
+            hook_calls(&recorder).is_empty(),
+            "both templates still have Ready uploads: no template hook yet"
+        );
+
+        // Tpl Done's remaining upload leaves ReadyForUpload without an
+        // intercept (only records count for the payload; the fresh
+        // snapshot decides the abort condition).
+        replace_hook_graph(
+            &store,
+            vec![tpl1, tpl2],
+            vec![
+                hook_upload(u1, r"C:\Videos\a.mkv", Some(t1), UplStatus::Finished),
+                hook_upload(u2, r"C:\Videos\b.mkv", Some(t1), UplStatus::ReadyForUpload),
+                hook_upload(u3, r"C:\Videos\c.mkv", Some(t2), UplStatus::Finished),
+                hook_upload(u4, r"C:\Videos\d.mkv", Some(t2), UplStatus::Finished),
+            ],
+        );
+
+        fire_final_automation_hooks(
+            &store,
+            &tracer,
+            &executor,
+            &session_state,
+            &SessionEndContext {
+                result: crate::youtube::UploaderResult::DataSent,
+                upload_stopped: false,
+            },
+        );
+
+        let calls = wait_for_hook_calls(&recorder, 1);
+        assert_eq!(calls.len(), 1, "only the aborted template fired");
+        assert_eq!(calls[0].exe, tpl1_exe);
+        assert_eq!(
+            hook_payload(&calls[0]),
+            serde_json::json!({
+                "templateName": "Tpl Abort",
+                "uploadedFiles": {r"C:\Videos\a.mkv": "Finished"},
+            })
+        );
+        assert_hook_calls_settled(&recorder, 1);
+    }
+
+    #[test]
+    fn phase6b_snapshot_miss_records_nothing_traces_and_still_forwards() {
+        let tmp = tempfile::tempdir().unwrap();
+        let absent = Uuid::from_u128(0x9999);
+        let store = hook_store_with(tmp.path(), Vec::new(), Vec::new());
+        let (executor, recorder) = hook_executor();
+        let session_state = Arc::new(AutomationSessionState::new());
+        let tracer = Arc::new(Tracer::new());
+        let mut settings = UserSettings::default();
+        settings.trace = true;
+        tracer.init(&settings, tmp.path());
+        let (sink, inner_events) = hook_sink(store, tracer, executor, session_state.clone());
+
+        sink.emit(finished_event(absent));
+
+        assert!(session_state.records_snapshot().is_empty());
+        assert_eq!(*inner_events.lock().unwrap(), vec![finished_event(absent)]);
+        assert_hook_calls_settled(&recorder, 0);
+
+        let mut trace_text = String::new();
+        for entry in std::fs::read_dir(tmp.path()).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("trace_") && name.ends_with(".txt") {
+                trace_text.push_str(&std::fs::read_to_string(entry.path()).unwrap());
+            }
+        }
+        assert!(
+            trace_text.contains("AutomationHookSink") && trace_text.contains(&absent.to_string()),
+            "snapshot-miss is traced: {trace_text:?}"
+        );
+    }
+
+    struct RecordingSessionSink {
+        log: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl SessionEventSink for RecordingSessionSink {
+        fn session_started(&self) {
+            self.log.lock().unwrap().push("started".to_string());
+        }
+
+        fn session_finished(&self, payload: UploaderResultDto) {
+            self.log.lock().unwrap().push(format!(
+                "finished:data_sent={}:stopped={}",
+                payload.data_sent, payload.upload_stopped
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn phase6b_session_end_hook_runs_after_finished_while_claim_held() {
+        let claim = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let guard = SessionClaimGuard::try_acquire(claim.clone()).unwrap();
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = RecordingSessionSink { log: log.clone() };
+
+        let claim_in_hook = claim.clone();
+        let log_in_hook = log.clone();
+        let hook = move |context: &SessionEndContext| {
+            log_in_hook.lock().unwrap().push(format!(
+                "hook:data_sent={}:claim_held={}",
+                context.result == crate::youtube::UploaderResult::DataSent,
+                claim_in_hook.load(std::sync::atomic::Ordering::SeqCst)
+            ));
+        };
+
+        let payload = run_upload_session_with(
+            &sink,
+            guard,
+            || async { Ok(crate::youtube::UploaderResult::DataSent) },
+            || false,
+            Some(&hook as &(dyn Fn(&SessionEndContext) + Sync)),
+        )
+        .await;
+
+        assert!(payload.data_sent);
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                "started".to_string(),
+                "finished:data_sent=true:stopped=false".to_string(),
+                "hook:data_sent=true:claim_held=true".to_string(),
+            ]
+        );
+        assert!(
+            !claim.load(std::sync::atomic::Ordering::SeqCst),
+            "claim released only after the session-end hook returned"
+        );
+    }
+
+    #[tokio::test]
+    async fn phase6b_session_end_hook_none_is_mechanical_noop() {
+        let claim = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let guard = SessionClaimGuard::try_acquire(claim.clone()).unwrap();
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = RecordingSessionSink { log: log.clone() };
+
+        let payload = run_upload_session_with(
+            &sink,
+            guard,
+            || async { Ok(crate::youtube::UploaderResult::NoDataSent) },
+            || true,
+            None,
+        )
+        .await;
+
+        assert!(!payload.data_sent);
+        assert!(payload.upload_stopped);
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                "started".to_string(),
+                "finished:data_sent=false:stopped=true".to_string(),
+            ]
+        );
+        assert!(!claim.load(std::sync::atomic::Ordering::SeqCst));
+    }
 }
 
 #[cfg(test)]
@@ -7014,6 +8258,8 @@ mod task3_tests {
             auto_set_notify: Arc::new(tokio::sync::Notify::new()),
             auto_set_cancel: tokio_util::sync::CancellationToken::new(),
             resume_uploads: std::sync::atomic::AtomicBool::new(true),
+            automation_executor: noop_automation_executor(),
+            automation_session_state: Arc::new(AutomationSessionState::new()),
         }
     }
 

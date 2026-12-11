@@ -183,6 +183,7 @@ fn session_events_payload_shapes_and_exactly_once_ordering() {
             Err(UploadRunnerError::AlreadyRunning)
         },
         || false,
+        None,
     ));
 
     assert_eq!(payload.result, UploaderResultKind::NoDataSent);
