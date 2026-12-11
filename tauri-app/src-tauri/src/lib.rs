@@ -222,12 +222,18 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
-                // Flush pending debounced saves synchronously BEFORE
-                // exit proceeds. Deliberately no `prevent_default()`:
-                // the close continues right after the flush.
                 if let Some(state) = window.app_handle().try_state::<AppState>() {
+                    // Phase 6a teardown order (design §4.4): stop the
+                    // auto-playlist scheduler timer first, then flush
+                    // pending debounced saves synchronously BEFORE exit
+                    // proceeds. The sleep-inhibition owner is
+                    // session-scoped RAII; process exit reclaims its
+                    // thread, so it needs no addition here.
+                    state.inner().auto_set_cancel.cancel();
                     flush_pending_saves(state.inner());
                 }
+                // Deliberately no `prevent_default()`: the close
+                // continues right after the flush.
             }
         })
         .invoke_handler(tauri::generate_handler![
