@@ -9,6 +9,7 @@ import {
   applySlotChange,
   cloneSchedule,
   computeEnablement,
+  errorMessage,
   monthlyRelativeEnablementKey,
   monthlyRelativeSlotsOf,
   parseFrequencyAttempt,
@@ -29,8 +30,9 @@ export interface ScheduleEditorDialogProps {
   /** Current local wall clock, wire form `"YYYY-MM-DDTHH:MM:SS"`. */
   now: string;
   /** Called with the whole draft (including the untouched `startDate`,
-   * `uploadedUntil` and `ignoreUploadsBefore`). The parent owns closing and
-   * surfacing a rejection: this component never closes itself on Accept. */
+   * `uploadedUntil` and `ignoreUploadsBefore`). The parent owns closing; a
+   * rejection keeps this dialog open and is shown inside it: this component
+   * never closes itself on Accept. */
   onAccept: (draft: Schedule) => Promise<void> | void;
   onCancel: () => void;
 }
@@ -115,7 +117,8 @@ const DISABLED_SLOTS = { time1: false, time2: false, time3: false };
  * Reset and Accept/Cancel. Native `<dialog>`: Escape cancels (through
  * `onCancel`), the parent closes it, and the browser restores focus to the
  * trigger. Accept stays disabled while any attempt text or the draft itself
- * is invalid.
+ * is invalid, and while a save is in flight; a rejected save stays open and
+ * shows its error inside the dialog (design §4.6).
  */
 export function ScheduleEditorDialog({ open, schedule, now, onAccept, onCancel }: ScheduleEditorDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -133,6 +136,13 @@ export function ScheduleEditorDialog({ open, schedule, now, onAccept, onCancel }
   const [selectedDateDay, setSelectedDateDay] = useState(1);
   const [relativePosition, setRelativePosition] = useState<DayPositionName>("First");
   const [relativeWeekday, setRelativeWeekday] = useState<WeekdayName>("Monday");
+  /** Server rejection of the last Accept, shown inside the dialog until the
+   * next successful Accept or reopen (design §4.6). */
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [savePending, setSavePending] = useState(false);
+  /** Synchronous double-submit guard: React state alone cannot stop a second
+   * click in the same frame from re-entering `accept`. */
+  const savePendingRef = useRef(false);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -146,6 +156,9 @@ export function ScheduleEditorDialog({ open, schedule, now, onAccept, onCancel }
     setDraft(fresh);
     setAttempts(attemptTexts(fresh));
     setTouchedSpecific(false);
+    setSaveError(null);
+    setSavePending(false);
+    savePendingRef.current = false;
     setApplyErrors({});
     setSelectedDateDay(1);
     setRelativePosition(fresh.monthlyMonthRelativeBasedCombinations[0]?.dayPosition ?? "First");
@@ -312,14 +325,23 @@ export function ScheduleEditorDialog({ open, schedule, now, onAccept, onCancel }
     setRelativeWeekday(next.monthlyMonthRelativeBasedCombinations[0]?.dayOfWeek ?? "Monday");
   }
 
-  function accept(): void {
-    if (!canAccept) return;
-    // The parent owns closing and rejection surfacing (it keeps the dialog open
-    // on failure). The scheduled call also turns a synchronous throw from
-    // `onAccept` into a caught rejection instead of an event-handler error.
-    void Promise.resolve()
-      .then(() => onAccept(draft))
-      .catch(() => {});
+  async function accept(): Promise<void> {
+    if (!canAccept || savePendingRef.current) return;
+    savePendingRef.current = true;
+    setSavePending(true);
+    setSaveError(null);
+    try {
+      // The parent owns closing (it closes only after the save acks); a
+      // rejection keeps this dialog open per design §4.6. A synchronous throw
+      // from `onAccept` lands in the same catch as a rejected promise.
+      await onAccept(draft);
+      setSaveError(null);
+    } catch (error) {
+      setSaveError(`Could not save schedule. ${errorMessage(error)} Fix the schedule and try again.`);
+    } finally {
+      savePendingRef.current = false;
+      setSavePending(false);
+    }
   }
 
   // --- sections ------------------------------------------------------------
@@ -332,7 +354,7 @@ export function ScheduleEditorDialog({ open, schedule, now, onAccept, onCancel }
           <h3 className="schedule-section-title" id={fid("frequency-heading")}>
             Publish at schedule frequency
           </h3>
-          <button type="button" className="btn btn-secondary" onClick={reset}>
+          <button type="button" className="btn btn-secondary" disabled={savePending} onClick={reset}>
             Reset
           </button>
         </div>
@@ -837,6 +859,9 @@ export function ScheduleEditorDialog({ open, schedule, now, onAccept, onCancel }
       aria-labelledby={titleId}
       onCancel={(event) => {
         event.preventDefault();
+        // A save in flight cannot be cancelled halfway: closing now would
+        // land the ack/error on a closed dialog.
+        if (savePendingRef.current) return;
         onCancel();
       }}
     >
@@ -851,11 +876,22 @@ export function ScheduleEditorDialog({ open, schedule, now, onAccept, onCancel }
         {draft.scheduleFrequency === "Monthly" ? renderMonthly() : null}
         {renderHiddenProblems()}
       </div>
+      {/* Stable live region: rendered empty from the start so a later save
+          error is announced instead of depending on alert insertion. */}
+      <div role="alert">
+        {saveError !== null ? <p className="field-error schedule-save-error">{saveError}</p> : null}
+      </div>
       <div className="dialog-actions">
-        <button type="button" className="btn btn-primary" disabled={!canAccept} onClick={accept}>
-          Accept
+        <button
+          type="button"
+          className="btn btn-primary"
+          disabled={!canAccept || savePending}
+          aria-busy={savePending || undefined}
+          onClick={() => void accept()}
+        >
+          {savePending ? "Saving…" : "Accept"}
         </button>
-        <button type="button" className="btn btn-secondary" onClick={onCancel}>
+        <button type="button" className="btn btn-secondary" disabled={savePending} onClick={onCancel}>
           Cancel
         </button>
       </div>

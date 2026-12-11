@@ -2052,6 +2052,11 @@ svg {
   max-height: min(70dvh, 620px);
 }
 
+.schedule-save-error {
+  margin: 0;
+  padding-inline: var(--space-4);
+}
+
 .schedule-section {
   display: flex;
   flex-direction: column;

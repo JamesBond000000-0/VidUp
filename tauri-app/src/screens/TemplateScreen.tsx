@@ -8,6 +8,7 @@ import { CopyTemplateDialog } from "../components/CopyTemplateDialog";
 import { FinishedUploadsDialog } from "../components/FinishedUploadsDialog";
 import { KebabMenu } from "../components/KebabMenu";
 import { PathField } from "../components/PathField";
+import { ScheduleEditorDialog } from "../components/ScheduleEditorDialog";
 import {
   AccountSelect,
   CategorySelect,
@@ -120,6 +121,21 @@ function scheduleTimeWithSeconds(existing: string, hhmm: string): string {
   return existing.length === 8 ? `${hhmm}${existing.slice(5)}` : `${hhmm}:00`;
 }
 
+/**
+ * Current local wall clock as a wire `NaiveDateTime` (`YYYY-MM-DDTHH:MM:SS`),
+ * formatted from local fields the same way `resetPublishAtValue` builds its
+ * publish-at value (no `toISOString`, which would shift to UTC).
+ */
+function currentLocalNaiveDateTime(): string {
+  const now = new Date();
+  const pad = (value: number): string => String(value).padStart(2, "0");
+  const year = String(now.getFullYear()).padStart(4, "0");
+  return (
+    `${year}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}` +
+    `T${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`
+  );
+}
+
 /** Uncontrolled integer field committed on blur/Enter (invalid input ignored). */
 function NumberField({
   id,
@@ -174,8 +190,9 @@ function NumberField({
  * `TemplateView` replaces the App entry. The visibility↔schedule
  * interlock is server-side in `update_template`; this screen only
  * sends the changed field and adopts the returned DTO. The detailed
- * schedule editor is Phase 5 (placeholder dialog); basic
- * numeric/date schedule fields edit `publish_at_schedule` here.
+ * schedule editor (`ScheduleEditorDialog`) edits whole
+ * `publish_at_schedule` objects through the same queued save; the basic
+ * numeric/date schedule fields here stay as the inline quick edit.
  */
 export function TemplateScreen(props: {
   templates: TemplateView[];
@@ -213,25 +230,41 @@ export function TemplateScreen(props: {
   // Serialize this editor's mutations so DTO replies apply in order.
   const queueRef = useRef<Promise<void>>(Promise.resolve());
   const enqueue = useCallback(
-    (operation: () => Promise<void>) => {
-      queueRef.current = queueRef.current.then(operation, operation);
+    (operation: () => Promise<void>): Promise<void> => {
+      const run = queueRef.current.then(operation, operation);
+      // The queue tail never rejects, so one failed save cannot wedge the
+      // saves queued behind it; the caller still gets the rejection on `run`.
+      queueRef.current = run.catch(() => undefined);
+      return run;
     },
     [],
+  );
+
+  /**
+   * Awaitable save: resolves once the server ack has been adopted, rejects
+   * with the command error and reports nothing itself. Callers pick their
+   * reporting: `patchTemplate` toasts, the schedule dialog shows the error
+   * in-dialog (design §4.6).
+   */
+  const patchTemplateAwaitable = useCallback(
+    (patch: TemplatePatch): Promise<void> => {
+      if (!template) return Promise.reject(new Error("No template selected."));
+      const guid = template.guid;
+      return enqueue(async () => {
+        onReplaceTemplate(await api.updateTemplate(guid, patch));
+      });
+    },
+    [enqueue, onReplaceTemplate, template],
   );
 
   const patchTemplate = useCallback(
     (patch: TemplatePatch) => {
       if (!template) return;
-      const guid = template.guid;
-      enqueue(async () => {
-        try {
-          onReplaceTemplate(await api.updateTemplate(guid, patch));
-        } catch (error) {
-          onError(`Could not save template. ${errorMessage(error)}`);
-        }
+      void patchTemplateAwaitable(patch).catch((error: unknown) => {
+        onError(`Could not save template. ${errorMessage(error)}`);
       });
     },
-    [enqueue, onError, onReplaceTemplate, template],
+    [onError, patchTemplateAwaitable, template],
   );
 
   const [imageHints, setImageHints] = useState<Partial<Record<TemplateImageKind, string>>>({});
@@ -310,18 +343,39 @@ export function TemplateScreen(props: {
     scheduleSeenRef.current = serverSchedule;
   }, [serverSchedule, template]);
 
+  /**
+   * Merge onto the intended-value shadow and save through the serialized
+   * queue. Awaitable: resolves on the server ack, rejects with the command
+   * error. Reporting is per path — the default (inline fields, which ignore
+   * the returned promise) keeps the existing toast via the attached catch;
+   * `{ reportError: false }` (schedule dialog) surfaces nothing here and
+   * lets the caller show the rejection. With no template/schedule the
+   * fire-and-forget path stays a silent no-op as before, while the
+   * reporting-suppressed path rejects so the dialog can surface it.
+   */
   const commitSchedule = useCallback(
-    (partial: Partial<Schedule>) => {
-      if (!template) return;
+    (partial: Partial<Schedule>, options?: { reportError?: boolean }): Promise<void> => {
+      const reportError = options?.reportError !== false;
+      if (!template) {
+        return reportError ? Promise.resolve() : Promise.reject(new Error("No template selected."));
+      }
       const shadow = scheduleShadowRef.current;
       const base =
         shadow && shadow.guid === template.guid ? shadow.value : template.publish_at_schedule;
-      if (!base) return;
+      if (!base) {
+        return reportError ? Promise.resolve() : Promise.reject(new Error("No schedule to save."));
+      }
       const next = { ...base, ...partial };
       scheduleShadowRef.current = { guid: template.guid, value: next };
-      patchTemplate({ publish_at_schedule: next });
+      const save = patchTemplateAwaitable({ publish_at_schedule: next });
+      if (reportError) {
+        void save.catch((error: unknown) => {
+          onError(`Could not save template. ${errorMessage(error)}`);
+        });
+      }
+      return save;
     },
-    [patchTemplate, template],
+    [onError, patchTemplateAwaitable, template],
   );
 
   // --- debounced text fields (500ms, C# Delay=500) ---
@@ -378,7 +432,8 @@ export function TemplateScreen(props: {
   // --- kebab actions ---
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [copyOpen, setCopyOpen] = useState(false);
-  const [schedulePlaceholderOpen, setSchedulePlaceholderOpen] = useState(false);
+  const [scheduleEditorOpen, setScheduleEditorOpen] = useState(false);
+  const [scheduleEditorNow, setScheduleEditorNow] = useState("");
   const [finishedOpen, setFinishedOpen] = useState(false);
   const [pendingAccount, setPendingAccount] = useState<Uuid | null>(null);
 
@@ -464,8 +519,40 @@ export function TemplateScreen(props: {
       .catch((error: unknown) => onError(`Could not change template account. ${errorMessage(error)}`));
   }, [onError, onInfo, onRefresh, onReplaceTemplate, pendingAccount, template]);
 
+  /**
+   * Schedule editor ACCEPT: one whole-object patch through the same queued
+   * save, awaited. On rejection the shadow rolls back to the last
+   * server-acknowledged schedule (`scheduleSeenRef`, kept by the adoption
+   * effect above) so later inline commits build on valid state, and the
+   * error rethrows so the dialog stays open showing it (design §4.6). On
+   * success this parent closes the dialog.
+   */
+  const acceptScheduleEditor = useCallback(
+    async (draft: Schedule): Promise<void> => {
+      try {
+        await commitSchedule(draft, { reportError: false });
+      } catch (error) {
+        const serverValue = scheduleSeenRef.current ?? template?.publish_at_schedule ?? null;
+        if (template) {
+          scheduleShadowRef.current = serverValue ? { guid: template.guid, value: serverValue } : null;
+          scheduleSeenRef.current = serverValue;
+        }
+        throw error;
+      }
+      setScheduleEditorOpen(false);
+    },
+    [commitSchedule, template],
+  );
+
   const filteredCount = filterTemplatesByAccount(templates, accountFilter).length;
   const schedule = template?.publish_at_schedule ?? null;
+  // Draft source for the editor: the intended-value shadow (including a
+  // still-queued inline edit), not the last-acked DTO — otherwise ACCEPT
+  // would silently overwrite that pending edit (design §4.6).
+  const intendedSchedule = (() => {
+    const shadow = scheduleShadowRef.current;
+    return shadow && template && shadow.guid === template.guid ? shadow.value : schedule;
+  })();
 
   const kebabItems = template
     ? [
@@ -819,15 +906,17 @@ export function TemplateScreen(props: {
                   <button
                     type="button"
                     className="btn btn-secondary schedule-edit-btn"
-                    onClick={() => setSchedulePlaceholderOpen(true)}
+                    onClick={() => {
+                      setScheduleEditorNow(currentLocalNaiveDateTime());
+                      setScheduleEditorOpen(true);
+                    }}
                   >
                     <Pencil aria-hidden="true" strokeWidth={1.5} size={14} />
                     Edit schedule…
                   </button>
                 </div>
                 <p className="field-hint">
-                  The detailed schedule editor (days and time slots) arrives in a later phase. The basic fields
-                  below already save.
+                  Basic fields save right away. Use “Edit schedule…” for the days and time slots of each frequency.
                 </p>
 
                 <div className="form-row">
@@ -1173,15 +1262,15 @@ export function TemplateScreen(props: {
         onConfirm={confirmAccountChange}
         onCancel={() => setPendingAccount(null)}
       />
-      <ConfirmDialog
-        open={schedulePlaceholderOpen}
-        title="Schedule editor"
-        message="The detailed schedule editor (days and time slots per frequency) arrives in a later phase (Phase 5). The basic schedule fields on this screen already save."
-        confirmLabel="Close"
-        showCancel={false}
-        onConfirm={() => setSchedulePlaceholderOpen(false)}
-        onCancel={() => setSchedulePlaceholderOpen(false)}
-      />
+      {intendedSchedule ? (
+        <ScheduleEditorDialog
+          open={scheduleEditorOpen}
+          schedule={intendedSchedule}
+          now={scheduleEditorNow}
+          onAccept={acceptScheduleEditor}
+          onCancel={() => setScheduleEditorOpen(false)}
+        />
+      ) : null}
       <FinishedUploadsDialog
         open={finishedOpen}
         templateGuid={template?.guid ?? null}
