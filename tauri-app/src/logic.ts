@@ -10,8 +10,11 @@ import type {
   AppStatus,
   BulkStatusFilter,
   BulkTemplateSelector,
+  DayPosition,
   PlaylistView,
   PostUploadAction,
+  Schedule,
+  ScheduleSlots,
   StatusInformationView,
   TemplateView,
   UploadOverlay,
@@ -21,6 +24,7 @@ import type {
   UplStatus,
   Uuid,
   Visibility,
+  Weekday,
 } from "./types";
 
 // ---------------------------------------------------------------------------
@@ -776,4 +780,906 @@ export function swatchTextTone(background: string): SwatchTextTone {
   const luminance = relativeLuminance(background);
   if (luminance === null) return "default";
   return luminance > 0.179 ? "black" : "white";
+}
+
+// ---------------------------------------------------------------------------
+// Publish-at schedule draft layer (Phase 5b Task 1; pure functions)
+// ---------------------------------------------------------------------------
+//
+// TS mirror of the Rust editing setters in `domain/schedule.rs`
+// (transcribed from the C# `Schedule.cs` setters): validate-before-mutate
+// slot/day applications with the exact C# message strings, per-mode
+// auto-fill asymmetries, dormant day-times preservation, `Schedule::new`
+// defaults, and C# `Reset()` semantics. All datetimes are naive wire
+// strings `"YYYY-MM-DDTHH:MM:SS"`; slot times are `"HH:mm:ss"` strings
+// (a `"HH:mm"` input is normalized to `"HH:mm:00"` for storage).
+// Golden coverage: `scripts/schedule-draft-assertions.mjs`.
+
+/** Wire weekday name (`"Monday"` .. `"Sunday"`); alias of the `Weekday` wire type. */
+export type WeekdayName = Weekday;
+/** Wire day-position name (`"First"` .. `"LastMinus4"`); alias of `DayPosition`. */
+export type DayPositionName = DayPosition;
+
+/** Monday-first weekday order (the order of `weeklyDays` / `dailyDays`-style arrays). */
+export const WEEKDAYS_MONDAY_FIRST: WeekdayName[] = [
+  "Monday",
+  "Tuesday",
+  "Wednesday",
+  "Thursday",
+  "Friday",
+  "Saturday",
+  "Sunday",
+];
+
+/** All wire `DayPosition` names, in enum order. */
+export const DAY_POSITION_NAMES: DayPositionName[] = [
+  "First",
+  "Second",
+  "Third",
+  "Fourth",
+  "Fifth",
+  "Last",
+  "LastMinus1",
+  "LastMinus2",
+  "LastMinus3",
+  "LastMinus4",
+];
+
+/**
+ * The 96 quarter-hour `"HH:mm"` values. This is the Phase 5b name for the
+ * existing `QUARTER_HOUR_VALUES` list (same array; existing consumers such
+ * as `UploadCard` keep using that name).
+ */
+export const QUARTER_HOURS: string[] = QUARTER_HOUR_VALUES;
+
+/** The 97 slot-2/3 values: leading empty (`null`) plus `QUARTER_HOURS`. */
+export const QUARTER_HOURS_WITH_EMPTY: (string | null)[] = [null, ...QUARTER_HOUR_VALUES];
+
+/** C# `OnlyIntGreaterZeroRule` message (frequency attempt-state validation). */
+export const FREQUENCY_ATTEMPT_ERROR_MESSAGE = "Only numbers > 0 allowed.";
+
+/** Target of a single advanced-slot edit. `monthlyDate.day` is 1-31 (wire key is `day - 1`). */
+export type SlotTarget =
+  | { kind: "daily"; dayIndex: 0 | 1 | 2; slot: 0 | 1 | 2 }
+  | { kind: "weekly"; weekday: WeekdayName; slot: 0 | 1 | 2 }
+  | { kind: "monthlyDate"; day: number; slot: 0 | 1 | 2 }
+  | { kind: "monthlyRelative"; position: DayPositionName; weekday: WeekdayName; slot: 0 | 1 | 2 };
+
+/** Target of a day/combination active toggle (Daily day 1, index 0, is always active and not a target). */
+export type DayActiveTarget =
+  | { kind: "daily"; dayIndex: 1 | 2 }
+  | { kind: "weekly"; weekday: WeekdayName }
+  | { kind: "monthlyDate"; day: number }
+  | { kind: "monthlyRelative"; position: DayPositionName; weekday: WeekdayName };
+
+/** Result of a validate-before-mutate apply: on error the returned draft is the unchanged input. */
+export interface ScheduleApplyResult {
+  draft: Schedule;
+  error: string | null;
+}
+
+/** Result of whole-draft validation; error keys are documented on `validateScheduleDraft`. */
+export interface ScheduleDraftValidation {
+  valid: boolean;
+  errors: Record<string, string>;
+}
+
+/** Per-slot enablement truth values for one day/combination (C# `*Time{1,2,3}Enabled`). */
+export interface ScheduleSlotEnablement {
+  time1: boolean;
+  time2: boolean;
+  time3: boolean;
+}
+
+/**
+ * Enablement derived from the draft (C# `PublishAtScheduleViewModel`):
+ * a default time is enabled iff its advanced schedule is off; a day2/day3
+ * toggle iff Daily advanced is on; slots 1/2 iff advanced is on and the
+ * day/combination is active; slot 3 additionally iff slot 2 is set.
+ * `monthlyRelative` is keyed by `monthlyRelativeEnablementKey(...)` and
+ * covers active combinations plus dormant day-times combinations.
+ */
+export interface Enablement {
+  dailyDefaultTimeEnabled: boolean;
+  weeklyDefaultTimeEnabled: boolean;
+  monthlyDefaultTimeEnabled: boolean;
+  dailyDay2ActiveEnabled: boolean;
+  dailyDay3ActiveEnabled: boolean;
+  /** Daily days 1-3 (array index 0-2). */
+  dailyDays: ScheduleSlotEnablement[];
+  /** Weekly weekdays by wire name. */
+  weekly: Record<WeekdayName, ScheduleSlotEnablement>;
+  /** Monthly date-based days 1-31 (array index 0 = day 1). */
+  monthlyDateDays: ScheduleSlotEnablement[];
+  /** Monthly-relative combinations by `monthlyRelativeEnablementKey`. */
+  monthlyRelative: Record<string, ScheduleSlotEnablement>;
+}
+
+/** `Enablement.monthlyRelative` key for a combination: `"<position>|<weekday>"`. */
+export function monthlyRelativeEnablementKey(position: DayPositionName, weekday: WeekdayName): string {
+  return `${position}|${weekday}`;
+}
+
+const SCHEDULE_ZERO_TIME = "00:00:00";
+const DOTNET_MIN_NAIVE = "0001-01-01T00:00:00";
+const SPECIFIC_DATE_MESSAGE = "Specific date must be at least 24 hours in the future.";
+
+function zeroSlot(): ScheduleSlots {
+  return [SCHEDULE_ZERO_TIME, null, null];
+}
+
+/** Pad/truncate a raw slot array to a triple, preserving each stored string verbatim. */
+function padSlots(slots: readonly (string | null)[] | undefined): ScheduleSlots {
+  return [slots?.[0] ?? null, slots?.[1] ?? null, slots?.[2] ?? null];
+}
+
+function cloneSlotsMap(map: Record<string, ScheduleSlots>): Record<string, ScheduleSlots> {
+  const out: Record<string, ScheduleSlots> = {};
+  for (const [key, slots] of Object.entries(map)) {
+    out[key] = padSlots(slots);
+  }
+  return out;
+}
+
+/**
+ * Deep copy of a schedule draft, including dormant day-times entries and
+ * the `null` vs `[]` monthly-relative distinction. Slot arrays are padded
+ * to triples (mirroring the Rust deserializer); stored strings are kept
+ * verbatim, so off-quarter legacy values survive until their slot is edited.
+ */
+export function cloneSchedule(s: Schedule): Schedule {
+  return {
+    scheduleFrequency: s.scheduleFrequency,
+    ignoreUploadsBefore: s.ignoreUploadsBefore,
+    startDate: s.startDate,
+    uploadedUntil: s.uploadedUntil,
+    specificDateDateTime: s.specificDateDateTime,
+    dailyDayFrequency: s.dailyDayFrequency,
+    dailyDefaultTime: s.dailyDefaultTime,
+    dailyHasAdvancedSchedule: s.dailyHasAdvancedSchedule,
+    dailyDays: [...s.dailyDays],
+    dailyDayTimes: cloneSlotsMap(s.dailyDayTimes),
+    weeklyWeekFrequency: s.weeklyWeekFrequency,
+    weeklyDefaultTime: s.weeklyDefaultTime,
+    weeklyDays: [...s.weeklyDays],
+    weeklyHasAdvancedSchedule: s.weeklyHasAdvancedSchedule,
+    weeklyDayTimes: cloneSlotsMap(s.weeklyDayTimes),
+    monthlyMonthFrequency: s.monthlyMonthFrequency,
+    monthlyDefaultTime: s.monthlyDefaultTime,
+    monthlyMonthDateBased: s.monthlyMonthDateBased,
+    monthlyMonthDateBasedDates: [...s.monthlyMonthDateBasedDates],
+    monthlyMonthRelativeBasedCombinations: s.monthlyMonthRelativeBasedCombinations.map((c) => ({
+      dayPosition: c.dayPosition,
+      dayOfWeek: c.dayOfWeek,
+    })),
+    monthlyHasAdvancedSchedule: s.monthlyHasAdvancedSchedule,
+    monthlyMonthDateBasedDayTimes: cloneSlotsMap(s.monthlyMonthDateBasedDayTimes),
+    monthlyMonthRelativeBasedDayTimes:
+      s.monthlyMonthRelativeBasedDayTimes === null
+        ? null
+        : s.monthlyMonthRelativeBasedDayTimes.map((entry) => ({
+            Key: { dayPosition: entry.Key.dayPosition, dayOfWeek: entry.Key.dayOfWeek },
+            Value: padSlots(entry.Value),
+          })),
+  };
+}
+
+// --- naive wire-datetime arithmetic (string fields, no Date/timezone) ---
+
+interface NaiveParts {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+}
+
+function parseNaive(value: string): NaiveParts | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(value);
+  if (!match) return null;
+  return {
+    year: Number(match[1]),
+    month: Number(match[2]),
+    day: Number(match[3]),
+    hour: Number(match[4]),
+    minute: Number(match[5]),
+    second: match[6] === undefined ? 0 : Number(match[6]),
+  };
+}
+
+function formatNaive(parts: NaiveParts): string {
+  const y = String(parts.year).padStart(4, "0");
+  const mo = String(parts.month).padStart(2, "0");
+  const d = String(parts.day).padStart(2, "0");
+  return `${y}-${mo}-${d}T${pad2(parts.hour)}:${pad2(parts.minute)}:${pad2(parts.second)}`;
+}
+
+function isLeapYear(year: number): boolean {
+  return year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+}
+
+function daysInMonth(year: number, month: number): number {
+  if (month === 2) return isLeapYear(year) ? 29 : 28;
+  return month === 4 || month === 6 || month === 9 || month === 11 ? 30 : 31;
+}
+
+/** The calendar day after the given date fields. */
+function incrementDay(parts: { year: number; month: number; day: number }): { year: number; month: number; day: number } {
+  let { year, month, day } = parts;
+  day += 1;
+  if (day > daysInMonth(year, month)) {
+    day = 1;
+    month += 1;
+    if (month > 12) {
+      month = 1;
+      year += 1;
+    }
+  }
+  return { year, month, day };
+}
+
+/** `now + 24h` on naive fields (same time of day, next calendar day). Assumes valid wire input. */
+function plus24Hours(now: string): string {
+  const parsed = parseNaive(now);
+  if (!parsed) return now;
+  return formatNaive({ ...parsed, ...incrementDay(parsed) });
+}
+
+/**
+ * Rust `Schedule::new` specific default (`schedule.rs:341-343` +
+ * `quarter_hour::rounded_to_next_quarter_hour`): `now + 1 day`, floored to
+ * the quarter hour with seconds zeroed, plus 15 minutes when that floor is
+ * before the input (so `10:15:00` stays but `10:15:37` rounds to `10:30`).
+ * Note the existing `resetPublishAtValue(Date)` truncates seconds first, so
+ * it agrees on the golden fixture but not on exact-quarter-with-seconds;
+ * this string-field version is the exact Rust computation.
+ */
+function specificDefaultFromNow(now: string): string {
+  const parsed = parseNaive(now);
+  if (!parsed) return now;
+  const base: NaiveParts = { ...parsed, ...incrementDay(parsed) };
+  const floorTotalMinutes = Math.floor((base.hour * 60 + base.minute) / 15) * 15;
+  const floor: NaiveParts = {
+    ...base,
+    hour: Math.floor(floorTotalMinutes / 60),
+    minute: floorTotalMinutes % 60,
+    second: 0,
+  };
+  if (base.minute % 15 === 0 && base.second === 0) return formatNaive(floor);
+  let { year, month, day, hour, minute } = floor;
+  minute += 15;
+  if (minute >= 60) {
+    minute -= 60;
+    hour += 1;
+    if (hour >= 24) {
+      hour = 0;
+      ({ year, month, day } = incrementDay({ year, month, day }));
+    }
+  }
+  return formatNaive({ year, month, day, hour, minute, second: 0 });
+}
+
+/** Rust `Schedule::new(now)` defaults (specific = tomorrow rounded up to the quarter hour). */
+export function defaultSchedule(now: string): Schedule {
+  const parsed = parseNaive(now);
+  const startDate = parsed ? formatNaive(parsed) : now;
+  const monthlyDates = Array.from({ length: 31 }, () => false);
+  monthlyDates[0] = true;
+  const combination = { dayPosition: "First" as DayPositionName, dayOfWeek: "Monday" as WeekdayName };
+  return {
+    scheduleFrequency: "Daily",
+    ignoreUploadsBefore: null,
+    startDate,
+    uploadedUntil: DOTNET_MIN_NAIVE,
+    specificDateDateTime: specificDefaultFromNow(now),
+    dailyDayFrequency: 1,
+    dailyDefaultTime: SCHEDULE_ZERO_TIME,
+    dailyHasAdvancedSchedule: false,
+    dailyDays: [true, false, false],
+    dailyDayTimes: { "0": zeroSlot() },
+    weeklyWeekFrequency: 1,
+    weeklyDefaultTime: SCHEDULE_ZERO_TIME,
+    weeklyDays: [true, false, false, false, false, false, false],
+    weeklyHasAdvancedSchedule: false,
+    weeklyDayTimes: { Monday: zeroSlot() },
+    monthlyMonthFrequency: 1,
+    monthlyDefaultTime: SCHEDULE_ZERO_TIME,
+    monthlyMonthDateBased: true,
+    monthlyMonthDateBasedDates: monthlyDates,
+    monthlyMonthRelativeBasedCombinations: [{ ...combination }],
+    monthlyHasAdvancedSchedule: false,
+    monthlyMonthDateBasedDayTimes: { "0": zeroSlot() },
+    monthlyMonthRelativeBasedDayTimes: [{ Key: { ...combination }, Value: zeroSlot() }],
+  };
+}
+
+/**
+ * C# `Schedule.Reset()` (design §4.4): back to the defaults with
+ * `startDate = now` and `specificDateDateTime` recomputed, but
+ * `uploadedUntil` and `ignoreUploadsBefore` are preserved untouched.
+ */
+export function resetSchedule(s: Schedule, now: string): Schedule {
+  const reset = defaultSchedule(now);
+  reset.uploadedUntil = s.uploadedUntil;
+  reset.ignoreUploadsBefore = s.ignoreUploadsBefore;
+  return reset;
+}
+
+// --- slot rules: exact C# message strings (Rust `*_slot_messages`) ---
+
+interface SlotMessages {
+  slot0Unset: string;
+  slot0SmallerThanSlot1: string;
+  slot1UnsetIfSlot2Set: string;
+  slot1Order: string;
+  slot2NeedsSlot1: string;
+  slot2GreaterThanSlot1: string;
+}
+
+function dailySlotMessages(dayIndex: number): SlotMessages {
+  const day = dayIndex + 1;
+  return {
+    slot0Unset: `Day ${day} Time 1 must not be unset.`,
+    slot0SmallerThanSlot1: `Day ${day} Time 1 must be smaller than Day ${day} Time 2.`,
+    slot1UnsetIfSlot2Set: `Day ${day} Time 2 can't be unset if Day ${day} Time 3 has a value.`,
+    slot1Order: `Day ${day} Time 2 must be greater than Day ${day} Time 1 and smaller than Day ${day} Time 3.`,
+    slot2NeedsSlot1: `Day ${day} Time 3 can't be set if Day ${day} Time 2 has no value.`,
+    slot2GreaterThanSlot1: `Day ${day} Time 3 must be greater than Day ${day} Time 2.`,
+  };
+}
+
+function weeklySlotMessages(weekday: WeekdayName): SlotMessages {
+  return {
+    slot0Unset: "Weekly Time 1 must not be unset.",
+    slot0SmallerThanSlot1: `${weekday} Time 1 must be smaller than ${weekday} Time 2.`,
+    slot1UnsetIfSlot2Set: `${weekday} Time 2 can't be unset if ${weekday} Time 3 has a value.`,
+    slot1Order: `${weekday} Time 2 must be greater than ${weekday} Time 1 and smaller than ${weekday} Time 3.`,
+    slot2NeedsSlot1: `${weekday} Time 3 can't be set if ${weekday} Time 2 has no value.`,
+    slot2GreaterThanSlot1: `${weekday} Time 3 must be greater than ${weekday} Time 2.`,
+  };
+}
+
+function monthlySlotMessages(): SlotMessages {
+  return {
+    slot0Unset: "Monthly Time 1 must not be unset.",
+    slot0SmallerThanSlot1: "Monthly Time 1 must be smaller than monthly Time 2.",
+    slot1UnsetIfSlot2Set: "Monthly Time 2 can't be unset if Monthly Time 3 has a value.",
+    slot1Order: "Monthly Time 2 must be greater than monthly Time 1 and smaller than monthly Time 3.",
+    slot2NeedsSlot1: "Monthly Time 3 can't be set if Monthly Time 2 has no value.",
+    slot2GreaterThanSlot1: "Monthly Time 3 must be greater than Monthly Time 2.",
+  };
+}
+
+/** `"HH:mm"` -> `"HH:mm:00"`; anything else verbatim. Used for storage and comparisons only. */
+function normalizeTimeString(time: string): string {
+  return /^\d{2}:\d{2}$/.test(time) ? `${time}:00` : time;
+}
+
+function normalizedSlot(slots: ScheduleSlots, index: number): string | null {
+  const value = slots[index];
+  return value === null || value === undefined ? null : normalizeTimeString(value);
+}
+
+/**
+ * Rust `validate_slot`: the shared slot rules, checked against the current
+ * triple before any mutation. Comparisons against an unset neighbour do
+ * not fire, except slot 3 requires slot 2 set. Returns the C# message or null.
+ */
+function validateSlotApply(
+  slots: ScheduleSlots,
+  slot: number,
+  time: string | null,
+  messages: SlotMessages,
+): string | null {
+  const slot0 = normalizedSlot(slots, 0);
+  const slot1 = normalizedSlot(slots, 1);
+  const slot2 = normalizedSlot(slots, 2);
+  if (slot === 0) {
+    if (time === null) return messages.slot0Unset;
+    if (slot1 !== null && time >= slot1) return messages.slot0SmallerThanSlot1;
+    return null;
+  }
+  if (slot === 1) {
+    if (time === null) {
+      return slot2 !== null ? messages.slot1UnsetIfSlot2Set : null;
+    }
+    if ((slot0 !== null && time <= slot0) || (slot2 !== null && time >= slot2)) return messages.slot1Order;
+    return null;
+  }
+  // slot === 2
+  if (time !== null) {
+    if (slot1 === null) return messages.slot2NeedsSlot1;
+    if (time <= slot1) return messages.slot2GreaterThanSlot1;
+  }
+  return null;
+}
+
+/**
+ * First standalone triple violation for whole-draft validation, checked in
+ * slot order (time1, then time2, then time3) so each entry yields at most
+ * one error. Returns null when the triple satisfies the slot rules.
+ */
+function firstSlotViolation(
+  slots: ScheduleSlots,
+  messages: SlotMessages,
+): { slot: 0 | 1 | 2; message: string } | null {
+  const slot0 = normalizedSlot(slots, 0);
+  const slot1 = normalizedSlot(slots, 1);
+  const slot2 = normalizedSlot(slots, 2);
+  if (slot0 === null) return { slot: 0, message: messages.slot0Unset };
+  if (slot1 !== null && slot0 >= slot1) return { slot: 0, message: messages.slot0SmallerThanSlot1 };
+  if (slot1 === null && slot2 !== null) return { slot: 1, message: messages.slot1UnsetIfSlot2Set };
+  if (slot1 !== null && slot2 !== null && slot1 >= slot2) return { slot: 1, message: messages.slot1Order };
+  if (slot2 !== null && slot1 !== null && slot2 <= slot1) return { slot: 2, message: messages.slot2GreaterThanSlot1 };
+  return null;
+}
+
+function mondayFirstIndex(weekday: string): number {
+  return WEEKDAYS_MONDAY_FIRST.indexOf(weekday as WeekdayName);
+}
+
+function isValidSlotIndex(slot: number): boolean {
+  return Number.isInteger(slot) && slot >= 0 && slot <= 2;
+}
+
+function findRelativeEntryIndex(
+  entries: Schedule["monthlyMonthRelativeBasedDayTimes"],
+  position: DayPositionName,
+  weekday: WeekdayName,
+): number {
+  if (entries === null) return -1;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    if (entries[i].Key.dayPosition === position && entries[i].Key.dayOfWeek === weekday) return i;
+  }
+  return -1;
+}
+
+/** Rust `{:?}` Debug form used in the monthly-relative missing-entry message. */
+function relativeCombinationDebug(position: DayPositionName, weekday: WeekdayName): string {
+  return `MonthRelativeCombination { day_position: ${position}, day_of_week: ${weekday} }`;
+}
+
+/**
+ * Validate-before-mutate slot edit mirroring the Rust `*_set_day_time`
+ * setters: slot 0 creates a missing entry (monthly-relative: a dormant
+ * entry, combinations unchanged); slots 1/2 require an existing entry.
+ * On any rule violation the input draft is returned unchanged with the
+ * exact C# message; on success a cloned draft with the edit applied
+ * (auto-fill rules are those of the setters themselves — no other entry
+ * is created) is returned.
+ */
+export function applySlotChange(draft: Schedule, target: SlotTarget, time: string | null): ScheduleApplyResult {
+  const value = time === null ? null : normalizeTimeString(time);
+  const fail = (error: string): ScheduleApplyResult => ({ draft, error });
+
+  if (target.kind === "daily") {
+    const dayIndex = target.dayIndex as number;
+    if (!Number.isInteger(dayIndex) || dayIndex < 0 || dayIndex > 2) return fail("dayIndex must be between 0 and 2.");
+    const slot = target.slot as number;
+    if (!isValidSlotIndex(slot)) return fail("timeIndex must be between 0 and 2.");
+    const key = String(dayIndex);
+    const entry = draft.dailyDayTimes[key];
+    if (slot > 0 && entry === undefined) return fail(`No daily day times found for day index ${dayIndex}.`);
+    const error = validateSlotApply(padSlots(entry), slot, value, dailySlotMessages(dayIndex));
+    if (error !== null) return fail(error);
+    const next = cloneSchedule(draft);
+    const triple = padSlots(next.dailyDayTimes[key]);
+    triple[slot] = value;
+    next.dailyDayTimes[key] = triple;
+    return { draft: next, error: null };
+  }
+
+  if (target.kind === "weekly") {
+    const slot = target.slot as number;
+    if (!isValidSlotIndex(slot)) return fail("timeIndex must be between 0 and 2.");
+    if (mondayFirstIndex(target.weekday) < 0) return fail("dayIndex must be between 0 and 6.");
+    const entry = draft.weeklyDayTimes[target.weekday];
+    if (slot > 0 && entry === undefined) return fail(`No weekly day times found for ${target.weekday}.`);
+    const error = validateSlotApply(padSlots(entry), slot, value, weeklySlotMessages(target.weekday));
+    if (error !== null) return fail(error);
+    const next = cloneSchedule(draft);
+    const triple = padSlots(next.weeklyDayTimes[target.weekday]);
+    triple[slot] = value;
+    next.weeklyDayTimes[target.weekday] = triple;
+    return { draft: next, error: null };
+  }
+
+  if (target.kind === "monthlyDate") {
+    const day = target.day as number;
+    if (!Number.isInteger(day) || day < 1 || day > 31) return fail("dayIndex must be between 0 and 30.");
+    const slot = target.slot as number;
+    if (!isValidSlotIndex(slot)) return fail("timeIndex must be between 0 and 2.");
+    const key = String(day - 1);
+    const entry = draft.monthlyMonthDateBasedDayTimes[key];
+    if (slot > 0 && entry === undefined) return fail(`No monthly day times found for day ${day}.`);
+    const error = validateSlotApply(padSlots(entry), slot, value, monthlySlotMessages());
+    if (error !== null) return fail(error);
+    const next = cloneSchedule(draft);
+    const triple = padSlots(next.monthlyMonthDateBasedDayTimes[key]);
+    triple[slot] = value;
+    next.monthlyMonthDateBasedDayTimes[key] = triple;
+    return { draft: next, error: null };
+  }
+
+  // monthlyRelative
+  const slot = target.slot as number;
+  if (!isValidSlotIndex(slot)) return fail("timeIndex must be between 0 and 2.");
+  if (!DAY_POSITION_NAMES.includes(target.position) || mondayFirstIndex(target.weekday) < 0) {
+    return fail("Unexpected MonthRelativeCombination count.");
+  }
+  const foundIndex = findRelativeEntryIndex(draft.monthlyMonthRelativeBasedDayTimes, target.position, target.weekday);
+  if (slot > 0 && foundIndex < 0) {
+    return fail(`No monthly relative day times found for ${relativeCombinationDebug(target.position, target.weekday)}.`);
+  }
+  const current = foundIndex >= 0 ? padSlots(draft.monthlyMonthRelativeBasedDayTimes?.[foundIndex].Value) : padSlots(undefined);
+  const error = validateSlotApply(current, slot, value, monthlySlotMessages());
+  if (error !== null) return fail(error);
+  const next = cloneSchedule(draft);
+  if (next.monthlyMonthRelativeBasedDayTimes === null) next.monthlyMonthRelativeBasedDayTimes = [];
+  const entries = next.monthlyMonthRelativeBasedDayTimes;
+  if (foundIndex >= 0) {
+    const triple = padSlots(entries[foundIndex].Value);
+    triple[slot] = value;
+    entries[foundIndex].Value = triple;
+  } else {
+    const triple: ScheduleSlots = [null, null, null];
+    triple[slot] = value;
+    entries.push({ Key: { dayPosition: target.position, dayOfWeek: target.weekday }, Value: triple });
+  }
+  return { draft: next, error: null };
+}
+
+function countActive(values: readonly boolean[]): number {
+  return values.filter(Boolean).length;
+}
+
+/**
+ * Validate-before-mutate day/combination active toggle mirroring the Rust
+ * `*_set_day_active` setters, including the per-mode auto-fill asymmetries:
+ * Daily fills a missing entry on activate (not gated on advanced); Weekly
+ * fills a missing entry whenever advanced is on, even on deactivate;
+ * Monthly (date and relative) fills only on activate with advanced on.
+ * Deactivation never removes a day-times entry (dormant preservation);
+ * the last active weekly/monthly day and the last relative combination
+ * cannot be deactivated.
+ */
+export function applyDayActiveChange(draft: Schedule, target: DayActiveTarget, active: boolean): ScheduleApplyResult {
+  const fail = (error: string): ScheduleApplyResult => ({ draft, error });
+
+  if (target.kind === "daily") {
+    const dayIndex = target.dayIndex as number;
+    if (!Number.isInteger(dayIndex) || dayIndex < 1 || dayIndex > 2) return fail("dayIndex must be between 1 and 2.");
+    if (active && dayIndex === 2 && !draft.dailyDays[1]) return fail("Day 3 can't be activated if day 2 isn't active.");
+    if (!active && dayIndex === 1 && draft.dailyDays[2]) return fail("Day 2 can't be deactivated if day 3 is active.");
+    const next = cloneSchedule(draft);
+    if (active && next.dailyDayTimes[String(dayIndex)] === undefined) {
+      next.dailyDayTimes[String(dayIndex)] = zeroSlot();
+    }
+    next.dailyDays[dayIndex] = active;
+    return { draft: next, error: null };
+  }
+
+  if (target.kind === "weekly") {
+    const dayIndex = mondayFirstIndex(target.weekday);
+    if (dayIndex < 0) return fail("dayIndex must be between 0 and 6.");
+    if (!active && countActive(draft.weeklyDays) < 2) {
+      return fail(`${target.weekday} is the last active day and can't be disabled.`);
+    }
+    const next = cloneSchedule(draft);
+    if (next.weeklyHasAdvancedSchedule && next.weeklyDayTimes[target.weekday] === undefined) {
+      next.weeklyDayTimes[target.weekday] = zeroSlot();
+    }
+    next.weeklyDays[dayIndex] = active;
+    return { draft: next, error: null };
+  }
+
+  if (target.kind === "monthlyDate") {
+    const day = target.day as number;
+    if (!Number.isInteger(day) || day < 1 || day > 31) return fail("dayIndex must be between 0 and 30.");
+    const dayIndex = day - 1;
+    if (!active && countActive(draft.monthlyMonthDateBasedDates) < 2) {
+      return fail(`${day}. is the last active day and can't be disabled.`);
+    }
+    const next = cloneSchedule(draft);
+    if (active && next.monthlyHasAdvancedSchedule && next.monthlyMonthDateBasedDayTimes[String(dayIndex)] === undefined) {
+      next.monthlyMonthDateBasedDayTimes[String(dayIndex)] = zeroSlot();
+    }
+    next.monthlyMonthDateBasedDates[dayIndex] = active;
+    return { draft: next, error: null };
+  }
+
+  // monthlyRelative
+  if (!DAY_POSITION_NAMES.includes(target.position) || mondayFirstIndex(target.weekday) < 0) {
+    return fail("Unexpected MonthRelativeCombination count.");
+  }
+  const combinations = draft.monthlyMonthRelativeBasedCombinations;
+  if (!active && combinations.length < 2) return fail("Cannot remove last relative day position.");
+  const count = combinations.filter(
+    (c) => c.dayPosition === target.position && c.dayOfWeek === target.weekday,
+  ).length;
+  if (count > 1) return fail("Unexpected MonthRelativeCombination count.");
+  const next = cloneSchedule(draft);
+  if (active) {
+    if (count < 1) {
+      const dayTimesCount = (draft.monthlyMonthRelativeBasedDayTimes ?? []).filter(
+        (e) => e.Key.dayPosition === target.position && e.Key.dayOfWeek === target.weekday,
+      ).length;
+      if (dayTimesCount > 1) return fail("Unexpected MonthRelativeCombination count.");
+      next.monthlyMonthRelativeBasedCombinations.push({ dayPosition: target.position, dayOfWeek: target.weekday });
+    }
+    if (next.monthlyHasAdvancedSchedule) {
+      if (next.monthlyMonthRelativeBasedDayTimes === null) next.monthlyMonthRelativeBasedDayTimes = [];
+      const entries = next.monthlyMonthRelativeBasedDayTimes;
+      if (!entries.some((e) => e.Key.dayPosition === target.position && e.Key.dayOfWeek === target.weekday)) {
+        entries.push({ Key: { dayPosition: target.position, dayOfWeek: target.weekday }, Value: zeroSlot() });
+      }
+    }
+  } else if (count > 0) {
+    const position = combinations.findIndex(
+      (c) => c.dayPosition === target.position && c.dayOfWeek === target.weekday,
+    );
+    next.monthlyMonthRelativeBasedCombinations.splice(position, 1);
+    // Day-times entry intentionally kept (dormant).
+  }
+  return { draft: next, error: null };
+}
+
+// --- advanced-toggle / monthly-mode helpers (extra exports for the dialog) ---
+
+function fillWeeklyMissingEntries(next: Schedule): void {
+  WEEKDAYS_MONDAY_FIRST.forEach((weekday, index) => {
+    if (next.weeklyDays[index] && next.weeklyDayTimes[weekday] === undefined) {
+      next.weeklyDayTimes[weekday] = zeroSlot();
+    }
+  });
+}
+
+function fillMonthlyDateMissingEntries(next: Schedule): void {
+  next.monthlyMonthDateBasedDates.forEach((activeDay, index) => {
+    if (activeDay && next.monthlyMonthDateBasedDayTimes[String(index)] === undefined) {
+      next.monthlyMonthDateBasedDayTimes[String(index)] = zeroSlot();
+    }
+  });
+}
+
+function fillMonthlyRelativeMissingEntries(next: Schedule): void {
+  const combinations = next.monthlyMonthRelativeBasedCombinations;
+  if (combinations.length === 0) return;
+  if (next.monthlyMonthRelativeBasedDayTimes === null) next.monthlyMonthRelativeBasedDayTimes = [];
+  const entries = next.monthlyMonthRelativeBasedDayTimes;
+  for (const combination of combinations) {
+    if (!entries.some((e) => e.Key.dayPosition === combination.dayPosition && e.Key.dayOfWeek === combination.dayOfWeek)) {
+      entries.push({
+        Key: { dayPosition: combination.dayPosition, dayOfWeek: combination.dayOfWeek },
+        Value: zeroSlot(),
+      });
+    }
+  }
+}
+
+/**
+ * Advanced-schedule toggle mirroring the Rust `set_*_has_advanced_schedule`
+ * setters: Daily is a plain toggle (no check-fill); Weekly fills missing
+ * entries for active weekdays; Monthly fills for the currently selected
+ * monthly mode. Extra export beyond the Task 1 brief, for the dialog's
+ * advanced toggles.
+ */
+export function applyAdvancedScheduleChange(
+  draft: Schedule,
+  kind: "daily" | "weekly" | "monthly",
+  advanced: boolean,
+): Schedule {
+  const next = cloneSchedule(draft);
+  if (kind === "daily") {
+    next.dailyHasAdvancedSchedule = advanced;
+  } else if (kind === "weekly") {
+    if (advanced) fillWeeklyMissingEntries(next);
+    next.weeklyHasAdvancedSchedule = advanced;
+  } else {
+    if (advanced) {
+      if (next.monthlyMonthDateBased) fillMonthlyDateMissingEntries(next);
+      else fillMonthlyRelativeMissingEntries(next);
+    }
+    next.monthlyHasAdvancedSchedule = advanced;
+  }
+  return next;
+}
+
+/**
+ * Monthly mode switch mirroring Rust `set_monthly_month_date_based`:
+ * while an advanced schedule is active, missing entries for the new mode
+ * are filled. Extra export beyond the Task 1 brief.
+ */
+export function applyMonthlyDateBasedChange(draft: Schedule, dateBased: boolean): Schedule {
+  const next = cloneSchedule(draft);
+  if (next.monthlyHasAdvancedSchedule) {
+    if (dateBased) fillMonthlyDateMissingEntries(next);
+    else fillMonthlyRelativeMissingEntries(next);
+  }
+  next.monthlyMonthDateBased = dateBased;
+  return next;
+}
+
+/**
+ * Frequency textbox attempt state (design §4.1 two-layer model): the draft
+ * only changes when this parses. Mirrors C# `OnlyIntGreaterZeroRule`
+ * (`Int32.TryParse` — optional surrounding whitespace/sign, Int32 range —
+ * and `> 0`); every failure yields `"Only numbers > 0 allowed."`.
+ */
+export function parseFrequencyAttempt(text: string): { value: number } | { error: string } {
+  const trimmed = text.trim();
+  if (!/^[+-]?\d+$/.test(trimmed)) return { error: FREQUENCY_ATTEMPT_ERROR_MESSAGE };
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value > 2147483647 || value < -2147483648 || value <= 0) {
+    return { error: FREQUENCY_ATTEMPT_ERROR_MESSAGE };
+  }
+  return { value };
+}
+
+function isPositiveFrequency(value: number): boolean {
+  return Number.isInteger(value) && value > 0;
+}
+
+/**
+ * Whole-draft validation for ACCEPT gating. Error keys:
+ * `"specific"` (24h rule, only when `touchedSpecific` is true),
+ * `"daily.frequency"` / `"weekly.frequency"` / `"monthly.frequency"`,
+ * `"daily.day2Active"` / `"daily.day3Active"` (daily pair rule; both keys
+ * carry their directional setter messages when day 3 is active without
+ * day 2), `"daily.day{d}.time{s}"` (d,s 1-based),
+ * `"weekly.{Weekday}.time{s}"`, `"weekly.active"` (no active weekday),
+ * `"monthly.active"` (zero active dates / zero relative combinations /
+ * duplicate combination), and `"monthly.time{s}"` (both monthly modes,
+ * first violation per slot). All day-times entries are validated,
+ * including dormant ones; an advanced+active day/combination with no
+ * entry is reported as an unset time 1. Slot-triple precedence is
+ * documented on `firstSlotViolation`. Map keys outside the editor ranges
+ * (daily 0-2, monthly-date 0-30) are ignored here and left to the
+ * server-side structural validation (Task 2).
+ */
+export function validateScheduleDraft(
+  draft: Schedule,
+  opts: { now: string; touchedSpecific?: boolean },
+): ScheduleDraftValidation {
+  const errors: Record<string, string> = {};
+
+  if (opts.touchedSpecific && draft.specificDateDateTime < plus24Hours(opts.now)) {
+    errors.specific = SPECIFIC_DATE_MESSAGE;
+  }
+  if (!isPositiveFrequency(draft.dailyDayFrequency)) errors["daily.frequency"] = FREQUENCY_ATTEMPT_ERROR_MESSAGE;
+  if (!isPositiveFrequency(draft.weeklyWeekFrequency)) errors["weekly.frequency"] = FREQUENCY_ATTEMPT_ERROR_MESSAGE;
+  if (!isPositiveFrequency(draft.monthlyMonthFrequency)) errors["monthly.frequency"] = FREQUENCY_ATTEMPT_ERROR_MESSAGE;
+
+  if (draft.dailyDays[2] && !draft.dailyDays[1]) {
+    errors["daily.day2Active"] = "Day 2 can't be deactivated if day 3 is active.";
+    errors["daily.day3Active"] = "Day 3 can't be activated if day 2 isn't active.";
+  }
+  for (let dayIndex = 0; dayIndex < 3; dayIndex++) {
+    const messages = dailySlotMessages(dayIndex);
+    const entry = draft.dailyDayTimes[String(dayIndex)];
+    if (entry !== undefined) {
+      const violation = firstSlotViolation(padSlots(entry), messages);
+      if (violation) errors[`daily.day${dayIndex + 1}.time${violation.slot + 1}`] = violation.message;
+    } else if (draft.dailyHasAdvancedSchedule && draft.dailyDays[dayIndex]) {
+      errors[`daily.day${dayIndex + 1}.time1`] = messages.slot0Unset;
+    }
+  }
+
+  if (countActive(draft.weeklyDays) === 0) {
+    errors["weekly.active"] = "No day of the week is active in this schedule.";
+  }
+  WEEKDAYS_MONDAY_FIRST.forEach((weekday, index) => {
+    const messages = weeklySlotMessages(weekday);
+    const entry = draft.weeklyDayTimes[weekday];
+    if (entry !== undefined) {
+      const violation = firstSlotViolation(padSlots(entry), messages);
+      if (violation) errors[`weekly.${weekday}.time${violation.slot + 1}`] = violation.message;
+    } else if (draft.weeklyHasAdvancedSchedule && draft.weeklyDays[index]) {
+      errors[`weekly.${weekday}.time1`] = messages.slot0Unset;
+    }
+  });
+
+  if (draft.monthlyMonthDateBased && countActive(draft.monthlyMonthDateBasedDates) === 0) {
+    errors["monthly.active"] = "No day of the month is active in this schedule.";
+  } else if (!draft.monthlyMonthDateBased && draft.monthlyMonthRelativeBasedCombinations.length === 0) {
+    errors["monthly.active"] = "No month relative day combinations in this schedule.";
+  }
+  const seenCombinations = new Set<string>();
+  for (const combination of draft.monthlyMonthRelativeBasedCombinations) {
+    const key = monthlyRelativeEnablementKey(combination.dayPosition, combination.dayOfWeek);
+    if (seenCombinations.has(key) && errors["monthly.active"] === undefined) {
+      errors["monthly.active"] = "Unexpected MonthRelativeCombination count.";
+    }
+    seenCombinations.add(key);
+  }
+
+  const monthlyMessages = monthlySlotMessages();
+  const addMonthlyViolation = (slots: ScheduleSlots): void => {
+    const violation = firstSlotViolation(slots, monthlyMessages);
+    if (violation) {
+      const key = `monthly.time${violation.slot + 1}`;
+      if (errors[key] === undefined) errors[key] = violation.message;
+    }
+  };
+  for (let dayIndex = 0; dayIndex < 31; dayIndex++) {
+    const entry = draft.monthlyMonthDateBasedDayTimes[String(dayIndex)];
+    if (entry !== undefined) {
+      addMonthlyViolation(padSlots(entry));
+    } else if (draft.monthlyHasAdvancedSchedule && draft.monthlyMonthDateBasedDates[dayIndex]) {
+      addMonthlyViolation([null, null, null]);
+    }
+  }
+  for (const entry of draft.monthlyMonthRelativeBasedDayTimes ?? []) {
+    addMonthlyViolation(padSlots(entry.Value));
+  }
+  if (draft.monthlyHasAdvancedSchedule && !draft.monthlyMonthDateBased) {
+    for (const combination of draft.monthlyMonthRelativeBasedCombinations) {
+      if (findRelativeEntryIndex(draft.monthlyMonthRelativeBasedDayTimes, combination.dayPosition, combination.dayOfWeek) < 0) {
+        addMonthlyViolation([null, null, null]);
+      }
+    }
+  }
+
+  return { valid: Object.keys(errors).length === 0, errors };
+}
+
+/** Draft-derived enablement (see `Enablement`); mirrors the C# `*Enabled` properties. */
+export function computeEnablement(draft: Schedule): Enablement {
+  const slotEnablement = (
+    advanced: boolean,
+    active: boolean,
+    entry: ScheduleSlots | undefined,
+  ): ScheduleSlotEnablement => {
+    const enabled = advanced && active;
+    return {
+      time1: enabled,
+      time2: enabled,
+      time3: enabled && entry !== undefined && padSlots(entry)[1] !== null,
+    };
+  };
+
+  const weekly = {} as Record<WeekdayName, ScheduleSlotEnablement>;
+  WEEKDAYS_MONDAY_FIRST.forEach((weekday, index) => {
+    weekly[weekday] = slotEnablement(draft.weeklyHasAdvancedSchedule, draft.weeklyDays[index] === true, draft.weeklyDayTimes[weekday]);
+  });
+
+  const monthlyRelative: Record<string, ScheduleSlotEnablement> = {};
+  const relativeEntry = (position: DayPositionName, weekday: WeekdayName): ScheduleSlots | undefined => {
+    const index = findRelativeEntryIndex(draft.monthlyMonthRelativeBasedDayTimes, position, weekday);
+    return index >= 0 ? draft.monthlyMonthRelativeBasedDayTimes?.[index].Value : undefined;
+  };
+  for (const combination of draft.monthlyMonthRelativeBasedCombinations) {
+    monthlyRelative[monthlyRelativeEnablementKey(combination.dayPosition, combination.dayOfWeek)] = slotEnablement(
+      draft.monthlyHasAdvancedSchedule,
+      true,
+      relativeEntry(combination.dayPosition, combination.dayOfWeek),
+    );
+  }
+  for (const entry of draft.monthlyMonthRelativeBasedDayTimes ?? []) {
+    const key = monthlyRelativeEnablementKey(entry.Key.dayPosition, entry.Key.dayOfWeek);
+    if (monthlyRelative[key] === undefined) {
+      monthlyRelative[key] = slotEnablement(draft.monthlyHasAdvancedSchedule, false, entry.Value);
+    }
+  }
+
+  return {
+    dailyDefaultTimeEnabled: !draft.dailyHasAdvancedSchedule,
+    weeklyDefaultTimeEnabled: !draft.weeklyHasAdvancedSchedule,
+    monthlyDefaultTimeEnabled: !draft.monthlyHasAdvancedSchedule,
+    dailyDay2ActiveEnabled: draft.dailyHasAdvancedSchedule,
+    dailyDay3ActiveEnabled: draft.dailyHasAdvancedSchedule,
+    dailyDays: [0, 1, 2].map((dayIndex) =>
+      slotEnablement(draft.dailyHasAdvancedSchedule, draft.dailyDays[dayIndex] === true, draft.dailyDayTimes[String(dayIndex)]),
+    ),
+    weekly,
+    monthlyDateDays: Array.from({ length: 31 }, (_, dayIndex) =>
+      slotEnablement(
+        draft.monthlyHasAdvancedSchedule,
+        draft.monthlyMonthDateBasedDates[dayIndex] === true,
+        draft.monthlyMonthDateBasedDayTimes[String(dayIndex)],
+      ),
+    ),
+    monthlyRelative,
+  };
 }

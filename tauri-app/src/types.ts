@@ -78,23 +78,21 @@ export interface Schedule {
   dailyDefaultTime: ScheduleTime;
   dailyHasAdvancedSchedule: boolean;
   dailyDays: boolean[];
-  dailyDayTimes: Record<string, (ScheduleTime | null)[]>;
+  dailyDayTimes: Record<string, ScheduleSlots>;
   weeklyWeekFrequency: number;
   weeklyDefaultTime: ScheduleTime;
   weeklyDays: boolean[];
   weeklyHasAdvancedSchedule: boolean;
-  weeklyDayTimes: Record<string, (ScheduleTime | null)[]>;
+  weeklyDayTimes: Record<string, ScheduleSlots>;
   monthlyMonthFrequency: number;
   monthlyDefaultTime: ScheduleTime;
   monthlyMonthDateBased: boolean;
   monthlyMonthDateBasedDates: boolean[];
   monthlyMonthRelativeBasedCombinations: MonthRelativeCombination[];
   monthlyHasAdvancedSchedule: boolean;
-  monthlyMonthDateBasedDayTimes: Record<string, (ScheduleTime | null)[]>;
+  monthlyMonthDateBasedDayTimes: Record<string, ScheduleSlots>;
   /** Serialized `{Key,Value}` list form, or `null`. */
-  monthlyMonthRelativeBasedDayTimes:
-    | { Key: MonthRelativeCombination; Value: (ScheduleTime | null)[] }[]
-    | null;
+  monthlyMonthRelativeBasedDayTimes: { Key: MonthRelativeCombination; Value: ScheduleSlots }[] | null;
 }
 
 // ---------------------------------------------------------------------------
