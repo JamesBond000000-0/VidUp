@@ -19,7 +19,7 @@ use crate::os_windows::SleepInhibitionHandle;
 pub use crate::dto::{StartUploadsAck, UploaderResultDto, UploaderResultKind};
 use chrono::{Datelike, NaiveDate, NaiveDateTime};
 use serde::Deserialize;
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 use uuid::Uuid;
 
 // ---------------------------------------------------------------------------
@@ -4898,6 +4898,394 @@ where
     payload
 }
 
+// ---------------------------------------------------------------------------
+// Phase 6c Task 3: post-upload action execution
+// ---------------------------------------------------------------------------
+
+/// Production postpone poll interval (C# `Task.Delay(300000)` in
+/// `doPostUploadTasks`).
+const POST_UPLOAD_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Production common tail after dispatch (C# `Task.Delay(10000)`
+/// before the taskbar reset; skipped for `Close` and for a wait
+/// cancelled during postponing).
+const POST_UPLOAD_TAIL_DURATION: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Live reads of the post-upload session state needed by the
+/// detached execution task.
+///
+/// The production implementation ([`ManagedPostUploadStateAccess`])
+/// looks the managed `AppState` up through the `AppHandle` on EVERY
+/// access, because the non-`Arc` post-upload fields
+/// (`post_upload_action`, `postpone_post_upload_action`,
+/// `pending_post_upload`, `session_generation`) exist only on the
+/// managed instance — a cloned/shadow `AppState` would read stale
+/// copies. Tests use the direct `AppState` implementation.
+trait PostUploadStateAccess: Send + Sync {
+    fn post_upload_action(&self) -> PostUploadAction;
+    fn postpone_post_upload_action_enabled(&self) -> bool;
+    /// The persisted process-name setting, read from the store
+    /// snapshot. The execution task reads it ONCE before the
+    /// postpone loop (C# parity) and never re-reads it inside.
+    fn postpone_process_name_setting(&self) -> Option<String>;
+    fn session_claim_held(&self) -> bool;
+    fn session_generation(&self) -> u64;
+    /// Clears the pending slot only when the generation still
+    /// matches the one captured at registration (see
+    /// [`clear_pending_post_upload_if_generation`]).
+    fn clear_pending_post_upload_if_generation(&self, registered_generation: u64);
+    fn trace_post_upload(&self, message: &str);
+}
+
+/// Clears the pending slot only if the session generation is still
+/// the one captured at registration. `CancellationToken` has no
+/// reliable identity comparison, so the generation serves as the
+/// ownership proof: a task superseded by a new session (which bumps
+/// the generation and clears the slot itself) must never clear a
+/// newer task's registration, while a task that finishes within its
+/// own generation always owns the slot it registered.
+fn clear_pending_post_upload_if_generation(state: &AppState, registered_generation: u64) {
+    let mut slot = lock_unpoisoned(&state.pending_post_upload);
+    if state
+        .session_generation
+        .load(std::sync::atomic::Ordering::SeqCst)
+        == registered_generation
+    {
+        *slot = None;
+    }
+}
+
+impl PostUploadStateAccess for AppState {
+    fn post_upload_action(&self) -> PostUploadAction {
+        *lock_unpoisoned(&self.post_upload_action)
+    }
+
+    fn postpone_post_upload_action_enabled(&self) -> bool {
+        self.postpone_post_upload_action
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn postpone_process_name_setting(&self) -> Option<String> {
+        self.store
+            .settings_snapshot()
+            .postpone_post_upload_action_process_name
+    }
+
+    fn session_claim_held(&self) -> bool {
+        self.session_claim.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn session_generation(&self) -> u64 {
+        self.session_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn clear_pending_post_upload_if_generation(&self, registered_generation: u64) {
+        clear_pending_post_upload_if_generation(self, registered_generation);
+    }
+
+    fn trace_post_upload(&self, message: &str) {
+        self.tracer.trace(message);
+    }
+}
+
+/// Production state access for the detached post-upload task: every
+/// method re-looks-up the managed `AppState` via the `AppHandle`
+/// (`try_state`), so reads always see the live values the commands
+/// (and a new session start) mutate. A missing managed state cannot
+/// happen in production; the fallbacks fail safe (no dispatch:
+/// action `None`, claim held).
+struct ManagedPostUploadStateAccess<R: tauri::Runtime>(tauri::AppHandle<R>);
+
+impl<R: tauri::Runtime> PostUploadStateAccess for ManagedPostUploadStateAccess<R> {
+    fn post_upload_action(&self) -> PostUploadAction {
+        self.0
+            .try_state::<AppState>()
+            .map_or(PostUploadAction::None, |state| {
+                *lock_unpoisoned(&state.inner().post_upload_action)
+            })
+    }
+
+    fn postpone_post_upload_action_enabled(&self) -> bool {
+        self.0
+            .try_state::<AppState>()
+            .is_some_and(|state| state.inner().postpone_post_upload_action_enabled())
+    }
+
+    fn postpone_process_name_setting(&self) -> Option<String> {
+        self.0
+            .try_state::<AppState>()
+            .and_then(|state| state.inner().postpone_process_name_setting())
+    }
+
+    fn session_claim_held(&self) -> bool {
+        self.0
+            .try_state::<AppState>()
+            .map_or(true, |state| state.inner().session_claim_held())
+    }
+
+    fn session_generation(&self) -> u64 {
+        self.0
+            .try_state::<AppState>()
+            .map_or(u64::MAX, |state| state.inner().session_generation())
+    }
+
+    fn clear_pending_post_upload_if_generation(&self, registered_generation: u64) {
+        if let Some(state) = self.0.try_state::<AppState>() {
+            clear_pending_post_upload_if_generation(state.inner(), registered_generation);
+        }
+    }
+
+    fn trace_post_upload(&self, message: &str) {
+        if let Some(state) = self.0.try_state::<AppState>() {
+            state.inner().tracer.trace(message);
+        }
+    }
+}
+
+/// A registered pending post-upload task: its cancellation token
+/// (also stored in the `pending_post_upload` slot) and the session
+/// generation captured at registration.
+struct PendingPostUploadAction {
+    token: tokio_util::sync::CancellationToken,
+    generation: u64,
+}
+
+/// Gate + slot registration for the detached post-upload task.
+/// Returns `Some` only when the gate passes (action selected,
+/// `data_sent`, session not stopped) AND the pending slot is free;
+/// the token is stored in the slot before returning. Callers invoke
+/// this from the session-end callback while the session claim is
+/// still held, so no new session can slip between the session
+/// finishing and the registration (design §4.1).
+fn register_pending_post_upload_action(
+    state: &AppState,
+    context: &SessionEndContext,
+) -> Option<PendingPostUploadAction> {
+    if context.result != crate::youtube::UploaderResult::DataSent || context.upload_stopped {
+        return None;
+    }
+    if *lock_unpoisoned(&state.post_upload_action) == PostUploadAction::None {
+        return None;
+    }
+    let mut slot = lock_unpoisoned(&state.pending_post_upload);
+    if slot.is_some() {
+        return None;
+    }
+    let token = tokio_util::sync::CancellationToken::new();
+    let generation = state
+        .session_generation
+        .load(std::sync::atomic::Ordering::SeqCst);
+    *slot = Some(token.clone());
+    Some(PendingPostUploadAction { token, generation })
+}
+
+/// Injectable seams of [`execute_post_upload_action`]: the OS
+/// executor, the `Close` flush→exit sequence (two recording-capable
+/// closures pin the flush-before-exit order in tests without
+/// exiting the test process), the taskbar setter, and the poll/tail
+/// durations (production: 5 minutes / 10 seconds; tests: ms-scale).
+struct PostUploadDeps<'a> {
+    executor: &'a (dyn crate::os_windows::PostUploadOsExecutor + 'a),
+    flush_pending_saves: Box<dyn Fn() + Send + Sync>,
+    exit_app: Box<dyn Fn() + Send + Sync>,
+    set_taskbar_progress: Box<dyn Fn(tauri::window::ProgressBarStatus, Option<u64>) + Send + Sync>,
+    poll_interval: std::time::Duration,
+    tail_duration: std::time::Duration,
+}
+
+/// Postpone wait (design §4.2): while the configured process exists,
+/// sleep `poll_interval` (cancellable) and re-check. The setting is
+/// read once, before the loop (C# `:820-824`); the postpone toggle
+/// likewise is not re-read inside. Returns `true` when cancelled —
+/// the caller then exits silently with no dispatch and no tail.
+async fn wait_out_postponed_process<S: PostUploadStateAccess>(
+    state: &S,
+    token: &tokio_util::sync::CancellationToken,
+    deps: &PostUploadDeps<'_>,
+) -> bool {
+    if !state.postpone_post_upload_action_enabled() {
+        return false;
+    }
+    let Some(setting) = state.postpone_process_name_setting() else {
+        return false;
+    };
+    if setting.trim().is_empty() {
+        return false;
+    }
+    let process_name = crate::os_windows::strip_process_name(&setting);
+    loop {
+        if token.is_cancelled() {
+            return true;
+        }
+        if !deps.executor.process_exists(&process_name) {
+            return false;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(deps.poll_interval) => {}
+            _ = token.cancelled() => return true,
+        }
+    }
+}
+
+/// Body of the detached post-upload task:
+///
+/// 1. postpone wait (cancellable; cancellation exits silently —
+///    no dispatch, no tail);
+/// 2. re-read the action and dispatch only after re-validation
+///    (token not cancelled AND session claim free — the claim
+///    check is the belt-and-suspenders equivalent of C#'s post-loop
+///    `Idle` re-check; a new session start already cancels the
+///    token, so the re-read action is the live selection);
+/// 3. common tail (plain, uncancellable sleep), then a taskbar
+///    reset guarded by generation equality — for `FlashTaskbar`
+///    compared against the generation captured at flash-set time,
+///    otherwise against the registration generation — so a stale
+///    task never hides a new session's progress. `Close` skips the
+///    tail because the app is exiting (C# parity);
+/// 4. slot cleanup, only when the generation still matches the
+///    registration one (see
+///    [`clear_pending_post_upload_if_generation`]).
+///
+/// Executor failures are traced only; execution continues to the
+/// tail and cleanup (C# parity).
+async fn execute_post_upload_action<S: PostUploadStateAccess>(
+    state: &S,
+    token: &tokio_util::sync::CancellationToken,
+    registered_generation: u64,
+    deps: &PostUploadDeps<'_>,
+) {
+    let cancelled = wait_out_postponed_process(state, token, deps).await;
+    if !cancelled {
+        let action = state.post_upload_action();
+        let may_dispatch = action != PostUploadAction::None
+            && !token.is_cancelled()
+            && !state.session_claim_held();
+        let mut flash_generation: Option<u64> = None;
+        let mut dispatched_close = false;
+        if may_dispatch {
+            match action {
+                PostUploadAction::SleepMode => {
+                    if let Err(error) = deps.executor.suspend(false) {
+                        state.trace_post_upload(&format!(
+                            "Post-upload action SleepMode failed: {error}"
+                        ));
+                    }
+                }
+                PostUploadAction::Hibernate => {
+                    if let Err(error) = deps.executor.suspend(true) {
+                        state.trace_post_upload(&format!(
+                            "Post-upload action Hibernate failed: {error}"
+                        ));
+                    }
+                }
+                PostUploadAction::Shutdown => {
+                    if let Err(error) = deps.executor.shutdown() {
+                        state.trace_post_upload(&format!(
+                            "Post-upload action Shutdown failed: {error}"
+                        ));
+                    }
+                }
+                PostUploadAction::Close => {
+                    (deps.flush_pending_saves)();
+                    (deps.exit_app)();
+                    dispatched_close = true;
+                }
+                PostUploadAction::FlashTaskbar => {
+                    flash_generation = Some(state.session_generation());
+                    (deps.set_taskbar_progress)(
+                        tauri::window::ProgressBarStatus::Paused,
+                        Some(100),
+                    );
+                }
+                PostUploadAction::None => {}
+            }
+        }
+        if !dispatched_close {
+            tokio::time::sleep(deps.tail_duration).await;
+            let expected_generation = flash_generation.unwrap_or(registered_generation);
+            if state.session_generation() == expected_generation {
+                (deps.set_taskbar_progress)(tauri::window::ProgressBarStatus::None, None);
+            }
+        }
+    }
+    state.clear_pending_post_upload_if_generation(registered_generation);
+}
+
+/// Production detached post-upload task. Reads all session state
+/// through the managed-state lookup (never a cloned `AppState`),
+/// flushes the managed state's pending saves before exiting for
+/// `Close`, and drives the taskbar through the 6a helper.
+async fn run_detached_post_upload_action<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    token: tokio_util::sync::CancellationToken,
+    registered_generation: u64,
+) {
+    let executor = crate::os_windows::OsPostUploadExecutor;
+    let flush_app = app.clone();
+    let flush = move || {
+        if let Some(state) = flush_app.try_state::<AppState>() {
+            crate::flush_pending_saves(state.inner());
+        }
+    };
+    let exit_app = app.clone();
+    let exit = move || exit_app.exit(0);
+    let bar_app = app.clone();
+    let set_taskbar = move |status: tauri::window::ProgressBarStatus, progress: Option<u64>| {
+        set_taskbar_progress(&bar_app, status, progress);
+    };
+    let deps = PostUploadDeps {
+        executor: &executor,
+        flush_pending_saves: Box::new(flush),
+        exit_app: Box::new(exit),
+        set_taskbar_progress: Box::new(set_taskbar),
+        poll_interval: POST_UPLOAD_POLL_INTERVAL,
+        tail_duration: POST_UPLOAD_TAIL_DURATION,
+    };
+    let state = ManagedPostUploadStateAccess(app);
+    execute_post_upload_action(&state, &token, registered_generation, &deps).await;
+}
+
+/// Registers and launches the detached post-upload task when the
+/// gate passes and the slot is free. Called from the session-end
+/// callback (after the final automation hooks, while the claim is
+/// still held): registration reads the managed state via the
+/// `AppHandle`, then the task is spawned detached.
+fn launch_post_upload_action<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    context: &SessionEndContext,
+) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let Some(pending) = register_pending_post_upload_action(state.inner(), context) else {
+        return;
+    };
+    drop(state);
+    let _session_task = tauri::async_runtime::spawn(run_detached_post_upload_action(
+        app,
+        pending.token,
+        pending.generation,
+    ));
+}
+
+/// New-session start bookkeeping (design §4.1): bump the session
+/// generation and cancel + clear any pending post-upload task.
+/// Invoked in `start_uploads` only AFTER the claim was acquired —
+/// only the claim holder may cancel — and before the runner task
+/// is spawned. The token is taken under the lock and cancelled
+/// after the guard drops (the toggle-off pattern of
+/// `set_postpone_post_upload_action_impl`).
+fn cancel_pending_post_upload_at_new_session_start(state: &AppState) {
+    state
+        .session_generation
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let pending = lock_unpoisoned(&state.pending_post_upload).take();
+    if let Some(token) = pending {
+        token.cancel();
+    }
+}
+
 /// `sign_in` cancel-registry registration. Check + insert happens
 /// synchronously before any service call; `Drop` removes the entry on
 /// every return, error, cancellation, or panic unwind. Duplicate
@@ -5012,8 +5400,16 @@ where
     let automation_executor = std::sync::Arc::clone(&state.automation_executor);
     let automation_session_state = std::sync::Arc::clone(&state.automation_session_state);
     let session_claim = std::sync::Arc::clone(&state.session_claim);
+    // Borrowed synchronously by the `start_uploads_with` closure
+    // below (executed inline, before any spawn): the new-session
+    // bookkeeping runs on the managed state.
+    let state_for_start: &AppState = state.inner();
 
     start_uploads_with(&session_claim, move |claim_guard| {
+        // Claim acquired: cancel any pending post-upload task and
+        // bump the session generation BEFORE spawning the runner
+        // (design §4.1 — only the claim holder may cancel).
+        cancel_pending_post_upload_at_new_session_start(state_for_start);
         let app = app.clone();
         let runner = std::sync::Arc::clone(&runner);
         let store = std::sync::Arc::clone(&store);
@@ -5045,6 +5441,7 @@ where
             let final_tracer = std::sync::Arc::clone(&tracer);
             let final_executor = std::sync::Arc::clone(&automation_executor);
             let final_session_state = std::sync::Arc::clone(&automation_session_state);
+            let end_app = app.clone();
             let on_session_end = move |context: &SessionEndContext| {
                 fire_final_automation_hooks(
                     &final_store,
@@ -5053,6 +5450,11 @@ where
                     &final_session_state,
                     context,
                 );
+                // Post-upload action: register + launch AFTER the
+                // final hooks, at the same claim-held point, so a
+                // new session cannot slip between session end and
+                // registration (design §4.1).
+                launch_post_upload_action(end_app.clone(), context);
             };
             // Scoped to the session call: dropping the guard (normal
             // return, `Err`, or panic unwind) always hides the
@@ -5443,6 +5845,591 @@ mod tests {
         let slot = lock_unpoisoned(&state.pending_post_upload);
         assert!(slot.is_some());
         assert!(!slot.as_ref().unwrap().is_cancelled());
+    }
+
+    // --- Phase 6c Task 3: post-upload action execution (fakes only) ---
+    //
+    // SAFETY: every test below drives the recording fake executor and
+    // fake close/taskbar seams. The production OS executor is never
+    // constructed here, so no real suspend/shutdown and no real
+    // process snapshot can be reached from this test module.
+
+    struct FakePostUploadExecutor {
+        calls: Arc<std::sync::Mutex<Vec<String>>>,
+        exists_script: std::sync::Mutex<std::collections::VecDeque<bool>>,
+        exists_default: bool,
+        suspend_error: Option<String>,
+        shutdown_error: Option<String>,
+    }
+
+    impl FakePostUploadExecutor {
+        fn new(exists_script: Vec<bool>, exists_default: bool) -> Self {
+            Self {
+                calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+                exists_script: std::sync::Mutex::new(exists_script.into()),
+                exists_default,
+                suspend_error: None,
+                shutdown_error: None,
+            }
+        }
+
+        fn with_suspend_error(mut self, error: &str) -> Self {
+            self.suspend_error = Some(error.to_string());
+            self
+        }
+
+        fn calls_snapshot(&self) -> Vec<String> {
+            lock_unpoisoned(&self.calls).clone()
+        }
+
+        fn exists_call_count(&self) -> usize {
+            self.calls_snapshot()
+                .iter()
+                .filter(|call| call.starts_with("exists:"))
+                .count()
+        }
+    }
+
+    impl crate::os_windows::PostUploadOsExecutor for FakePostUploadExecutor {
+        fn suspend(&self, hibernate: bool) -> Result<(), String> {
+            lock_unpoisoned(&self.calls).push(format!("suspend:{hibernate}"));
+            match &self.suspend_error {
+                Some(error) => Err(error.clone()),
+                None => Ok(()),
+            }
+        }
+
+        fn shutdown(&self) -> Result<(), String> {
+            lock_unpoisoned(&self.calls).push("shutdown".to_string());
+            match &self.shutdown_error {
+                Some(error) => Err(error.clone()),
+                None => Ok(()),
+            }
+        }
+
+        fn process_exists(&self, process_name: &str) -> bool {
+            lock_unpoisoned(&self.calls).push(format!("exists:{process_name}"));
+            lock_unpoisoned(&self.exists_script)
+                .pop_front()
+                .unwrap_or(self.exists_default)
+        }
+    }
+
+    fn recording_post_upload_deps<'a>(
+        executor: &'a FakePostUploadExecutor,
+        order: &'a Arc<std::sync::Mutex<Vec<String>>>,
+        taskbar: &'a Arc<std::sync::Mutex<Vec<String>>>,
+        paused_signal: Option<Arc<std::sync::atomic::AtomicBool>>,
+        poll_interval: std::time::Duration,
+        tail_duration: std::time::Duration,
+    ) -> PostUploadDeps<'a> {
+        let flush_order = Arc::clone(order);
+        let flush = move || lock_unpoisoned(&flush_order).push("flush".to_string());
+        let exit_order = Arc::clone(order);
+        let exit = move || lock_unpoisoned(&exit_order).push("exit".to_string());
+        let taskbar_calls = Arc::clone(taskbar);
+        let set_taskbar = move |status: tauri::window::ProgressBarStatus, progress: Option<u64>| {
+            if matches!(status, tauri::window::ProgressBarStatus::Paused) {
+                if let Some(signal) = &paused_signal {
+                    signal.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            lock_unpoisoned(&taskbar_calls).push(format!("{status:?}@{progress:?}"));
+        };
+        PostUploadDeps {
+            executor,
+            flush_pending_saves: Box::new(flush),
+            exit_app: Box::new(exit),
+            set_taskbar_progress: Box::new(set_taskbar),
+            poll_interval,
+            tail_duration,
+        }
+    }
+
+    fn data_sent_context() -> SessionEndContext {
+        SessionEndContext {
+            result: crate::youtube::UploaderResult::DataSent,
+            upload_stopped: false,
+        }
+    }
+
+    fn post_upload_test_state(
+        dir: &std::path::Path,
+        action: PostUploadAction,
+        postpone: bool,
+        process_name_setting: Option<&str>,
+    ) -> AppState {
+        let state = test_state(dir);
+        set_post_upload_action_impl(&state, action);
+        assert_eq!(
+            set_postpone_post_upload_action_impl(&state, postpone),
+            postpone
+        );
+        let mut settings = state.store.settings_snapshot();
+        settings.postpone_post_upload_action_process_name =
+            process_name_setting.map(str::to_string);
+        state.store.set_settings(settings);
+        state
+    }
+
+    #[test]
+    fn phase6c_task3_gate_suppresses_none_action_no_data_and_stopped() {
+        let tmp = tempfile::tempdir().unwrap();
+        // (a) action None even though data was sent.
+        let state = post_upload_test_state(tmp.path(), PostUploadAction::None, false, None);
+        let executor = FakePostUploadExecutor::new(vec![], false);
+        assert!(
+            register_pending_post_upload_action(&state, &data_sent_context()).is_none(),
+            "None action must not register a pending task"
+        );
+        assert!(lock_unpoisoned(&state.pending_post_upload).is_none());
+
+        // (a) no data sent (both non-DataSent results), action selected.
+        set_post_upload_action_impl(&state, PostUploadAction::SleepMode);
+        for result in [
+            crate::youtube::UploaderResult::NothingDone,
+            crate::youtube::UploaderResult::NoDataSent,
+        ] {
+            let context = SessionEndContext {
+                result,
+                upload_stopped: false,
+            };
+            assert!(
+                register_pending_post_upload_action(&state, &context).is_none(),
+                "{result:?} must not register a pending task"
+            );
+            assert!(lock_unpoisoned(&state.pending_post_upload).is_none());
+        }
+
+        // (a) session stopped, data sent, action selected.
+        let stopped = SessionEndContext {
+            result: crate::youtube::UploaderResult::DataSent,
+            upload_stopped: true,
+        };
+        assert!(
+            register_pending_post_upload_action(&state, &stopped).is_none(),
+            "stopped session must not register a pending task"
+        );
+        assert!(lock_unpoisoned(&state.pending_post_upload).is_none());
+        assert!(
+            executor.calls_snapshot().is_empty(),
+            "gate suppression must never reach the executor"
+        );
+    }
+
+    #[tokio::test]
+    async fn phase6c_task3_postpone_waits_for_process_then_executes() {
+        let tmp = tempfile::tempdir().unwrap();
+        // (b) process exists twice, then disappears; action fires after.
+        let state = post_upload_test_state(
+            tmp.path(),
+            PostUploadAction::SleepMode,
+            true,
+            Some(r"C:\Games\PlayerOne.exe"),
+        );
+        let pending = register_pending_post_upload_action(&state, &data_sent_context())
+            .expect("gate passes and slot is free");
+        let executor = FakePostUploadExecutor::new(vec![true, true, false], false);
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let taskbar = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let deps = recording_post_upload_deps(
+            &executor,
+            &order,
+            &taskbar,
+            None,
+            std::time::Duration::from_millis(5),
+            std::time::Duration::ZERO,
+        );
+
+        execute_post_upload_action(&state, &pending.token, pending.generation, &deps).await;
+
+        assert_eq!(
+            executor.calls_snapshot(),
+            vec![
+                "exists:PlayerOne".to_string(),
+                "exists:PlayerOne".to_string(),
+                "exists:PlayerOne".to_string(),
+                "suspend:false".to_string(),
+            ],
+            "stripped process name is polled until gone, then sleep fires"
+        );
+        assert!(
+            lock_unpoisoned(&state.pending_post_upload).is_none(),
+            "slot cleared at task end (generation unchanged)"
+        );
+    }
+
+    #[tokio::test]
+    async fn phase6c_task3_postpone_skipped_when_process_setting_blank() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = post_upload_test_state(tmp.path(), PostUploadAction::SleepMode, true, None);
+        let executor = FakePostUploadExecutor::new(vec![], true);
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let taskbar = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        for setting in [None, Some("   ")] {
+            let mut settings = state.store.settings_snapshot();
+            settings.postpone_post_upload_action_process_name = setting.map(str::to_string);
+            state.store.set_settings(settings);
+            let pending = register_pending_post_upload_action(&state, &data_sent_context())
+                .expect("gate passes and slot is free");
+            let deps = recording_post_upload_deps(
+                &executor,
+                &order,
+                &taskbar,
+                None,
+                std::time::Duration::from_millis(5),
+                std::time::Duration::ZERO,
+            );
+            execute_post_upload_action(&state, &pending.token, pending.generation, &deps).await;
+        }
+
+        assert_eq!(
+            executor.calls_snapshot(),
+            vec!["suspend:false".to_string(), "suspend:false".to_string()],
+            "blank setting skips the postpone loop entirely (no exists checks)"
+        );
+    }
+
+    #[tokio::test]
+    async fn phase6c_task3_cancel_during_postpone_wait_aborts_without_execution() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = post_upload_test_state(
+            tmp.path(),
+            PostUploadAction::SleepMode,
+            true,
+            Some("PlayerOne.exe"),
+        );
+        let pending = register_pending_post_upload_action(&state, &data_sent_context())
+            .expect("gate passes and slot is free");
+        let executor = FakePostUploadExecutor::new(vec![], true);
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let taskbar = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let deps = recording_post_upload_deps(
+            &executor,
+            &order,
+            &taskbar,
+            None,
+            std::time::Duration::from_millis(5),
+            std::time::Duration::ZERO,
+        );
+        let cancel_token = pending.token.clone();
+        let canceller = async {
+            while executor.exists_call_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+            cancel_token.cancel();
+        };
+
+        // (c) cancellation lands during the poll sleep.
+        tokio::join!(
+            execute_post_upload_action(&state, &pending.token, pending.generation, &deps),
+            canceller
+        );
+
+        let calls = executor.calls_snapshot();
+        assert!(
+            calls.iter().all(|call| call.starts_with("exists:")),
+            "cancelled wait must not dispatch any action: {calls:?}"
+        );
+        assert!(
+            executor.exists_call_count() >= 1,
+            "the wait was actually entered before cancellation"
+        );
+        assert!(
+            lock_unpoisoned(&taskbar).is_empty(),
+            "cancellation exits silently: no tail, no taskbar reset"
+        );
+        assert!(
+            lock_unpoisoned(&state.pending_post_upload).is_none(),
+            "slot cleared at task end (generation unchanged)"
+        );
+    }
+
+    #[tokio::test]
+    async fn phase6c_task3_claim_held_at_dispatch_suppresses_execution() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = post_upload_test_state(tmp.path(), PostUploadAction::SleepMode, false, None);
+        let pending = register_pending_post_upload_action(&state, &data_sent_context())
+            .expect("gate passes and slot is free");
+        // (d) a new session holds the claim by dispatch time.
+        state
+            .session_claim
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let executor = FakePostUploadExecutor::new(vec![], false);
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let taskbar = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let deps = recording_post_upload_deps(
+            &executor,
+            &order,
+            &taskbar,
+            None,
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+        );
+
+        execute_post_upload_action(&state, &pending.token, pending.generation, &deps).await;
+
+        assert!(
+            executor.calls_snapshot().is_empty(),
+            "claim held at dispatch must never reach the executor"
+        );
+        assert!(
+            lock_unpoisoned(&state.pending_post_upload).is_none(),
+            "slot cleared at task end (generation unchanged)"
+        );
+    }
+
+    #[tokio::test]
+    async fn phase6c_task3_close_flushes_before_exit_in_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = post_upload_test_state(tmp.path(), PostUploadAction::Close, false, None);
+        let pending = register_pending_post_upload_action(&state, &data_sent_context())
+            .expect("gate passes and slot is free");
+        let executor = FakePostUploadExecutor::new(vec![], false);
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let taskbar = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let deps = recording_post_upload_deps(
+            &executor,
+            &order,
+            &taskbar,
+            None,
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+        );
+
+        // (e) the fake seams record flush-before-exit; the test process
+        // itself never exits.
+        execute_post_upload_action(&state, &pending.token, pending.generation, &deps).await;
+
+        assert_eq!(
+            *lock_unpoisoned(&order),
+            vec!["flush".to_string(), "exit".to_string()],
+            "Close must flush pending saves before exiting"
+        );
+        assert!(executor.calls_snapshot().is_empty());
+        assert!(
+            lock_unpoisoned(&taskbar).is_empty(),
+            "Close skips the common tail (the app is exiting)"
+        );
+        assert!(lock_unpoisoned(&state.pending_post_upload).is_none());
+    }
+
+    #[tokio::test]
+    async fn phase6c_task3_flash_taskbar_sets_paused_and_resets_after_tail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = post_upload_test_state(tmp.path(), PostUploadAction::FlashTaskbar, false, None);
+        let pending = register_pending_post_upload_action(&state, &data_sent_context())
+            .expect("gate passes and slot is free");
+        let executor = FakePostUploadExecutor::new(vec![], false);
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let taskbar = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let deps = recording_post_upload_deps(
+            &executor,
+            &order,
+            &taskbar,
+            None,
+            std::time::Duration::ZERO,
+            std::time::Duration::from_millis(20),
+        );
+
+        execute_post_upload_action(&state, &pending.token, pending.generation, &deps).await;
+
+        assert_eq!(
+            *lock_unpoisoned(&taskbar),
+            vec!["Paused@Some(100)".to_string(), "None@None".to_string()],
+            "FlashTaskbar sets Paused@100, then resets after the tail"
+        );
+        assert!(lock_unpoisoned(&state.pending_post_upload).is_none());
+    }
+
+    #[tokio::test]
+    async fn phase6c_task3_flash_taskbar_skips_tail_reset_when_generation_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = post_upload_test_state(tmp.path(), PostUploadAction::FlashTaskbar, false, None);
+        let pending = register_pending_post_upload_action(&state, &data_sent_context())
+            .expect("gate passes and slot is free");
+        let executor = FakePostUploadExecutor::new(vec![], false);
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let taskbar = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let paused_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let deps = recording_post_upload_deps(
+            &executor,
+            &order,
+            &taskbar,
+            Some(Arc::clone(&paused_seen)),
+            std::time::Duration::ZERO,
+            std::time::Duration::from_millis(200),
+        );
+        // (f) a new session starts during the tail: it bumps the
+        // generation (as `cancel_pending_post_upload_at_new_session_start`
+        // does) while the uncancellable tail is still sleeping.
+        let bumper = async {
+            while !paused_seen.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+            state
+                .session_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        };
+
+        tokio::join!(
+            execute_post_upload_action(&state, &pending.token, pending.generation, &deps),
+            bumper
+        );
+
+        assert_eq!(
+            *lock_unpoisoned(&taskbar),
+            vec!["Paused@Some(100)".to_string()],
+            "generation changed during tail: the new session's progress must not be reset"
+        );
+        assert!(
+            lock_unpoisoned(&state.pending_post_upload).is_some(),
+            "slot cleanup is generation-compared: a stale task must not clear a newer slot"
+        );
+    }
+
+    #[tokio::test]
+    async fn phase6c_task3_double_launch_suppressed_while_slot_occupied() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = post_upload_test_state(tmp.path(), PostUploadAction::SleepMode, false, None);
+        let first = register_pending_post_upload_action(&state, &data_sent_context())
+            .expect("first registration succeeds");
+
+        // (g) occupied slot: a second launch attempt is a no-op.
+        assert!(
+            register_pending_post_upload_action(&state, &data_sent_context()).is_none(),
+            "second launch while slot is occupied must be suppressed"
+        );
+        assert!(!first.token.is_cancelled());
+        assert!(lock_unpoisoned(&state.pending_post_upload).is_some());
+
+        let executor = FakePostUploadExecutor::new(vec![], false);
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let taskbar = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let deps = recording_post_upload_deps(
+            &executor,
+            &order,
+            &taskbar,
+            None,
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+        );
+        execute_post_upload_action(&state, &first.token, first.generation, &deps).await;
+        assert_eq!(executor.calls_snapshot(), vec!["suspend:false".to_string()]);
+
+        // After the first task cleared its own slot, registering works again.
+        let second = register_pending_post_upload_action(&state, &data_sent_context())
+            .expect("slot free after first task ended");
+        assert!(!second.token.is_cancelled());
+        assert!(!set_postpone_post_upload_action_impl(&state, false));
+        assert!(second.token.is_cancelled());
+        assert!(lock_unpoisoned(&state.pending_post_upload).is_none());
+    }
+
+    #[tokio::test]
+    async fn phase6c_task3_hibernate_and_shutdown_dispatch_to_executor() {
+        for (action, expected_call) in [
+            (PostUploadAction::Hibernate, "suspend:true"),
+            (PostUploadAction::Shutdown, "shutdown"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let state = post_upload_test_state(tmp.path(), action, false, None);
+            let pending = register_pending_post_upload_action(&state, &data_sent_context())
+                .expect("gate passes and slot is free");
+            let executor = FakePostUploadExecutor::new(vec![], false);
+            let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let taskbar = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let deps = recording_post_upload_deps(
+                &executor,
+                &order,
+                &taskbar,
+                None,
+                std::time::Duration::ZERO,
+                std::time::Duration::ZERO,
+            );
+
+            execute_post_upload_action(&state, &pending.token, pending.generation, &deps).await;
+
+            assert_eq!(
+                executor.calls_snapshot(),
+                vec![expected_call.to_string()],
+                "{action:?} must dispatch to the executor exactly once"
+            );
+            assert!(lock_unpoisoned(&state.pending_post_upload).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn phase6c_task3_executor_error_is_traced_and_execution_continues() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = post_upload_test_state(tmp.path(), PostUploadAction::SleepMode, false, None);
+        let mut trace_settings = UserSettings::default();
+        trace_settings.trace = true;
+        state.tracer.init(&trace_settings, tmp.path());
+        let pending = register_pending_post_upload_action(&state, &data_sent_context())
+            .expect("gate passes and slot is free");
+        let executor =
+            FakePostUploadExecutor::new(vec![], false).with_suspend_error("fake suspend failure");
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let taskbar = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let deps = recording_post_upload_deps(
+            &executor,
+            &order,
+            &taskbar,
+            None,
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+        );
+
+        execute_post_upload_action(&state, &pending.token, pending.generation, &deps).await;
+
+        // Failure is trace-only (C# parity): the tail and slot cleanup
+        // still ran, and the error detail reached the tracer.
+        assert_eq!(executor.calls_snapshot(), vec!["suspend:false".to_string()]);
+        assert_eq!(*lock_unpoisoned(&taskbar), vec!["None@None".to_string()]);
+        assert!(lock_unpoisoned(&state.pending_post_upload).is_none());
+        let mut trace_contents = String::new();
+        for entry in std::fs::read_dir(tmp.path()).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("trace_") && name.ends_with(".txt") {
+                trace_contents.push_str(&std::fs::read_to_string(entry.path()).unwrap());
+            }
+        }
+        assert!(
+            trace_contents.contains("fake suspend failure"),
+            "executor error must be traced: {trace_contents:?}"
+        );
+        assert!(trace_contents.contains("SleepMode"), "{trace_contents:?}");
+    }
+
+    #[test]
+    fn phase6c_task3_new_session_start_bumps_generation_and_cancels_pending() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(tmp.path());
+        let token = tokio_util::sync::CancellationToken::new();
+        *lock_unpoisoned(&state.pending_post_upload) = Some(token.clone());
+
+        cancel_pending_post_upload_at_new_session_start(&state);
+
+        assert_eq!(
+            state
+                .session_generation
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert!(token.is_cancelled());
+        assert!(lock_unpoisoned(&state.pending_post_upload).is_none());
+
+        // Empty slot: still bumps, never panics.
+        cancel_pending_post_upload_at_new_session_start(&state);
+        assert_eq!(
+            state
+                .session_generation
+                .load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
     }
 
     #[test]
