@@ -2040,3 +2040,183 @@ svg {
 }
 
 /* print nothing extra */
+
+/* ------------------------------------------------------------------ schedule editor dialog */
+
+.schedule-editor-dialog {
+  width: min(640px, calc(100vw - 32px));
+}
+
+.schedule-editor-body {
+  gap: var(--space-3);
+  max-height: min(70dvh, 620px);
+}
+
+.schedule-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-surface);
+}
+
+.schedule-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.schedule-section-title {
+  margin: 0;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--color-text-primary);
+}
+
+.schedule-inline-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.schedule-inline-label {
+  font-size: var(--text-sm);
+  color: var(--color-text-secondary);
+  white-space: nowrap;
+}
+
+.schedule-frequency-input {
+  width: 72px;
+}
+
+.schedule-frequency-select {
+  width: 170px;
+}
+
+.schedule-date-input {
+  width: 150px;
+}
+
+.schedule-mode-select,
+.schedule-day-select,
+.schedule-position-select,
+.schedule-weekday-select,
+.schedule-combination-select {
+  width: auto;
+  min-width: 96px;
+}
+
+.schedule-time-select {
+  width: 92px;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.schedule-toggle-row {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.schedule-toggle-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.schedule-weekday-row {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.schedule-weekday-toggle .toggle {
+  min-width: 34px;
+  justify-content: center;
+}
+
+.schedule-slot-grid {
+  display: grid;
+  gap: var(--space-2);
+  align-items: start;
+}
+
+.schedule-slot-grid-daily {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.schedule-slot-grid-weekly {
+  grid-template-columns: repeat(7, minmax(76px, 1fr));
+  gap: var(--space-1);
+  overflow-x: auto;
+  overscroll-behavior: contain;
+  padding-bottom: var(--space-1);
+}
+
+.schedule-slot-column {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.schedule-slot-column legend {
+  margin-bottom: var(--space-1);
+  padding: 0;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--color-text-secondary);
+}
+
+.schedule-slot-column .schedule-time-select {
+  width: 100%;
+  max-width: 120px;
+}
+
+.schedule-error-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.schedule-error-summary {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-danger-text);
+  border-radius: var(--radius-sm);
+  background: var(--color-danger-subtle);
+}
+
+.schedule-error-summary-title {
+  margin: 0;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--color-danger-text);
+}
+
+.schedule-error-summary ul {
+  margin: 0;
+  padding-inline-start: var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  color: var(--color-text-primary);
+}
+
+@media (max-width: 560px) {
+  .schedule-slot-grid-daily {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

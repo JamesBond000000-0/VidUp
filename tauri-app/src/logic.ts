@@ -1502,6 +1502,24 @@ export function applyMonthlyDateBasedChange(draft: Schedule, dateBased: boolean)
 }
 
 /**
+ * Day-times of one monthly-relative combination, or `undefined` when the
+ * combination has no entry (dormant or never created). Uses the same
+ * last-matching-entry lookup as the setters, so duplicate legacy keys render
+ * the value the setters would edit. UI lookup helper added for the editor
+ * dialog (Task 3).
+ */
+export function monthlyRelativeSlotsOf(
+  s: Schedule,
+  position: DayPositionName,
+  weekday: WeekdayName,
+): ScheduleSlots | undefined {
+  const index = findRelativeEntryIndex(s.monthlyMonthRelativeBasedDayTimes, position, weekday);
+  if (index < 0) return undefined;
+  const entries = s.monthlyMonthRelativeBasedDayTimes;
+  return entries === null ? undefined : entries[index].Value;
+}
+
+/**
  * Frequency textbox attempt state (design §4.1 two-layer model): the draft
  * only changes when this parses. Mirrors C# `OnlyIntGreaterZeroRule`
  * (`Int32.TryParse` — optional surrounding whitespace/sign, Int32 range —
