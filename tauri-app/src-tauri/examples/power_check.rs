@@ -12,8 +12,9 @@ use tauri_app_lib::os_windows::ExecutionStateGuard;
 fn main() {
     let pid = std::process::id();
     println!("power_check: pid={pid} acquiring ExecutionStateGuard on main thread");
-    let _guard = ExecutionStateGuard::acquire();
-    println!("power_check: pid={pid} guard acquired, holding for 120s");
+    let mut _guard = ExecutionStateGuard::new();
+    let acquired = _guard.acquire();
+    println!("power_check: pid={pid} guard acquired={acquired}, holding for 120s");
     let _ = std::io::stdout().flush();
 
     std::thread::sleep(Duration::from_secs(120));

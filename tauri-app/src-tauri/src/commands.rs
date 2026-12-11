@@ -14,6 +14,7 @@ use crate::dto::{
     TemplateFinishedUploadView, TemplateView, UploadBytesSentDto, UploadFinishedDto,
     UploadStartingDto, UploadStatsDto, UploadView,
 };
+use crate::os_windows::SleepInhibitionHandle;
 pub use crate::dto::{StartUploadsAck, UploaderResultDto, UploaderResultKind};
 use chrono::{Datelike, NaiveDate, NaiveDateTime};
 use serde::Deserialize;
@@ -4182,12 +4183,14 @@ where
 {
     let runner = std::sync::Arc::clone(&state.runner);
     let store = std::sync::Arc::clone(&state.store);
+    let tracer = std::sync::Arc::clone(&state.tracer);
     let session_claim = std::sync::Arc::clone(&state.session_claim);
 
     start_uploads_with(&session_claim, move |claim_guard| {
         let app = app.clone();
         let runner = std::sync::Arc::clone(&runner);
         let store = std::sync::Arc::clone(&store);
+        let tracer = std::sync::Arc::clone(&tracer);
         let _session_task = tauri::async_runtime::spawn(async move {
             let params = {
                 let settings = store.settings_snapshot();
@@ -4207,6 +4210,14 @@ where
             // return, `Err`, or panic unwind) always hides the
             // taskbar progress bar.
             let _taskbar_guard = TaskbarResetGuard(app);
+            // Sleep inhibition for the session: the handle owns a
+            // dedicated thread that acquires/releases the
+            // thread-scoped guard on itself. It drops (signal +
+            // join) after the run returns on every exit path —
+            // normal, `Err`, and panic unwind — because it is a
+            // named binding in this spawn frame. Acquire failure
+            // is trace-only inside the owner thread.
+            let _sleep_inhibition = SleepInhibitionHandle::start(tracer);
             let _payload = run_upload_session_with(
                 &events,
                 claim_guard,
