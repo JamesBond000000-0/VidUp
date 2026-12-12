@@ -14,13 +14,64 @@ https://www.vidup.info/
 https://twitter.com/DrexelsVidUp
 https://letsplayforum.de/thread/178125-drexel-s-vidup-ein-templatebasierter-youtube-uploader/ (German language sorry!)
 
+## Tauri port (current development)
+
+The Windows/WPF application is being ported to **Tauri v2** (Rust backend +
+React/TypeScript frontend). The port is feature-complete through
+Phase 7 (domain & persistence, YouTube/upload engine, frontend screens,
+schedule editor, OS integration: folder watching, post-upload actions,
+automation hooks, taskbar progress, sleep inhibition, auto-playlist timer,
+and the distribution CI). Highlights:
+
+- Same data directory (`Documents\VidUp`) and JSON file formats as the
+  WPF version — existing data can be opened directly, and the JSON
+  interchange with the .NET implementation is verified by an automated
+  compatibility harness in CI.
+- Template-based uploads (chunked resumable uploads with per-template
+  titles, descriptions, tags, thumbnails, categories, languages,
+  publish scheduling and playlists), bulk operations from the drawer,
+  and the full schedule editor.
+- Folder watching with automatic intake, per-template execute-after
+  automation hooks, post-upload actions (sleep / hibernate / shutdown /
+  close / taskbar notification) with optional postponement until a
+  configured process exits, standby prevention during uploads, and a
+  12-hour auto-playlist timer.
+- Distribution builds run on GitHub Actions (Windows/MSVC): `tauri-v*`
+  tags produce NSIS installers as GitHub Release assets (prereleases for
+  beta tags). See `BETA_CHECKLIST.md` for the beta verification procedure.
+  Per-phase coverage records live in `tauri-app/PHASE*_REPORT.md`.
+
+### Building from source (Tauri)
+
+Prerequisites: Rust (stable, MSVC toolchain on Windows), Node.js LTS.
+
+```powershell
+cd tauri-app
+npm ci
+npm run tauri dev     # development launch
+npm run tauri build   # release installer (NSIS)
+```
+
+Rust tests:
+
+```powershell
+cd tauri-app/src-tauri
+cargo test
+```
+
+> Note: on machines without the MSVC toolchain, `tauri-app/TOOLCHAIN.md`
+> documents the GNU/MinGW verification-only procedure used during
+> development; release builds are produced by CI.
+
 ## Signing in when building from source
 
 The source code ships with an empty YouTube API client ID and client secret
-(`VidUp.Youtube/Credentials.cs`). Only the official release binaries contain
-the author's credentials, so a build from source cannot sign in with the
-default credentials: Google rejects the sign-in with the error
-**"Missing required parameter: client_id"**.
+(`VidUp.Youtube/Credentials.cs` for the WPF build; the Tauri build reads
+the `VIDUP_YOUTUBE_CLIENT_ID` / `VIDUP_YOUTUBE_CLIENT_SECRET` build-time
+environment variables, which CI injects from GitHub Secrets). Only the
+official release binaries contain the author's credentials, so a build from
+source cannot sign in with the default credentials: Google rejects the
+sign-in with the error **"Missing required parameter: client_id"**.
 
 To sign in with a source build, use your own Google API credentials:
 
