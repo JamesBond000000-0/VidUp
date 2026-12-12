@@ -5708,6 +5708,26 @@ pub async fn process_watched_intake<A: WatchConsumerAccess>(
     WatchIntakeOutcome::Consumed
 }
 
+/// Synchronously moves every currently-queued intake path from
+/// the channel into `pending`, skipping paths already in
+/// `in_flight` (queued or being processed). Runs to channel-empty
+/// (`try_recv`); a closed channel simply stops the drain (the
+/// idle `recv` in the loop then observes the close and exits).
+/// Callers rely on this to capture duplicates that arrived while
+/// the consumer was busy processing — in particular right before
+/// removing a path from `in_flight`, with no await in between.
+fn drain_intake(
+    intake_rx: &mut tokio::sync::mpsc::UnboundedReceiver<std::path::PathBuf>,
+    pending: &mut std::collections::VecDeque<std::path::PathBuf>,
+    in_flight: &mut std::collections::HashSet<std::path::PathBuf>,
+) {
+    while let Ok(incoming) = intake_rx.try_recv() {
+        if in_flight.insert(incoming.clone()) {
+            pending.push_back(incoming);
+        }
+    }
+}
+
 /// Sequential watch consumer loop (design §4.2): receives intake
 /// paths and resync signals, dedupes paths already queued or in
 /// flight, and processes one path at a time via
@@ -5723,13 +5743,27 @@ pub async fn run_watch_consumer_loop<A: WatchConsumerAccess>(
 ) {
     // In-flight set: every path queued in `pending` plus the path
     // currently being processed. Insertion happens at receive time
-    // (idle select and the retry-wait drain inside
-    // `process_watched_intake` share this set), so a repeated event
-    // for a queued/processing path never enqueues twice. Removal
-    // happens right after processing finishes; a duplicate arriving
-    // in the tiny window after removal re-enters intake, where the
-    // graph-level path dedupe in `add_files` absorbs it (no new
-    // GUIDs, hence no `upload:added` emission).
+    // (idle select, the retry-wait drain inside
+    // `process_watched_intake`, and `drain_intake` below share this
+    // set), so a repeated event for a queued/processing path never
+    // enqueues twice.
+    //
+    // Dedupe invariant (fix round 1): a path leaves `in_flight`
+    // only in the synchronous block right after a `drain_intake`
+    // that observed the channel empty, with no await between the
+    // drain and the removal. Therefore every duplicate enqueued at
+    // or before that drain is dropped: co-emitted Create +
+    // Rename-To duplicates already queued in the channel before
+    // processing starts, and duplicates arriving while intake is
+    // in flight — including during the synchronous `add_files`
+    // call, which has no drain point of its own. (There is no
+    // graph-level path dedupe to fall back on: `add_files` creates
+    // a fresh upload per file.) A duplicate enqueued strictly
+    // after that block is a separate, later watcher event for an
+    // already-intaken path and legitimately re-intakes — C# parity
+    // (a second `Created` event re-adds there too), and it keeps a
+    // genuine later re-drop of the same path working after its
+    // upload was deleted.
     let mut in_flight: std::collections::HashSet<std::path::PathBuf> =
         std::collections::HashSet::new();
     let mut pending: std::collections::VecDeque<std::path::PathBuf> =
@@ -5740,6 +5774,11 @@ pub async fn run_watch_consumer_loop<A: WatchConsumerAccess>(
         if cancel.is_cancelled() {
             break;
         }
+        // Pre-pop drain: capture channel-queued duplicates of
+        // still-pending paths before the next pop, while those
+        // paths are in `in_flight` (duplicates of already-removed
+        // paths insert as fresh events, per the invariant above).
+        drain_intake(&mut intake_rx, &mut pending, &mut in_flight);
         if let Some(path) = pending.pop_front() {
             let outcome = process_watched_intake(
                 access,
@@ -5753,6 +5792,13 @@ pub async fn run_watch_consumer_loop<A: WatchConsumerAccess>(
                 &mut in_flight,
             )
             .await;
+            // Drain-before-remove, no await in between: duplicates
+            // that arrived during processing (queued in the channel
+            // or sent while `add_files` ran synchronously) are
+            // captured here, while `path` is still in `in_flight`,
+            // and dropped instead of being received as fresh
+            // intakes on the next iteration.
+            drain_intake(&mut intake_rx, &mut pending, &mut in_flight);
             in_flight.remove(&path);
             if outcome == WatchIntakeOutcome::Cancelled {
                 break 'consumer;
@@ -10551,6 +10597,84 @@ mod tests {
             .expect("consumer loop exits on cancel")
             .unwrap();
         assert_eq!(*calls.lock().unwrap(), 2, "one locked probe + one ready probe");
+        assert_eq!(access.added_views.lock().unwrap().len(), 1);
+        assert_eq!(state.store.graph_snapshot().upload_list_order.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn phase6d_watch_consumer_dedupes_ready_first_duplicates() {
+        // Regression (fix round 1): duplicates for an instantly-ready
+        // file must collapse even though processing never enters the
+        // retry-wait drain. Two duplicate sources: (1) events already
+        // queued in the channel before the first intake runs
+        // (co-emitted Create + Rename-To), and (2) a duplicate the
+        // opener enqueues DURING intake, before `add_files` runs.
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("clip.mkv");
+        std::fs::write(&file, b"data").unwrap();
+        let (state, _backend) = seed_watch_state(tmp.path(), true, false);
+        let access = Arc::new(TestWatchAccess::new(state.clone(), None));
+        let (intake_tx, intake_rx) =
+            tokio::sync::mpsc::unbounded_channel::<std::path::PathBuf>();
+        let (_resync_tx, resync_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let calls = Arc::new(std::sync::Mutex::new(0usize));
+        let opener: Arc<dyn Fn(&std::path::Path) -> WriteReady + Send + Sync> = {
+            let calls = calls.clone();
+            let dup_tx = intake_tx.clone();
+            Arc::new(move |path: &std::path::Path| {
+                let mut n = calls.lock().unwrap();
+                *n += 1;
+                if *n == 1 {
+                    // Duplicate arriving during intake.
+                    let _ = dup_tx.send(path.to_path_buf());
+                }
+                WriteReady::Ready
+            })
+        };
+        let loop_access = access.clone();
+        let loop_cancel = cancel.clone();
+        let handle = tokio::spawn(async move {
+            run_watch_consumer_loop(
+                &*loop_access,
+                intake_rx,
+                resync_rx,
+                loop_cancel,
+                &*opener,
+                std::time::Duration::from_millis(50),
+            )
+            .await;
+        });
+        // Duplicates queued before the consumer's first poll: these
+        // sends run before the test task first awaits, so on this
+        // runtime the loop cannot have processed anything yet.
+        intake_tx.send(file.clone()).unwrap();
+        intake_tx.send(file.clone()).unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if !access.added_views.lock().unwrap().is_empty() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for the ready-first intake"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // Settle window: a loop that re-intakes queued duplicates
+        // does so immediately (ready opener, no waits), so this
+        // gives any erroneous extra intake its chance to appear.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("consumer loop exits on cancel")
+            .unwrap();
+        assert_eq!(
+            *calls.lock().unwrap(),
+            1,
+            "exactly one intake probe for co-emitted duplicates"
+        );
         assert_eq!(access.added_views.lock().unwrap().len(), 1);
         assert_eq!(state.store.graph_snapshot().upload_list_order.len(), 1);
     }
