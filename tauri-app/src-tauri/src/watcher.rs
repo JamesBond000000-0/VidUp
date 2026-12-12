@@ -195,17 +195,24 @@ fn wildcard_match(pattern: &[char], text: &[char]) -> bool {
 /// creations and rename destinations entering a watched folder are
 /// intake; everything else is ignored. Precisely:
 ///
-/// - `Create(File)` → all event paths;
+/// - `Create(File)` and `Create(Any)` → all event paths. `Any` is
+///   required on Windows: notify's Windows backend maps
+///   `FILE_ACTION_ADDED` to `Create(CreateKind::Any)` for files and
+///   folders alike (it cannot distinguish them; `CreateKind::File`
+///   is only emitted by the inotify/kqueue/fsevent backends), so
+///   accepting only `File` would drop every direct file creation
+///   there. Folder creations therefore also pass this mapping —
+///   dropping non-files is the consumer's job (Task 2);
 /// - `Modify(Name(To))` and `Modify(Name(Any))` → all event paths
 ///   (the destination side);
-/// - everything else → empty, including `Create(Folder/Any/Other)`,
+/// - everything else → empty, including `Create(Folder/Other)`,
 ///   `Modify(Data/Metadata/Any/Other)`, `Modify(Name(From/Both/Other))`
 ///   (`Both` never occurs on the Windows backend, which emits
 ///   separate From/To events), `Remove(_)`, `Access(_)`,
 ///   `EventKind::Any` and `EventKind::Other`.
 pub fn intake_paths(event: &Event) -> Vec<PathBuf> {
     match event.kind {
-        EventKind::Create(CreateKind::File) => event.paths.clone(),
+        EventKind::Create(CreateKind::File | CreateKind::Any) => event.paths.clone(),
         EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Any)) => {
             event.paths.clone()
         }
@@ -1084,14 +1091,29 @@ mod tests {
     }
 
     #[test]
-    fn intake_create_file_only() {
+    fn intake_create_file_and_any() {
         let paths = [r"C:\Root\clip.mkv"];
         assert_eq!(
             intake_paths(&event(EventKind::Create(CreateKind::File), &paths)),
             vec![PathBuf::from(r"C:\Root\clip.mkv")]
         );
+        // notify's Windows backend maps FILE_ACTION_ADDED to
+        // Create(Any) for files and folders alike (it cannot
+        // distinguish them), so accepting Any here is what makes
+        // direct file creation intake on Windows at all.
+        assert_eq!(
+            intake_paths(&event(EventKind::Create(CreateKind::Any), &paths)),
+            vec![PathBuf::from(r"C:\Root\clip.mkv")]
+        );
+        // Folder creations pass intake_paths too (Create(Any) cannot
+        // tell them apart); dropping non-files before the retry loop
+        // is the consumer's job (Task 2, is_file check).
+        let folder = [r"C:\Root\subdir"];
+        assert_eq!(
+            intake_paths(&event(EventKind::Create(CreateKind::Any), &folder)),
+            vec![PathBuf::from(r"C:\Root\subdir")]
+        );
         assert!(intake_paths(&event(EventKind::Create(CreateKind::Folder), &paths)).is_empty());
-        assert!(intake_paths(&event(EventKind::Create(CreateKind::Any), &paths)).is_empty());
         assert!(intake_paths(&event(EventKind::Create(CreateKind::Other), &paths)).is_empty());
         // Multiple paths are preserved as-is.
         let two = [r"C:\Root\a.mkv", r"C:\Root\b.mkv"];
