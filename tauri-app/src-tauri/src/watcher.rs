@@ -282,6 +282,18 @@ impl WatchBackend for NotifyBackend {
     }
 }
 
+/// Poison-recovering lock (codebase idiom, cf. `commands.rs`
+/// `lock_unpoisoned`): a panic while holding the manager lock must
+/// not poison it forever — backend calls run under the lock, so an
+/// `unwrap()` here would make every later resync/match panic,
+/// breaking the trace-only resync contract. On the unpoisoned path
+/// this is exactly `lock().unwrap()`.
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Owns the live watch entry table plus the backend, behind a
 /// `Mutex` (Send + Sync). The backend callback (production:
 /// [`NotifyBackend`]) writes intake paths into the channel given to
@@ -364,7 +376,7 @@ impl WatcherManager {
         exists: impl Fn(&Path) -> bool,
     ) -> Result<(), String> {
         let desired = desired_watch_entries(templates, &exists);
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock_unpoisoned(&self.state);
         if state.stopped {
             return Ok(());
         }
@@ -452,7 +464,7 @@ impl WatcherManager {
     /// deduplicated, first occurrence wins. Returns empty after
     /// [`WatcherManager::stop`].
     pub fn matching_subscribers(&self, path: &Path) -> Vec<Uuid> {
-        let state = self.state.lock().unwrap();
+        let state = lock_unpoisoned(&self.state);
         if state.stopped {
             return Vec::new();
         }
@@ -483,7 +495,7 @@ impl WatcherManager {
     /// entry table. Idempotent; afterwards `resync` is a no-op `Ok`
     /// and `matching_subscribers` returns empty.
     pub fn stop(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock_unpoisoned(&self.state);
         if state.backend.is_some() {
             state.backend = None;
             state.entries.clear();
@@ -950,6 +962,38 @@ mod tests {
         let calls_before = fake.calls().len();
         manager.resync_with_exists(&[tmpl], |_| true).unwrap();
         assert_eq!(fake.calls().len(), calls_before);
+    }
+
+    #[test]
+    fn manager_lock_poison_recovers() {
+        let (manager, _fake) = manager_with_fake();
+        let tmpl = folder_template(T1, r"C:\Root", None);
+        manager
+            .resync_with_exists(&[tmpl], |_| true)
+            .unwrap();
+        let manager = Arc::new(manager);
+        let poisoner = {
+            let manager = manager.clone();
+            std::thread::spawn(move || {
+                let _guard = manager.state.lock().unwrap();
+                panic!("poison manager lock");
+            })
+        };
+        assert!(poisoner.join().is_err(), "poisoning thread must panic");
+        // Poison recovery: matching / resync / stop keep working via
+        // `into_inner` instead of panicking forever on `unwrap()`.
+        assert_eq!(
+            manager.matching_subscribers(Path::new(r"C:\Root\clip.mkv")),
+            vec![uid(T1)]
+        );
+        manager.resync_with_exists(&[], |_| true).unwrap();
+        assert!(
+            manager
+                .matching_subscribers(Path::new(r"C:\Root\clip.mkv"))
+                .is_empty()
+        );
+        manager.stop();
+        manager.stop();
     }
 
     #[test]

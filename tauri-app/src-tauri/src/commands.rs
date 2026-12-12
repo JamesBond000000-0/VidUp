@@ -3111,6 +3111,10 @@ pub fn delete_account_impl(
             TemplateImageKind::FallbackThumbnail,
         );
     }
+    // The cascade removed the account's templates: resync the folder
+    // watcher so their folders are unwatched (trace-only, like the
+    // template-mutation hooks).
+    resync_watcher_from_graph(state);
     Ok(result)
 }
 
@@ -10796,6 +10800,59 @@ mod tests {
             backend.calls().contains(&format!("unwatch:{folder:?}")),
             "calls: {:?}",
             backend.calls()
+        );
+    }
+
+    #[test]
+    fn phase6d_delete_account_resyncs_watcher_unwatch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = test_state(tmp.path());
+        let victim = Uuid::parse_str("aaaaaaaa-1111-4111-8111-111111111111").unwrap();
+        let survivor = Uuid::parse_str("bbbbbbbb-2222-4222-8222-222222222222").unwrap();
+        let mut template = watch_template(tmp.path(), false);
+        template.youtube_account_id = victim;
+        let backend = RecordingWatchBackend::default();
+        let manager =
+            crate::watcher::WatcherManager::new_with_backend(Box::new(backend.clone()));
+        manager.resync(&[template.clone()]).unwrap();
+        assert_eq!(
+            manager.matching_subscribers(&tmp.path().join("clip.mkv")),
+            vec![template.guid]
+        );
+        let mut graph = ContentGraph::default();
+        graph.accounts = vec![
+            YoutubeAccount {
+                guid: victim,
+                name: "Victim".to_string(),
+                refresh_token: None,
+                refresh_token_custom_api_credentials: None,
+            },
+            YoutubeAccount {
+                guid: survivor,
+                name: "Survivor".to_string(),
+                refresh_token: None,
+                refresh_token_custom_api_credentials: None,
+            },
+        ];
+        graph.templates = vec![template.clone()];
+        state.store.replace_graph(graph);
+        state.watcher = Some(Arc::new(manager));
+
+        let result = delete_account_impl(&state, victim).unwrap();
+        assert_eq!(result.removed_templates, 1);
+
+        let folder = std::path::absolute(tmp.path()).unwrap();
+        assert!(
+            backend.calls().contains(&format!("unwatch:{folder:?}")),
+            "calls: {:?}",
+            backend.calls()
+        );
+        let manager = state.watcher.as_ref().unwrap();
+        assert!(
+            manager
+                .matching_subscribers(&tmp.path().join("clip.mkv"))
+                .is_empty(),
+            "deleted account's template must no longer match"
         );
     }
 }

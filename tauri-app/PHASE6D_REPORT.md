@@ -40,16 +40,18 @@ ruled in the Phase 6d design (§2 approach B, §4) before implementation.
   with old-root exclusion, and clean exit) — see “Manual-check record”.
   Task 3 changed no code.
 - Fresh full Rust suite for this report (GNU+MinGW procedure in
-  `tauri-app/TOOLCHAIN.md`): **691 passed, 0 failed** (664 lib + 0 bin +
+  `tauri-app/TOOLCHAIN.md`; re-run after the final fix wave):
+  **693 passed, 0 failed** (666 lib + 0 bin +
   18 domain_scenarios + 9 task5_events + 0 doc-tests), exit code 0.
   Schedule draft golden assertions: **166 checks passed**
   (`node --experimental-strip-types scripts/schedule-draft-assertions.mjs`,
   maintained unchanged since Phase 5b). `npm run build` green, exit 0
   (2245 modules transformed; only the pre-existing
   `INEFFECTIVE_DYNAMIC_IMPORT` warning for plugin-dialog). See “Fresh
-  verification run”. The 691 total matches the Task 2 fix-round completion
-  state and the expected floor exactly — **no delta**; the progression
-  from the Phase 6c fresh run (654) is fully attributed by test name in
+  verification run”. The 693 total is the Task 2 fix-round completion
+  state (691) plus **2 final-fix-wave tests** (delete-account watcher
+  resync, manager-lock poison recovery); the progression from the
+  Phase 6c fresh run (654) is fully attributed by test name in
   “Phase 6d task inventory”.
 - Subsystem outcomes: watcher manager/derived entries, resync, intake
   mapping, consumer retry/dedupe, fallback account, auto-start seam,
@@ -82,9 +84,11 @@ ruled in the Phase 6d design (§2 approach B, §4) before implementation.
   unit-/inspection-evidenced only.
 - Residuals: all **Phase 6d ledger deferred minors** (Tasks 1–2, grouped
   exactly as the ledger groups them; 2 lines, 6 facets, of which Task
-  3's live pass **closes 1 facet** — the read-open probe live semantics,
-  for the exclusive-holder case) are consolidated in §Residuals A for
-  final-review triage (5 facets open at `f43149f`). Phase 7β/Phase 8
+  3's live pass **partially closes 1 facet** — the read-open probe live
+  semantics, exclusive-holder half only, read-sharing-writer half
+  carried-open — and the final fix wave closes facet 3) are consolidated
+  in §Residuals A for final-review triage (5 facets open/carried:
+  1, 2, 4 (partial), 5, 6). Phase 7β/Phase 8
   gates are §Residuals B. Phase 4/5a/5b/6a/6b/6c CARRY is inherited by
   pointer with 6d deltas in §Residuals C. Gates unchanged: **MSVC
   release build still never linked**, **screen-reader walk still not
@@ -126,8 +130,8 @@ rustup run stable-x86_64-pc-windows-gnu cargo test
 Result (exit code 0):
 
 ```text
-running 664 tests
-test result: ok. 664 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+running 666 tests
+test result: ok. 666 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 running 0 tests
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 running 18 tests
@@ -138,14 +142,17 @@ running 0 tests
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 ```
 
-Total: 664 + 0 + 18 + 9 + 0 = **691 passed**, by suite: lib 664, bin 0,
+Total: 666 + 0 + 18 + 9 + 0 = **693 passed**, by suite: lib 666, bin 0,
 `tests/domain_scenarios.rs` 18, `tests/task5_events.rs` 9, doc-tests 0.
-Reconciliation against the expected floor (691 = 664 lib + 18 + 9, 166
-assertions): **exact match, no delta**. Against the Phase 6c fresh run
-(654 = 627 lib + 18 + 9), the +37 is fully attributed per task in the
-inventory below (28 watcher tests + 8 consumer tests + 1 ready-first
-regression test); the Task 1 fix round renamed/extended one test (no
-count change). Task 3 changed no code and no test count.
+Reconciliation: 693 = 666 lib + 18 + 9, 166 assertions. Against the
+Phase 6c fresh run (654 = 627 lib + 18 + 9), the +39 is fully
+attributed in the inventory below (28 watcher tests + 8 consumer
+tests + 1 ready-first regression test + 2 final-fix-wave tests:
+`phase6d_delete_account_resyncs_watcher_unwatch`,
+`manager_lock_poison_recovers`); the Task 1 fix round
+renamed/extended one test (no count change). Task 3 changed no code
+and no test count; the +2 delta over the Task 3 run (691) is the final
+fix wave only.
 
 Frontend (from `tauri-app/`): the draft assertions script
 (`node --experimental-strip-types scripts/schedule-draft-assertions.mjs`)
@@ -168,10 +175,10 @@ Commit SHAs below were verified against `git log` for this report
 |---|---|---|---|
 | 1 | `c162932`, fix `f6abeb5` | Watcher manager + pure matching: `desired_watch_entries`/`entry_matches`/`file_filter_matches`/`intake_paths`, `WatchBackend` seam + `NotifyBackend` (notify 8.2.2), `WatcherManager` resync diff (new `watcher.rs`, `notify = "8"`). Fix round: accept `Create(File\|Any)` (Windows backend maps `FILE_ACTION_ADDED` → `Create(Any)`) | 655 lib + 18 + 9 = **682** (+28 watcher tests; fix round renamed/extended, no delta) |
 | 2 | `43ef32a`, fix `f43149f` | Consumer + wiring: `WatchConsumerAccess` (managed-state via `AppHandle`), `process_watched_intake` (is_file → match → 10×30 s write-ready retry → first-account intake → `upload:added` → auto-start), sequential loop with drain-before-remove dedupe, `begin_upload_session` extraction, 4 template-mutation resync hooks, setup/teardown. Fix round: ready-first duplicate collapse (`drain_intake`) | 690 after `43ef32a` (+8 `phase6d_` tests = 663 lib); **691** after fix round (+1 regression = 664 lib) |
-| 3 | this report | Live manual verification (7 steps, below) + `PHASE6D_REPORT.md` | fresh run above: **691 passed**, 166 assertions; no code change |
+| 3 | this report | Live manual verification (7 steps, below) + `PHASE6D_REPORT.md` | fresh run above: **693 passed** (691 at Task 3 + 2 final-fix-wave tests), 166 assertions; Task 3 itself changed no code |
 
 Lib progression check: 627 (Phase 6c) + 28 (Task 1) + 8 (Task 2) + 1
-(Task 2 fix) = **664** ✓.
+(Task 2 fix) + 2 (final fix wave) = **666** ✓.
 
 ## Scope delivered
 
@@ -215,7 +222,7 @@ grep-verified against the current source for this report.
 | **Intake event mapping** | `MainWindowViewModel.cs:547` `watcher.Created += onFileCreated` only; `:652-663` enqueues `e.FullPath` (no dedupe, no kind check beyond the watcher’s own file filter) | `watcher.rs:213` `intake_paths`: `Create(File\|Any)` → paths; `Modify(Name(To))`/`Modify(Name(Any))` → paths; everything else empty. **Fix-wave correction (`f6abeb5`):** notify 8.2.2’s Windows backend maps `FILE_ACTION_ADDED` → `Create(CreateKind::Any)` (`windows.rs:461` in the crate source) and never emits `CreateKind::File` — the original File-only mapping would have intaken **nothing** created directly on the target platform. Folder creations therefore also enqueue and are dropped consumer-side by the `is_file` gate (first step of `process_watched_intake`) | Tests: `intake_create_file_and_any` (incl. the flipped pin + explicit folder-path-passes case documenting the consumer drop), `intake_rename_destinations_only`, `intake_ignores_all_other_kinds` (exhaustive over constructible kinds). Manual (Task 3): direct create (step 1), folder create in watched root (`sub1`, `justafolder` — created, no upload), and rename-into-root (step 4) all behaved as mapped on the real Windows backend | **Complete-with-documented-deviation** — Rename-To intake (vs C# Created-only, owner-approved, below) and `Create(Any)` acceptance (forced by the backend’s kind mapping; folder drops are consumer-side) |
 | **Consumer retry / dedupe** | `MainWindowViewModel.cs:563-649` sequential `observeFileCreationCollection`: `BlockingCollection.Take`; bounded retry — `File.Exists` check, `File.OpenWrite` probe, `Task.Delay(30000)` between attempts, max 10 (BUG-08), vanished/exhausted ⇒ skip+trace; `AddFiles(path, true)` on the UI dispatcher; consumer exceptions trace-and-continue (H-5) | `commands.rs`: `process_watched_intake` (`:5606`) pipeline `is_file` → subscriber match (empty ⇒ drop) → write-ready retry (`WriteReady` enum, `WATCH_WRITE_READY_ATTEMPTS = 10`, production `WATCH_WRITE_READY_INTERVAL` 30 s, injectable; `Vanished` skips at once, exhausted traces+skips) → intake → emit → auto-start; production probe `production_write_ready` (`:5468`) = read-open (`NotFound` ⇒ Vanished, other errors ⇒ Locked). `run_watch_consumer_loop` (`:5736`) is the single sequential task: unbounded queue, `in_flight` set covers queued+processing paths, retry waits `select!` on fixed deadline/cancel/intake/resync so the loop never bare-sleeps. **Fix-wave correction (`f43149f`):** `drain_intake` (`:5719`) runs synchronously before `in_flight.remove` and before each `pending` pop — duplicates enqueued before or during processing (incl. during the synchronous `add_files`, which has no await) are captured while the path is still in-flight and dropped; the false “graph-level dedupe” claim was deleted (verified: `lists.rs` mints a fresh `Uuid` per file unconditionally) | Tests: `phase6d_watch_retry_locked_then_ready_intakes` (Locked×2→Ready, 3 probes, 1 upload, 1 emission), `phase6d_watch_retry_exhausted_skips` (exactly 10 probes), `phase6d_watch_vanished_skips` (1 probe), `phase6d_watch_consumer_dedupes_repeated_path_events` (Locked-first, 3 sends ⇒ 1 intake), `phase6d_watch_consumer_dedupes_ready_first_duplicates` (fix-wave regression: always-Ready opener, duplicates queued pre-poll + enqueued mid-probe ⇒ exactly 1 probe/upload/emission; RED-proven 3 probes pre-fix). Manual (Task 3 step 5): exclusive-held file intaken at +30.19 s (one interval); steps 1/3/4/6 each produced exactly **one** upload + one `upload:added` despite co-emitted Create/Rename-To duplicates | **Complete-with-documented-deviation** — read-open probe vs C# `OpenWrite` (below); single-watcher dedupe vs C# per-watcher enqueue (below); exhaustion/vanished branches unit-evidenced only (production-interval exhaustion would take 5 min live) |
 | **Fallback account** | Downstream of the consumer: `AddFiles(path, true)` (`MainWindowViewModel.cs:634`) → `UploadRibbonViewModel.AddFiles:704-709` passes `youtubeAccountForCreatingUploads` (the UI filter-selected account, `:483`/`:493`) as `fallbackYoutubeAccount` to `UploadList.AddFiles` (`UploadList.cs:189`); used only when no template (and no default template) matches | `ManagedWatchConsumerAccess::first_account` (`commands.rs:5524-5528`): the graph’s **first** account via managed-state lookup on every call; no account ⇒ trace + skip (no intake). Passed to the unchanged `add_files_impl(..., consider_automation_dir = Some(true))`; template matching itself (`get_template_for_file_path`) is untouched Phase ≤5b domain code | Test: `phase6d_watch_no_account_skips` (skip after 1 probe, no intake/emit/begin). Manual (Task 3): the seeded data dir already contained a default account (first account) plus the fake template account; all five live intakes matched the template, so the fallback was **not** the deciding account live — its exercised path was the unit test | **Complete-with-documented-deviation** — first-account vs C# filter-selected account (below). Note the intake in practice is template-matched (subscriber match gates the consumer first), so the fallback decides only for deviating-folder/default-template edge matches |
-| **Auto-start seam** | `UploadRibbonViewModel.cs:719-723`: `if (addFilesResult.StartAutoUpload) startUploadingAsync()` (session-start internal path under the uploading lock, `:728+`) | `commands.rs:5696-5706`: non-empty intake + `result.start_auto_upload` ⇒ `begin_session()` via the access trait → extracted `begin_upload_session` (`:5826`+, the former `start_uploads` body verbatim; the command is now a thin delegate, claim/`already-running`/zero-events contract preserved) with `resume_uploads` read from the managed atomic at call time. Already-running `Err` ⇒ traced and dropped, **no retry queue** (the running session re-snapshots each loop iteration and normally picks the upload up) | Tests: `phase6d_watch_auto_start_invoked_once` (`start_uploading_after_add` template ⇒ one begin), `phase6d_watch_auto_start_already_running_traced_and_dropped` (intake+emission still happen, exactly one begin, outcome Consumed); 6a claim-contract tests green through the extraction. Manual (Task 3 step 6): with `start_uploading_after_add` flipped on, the resync-intake produced live `upload:added` → `upload:session-started` → `upload:session-finished {result:"NoDataSent"}` and all queued uploads `Failed` (fake auth — session attempted, no bytes sent) | **Complete-with-documented-deviation** — trace-and-drop on already-running (no queue) per design §4.2; the session *attempt* is live-proven, a data-sent session remains the real-Google gate (Phase 7β) |
+| **Auto-start seam** | `UploadRibbonViewModel.cs:719-723`: `if (addFilesResult.StartAutoUpload) startUploadingAsync()` (session-start internal path under the uploading lock, `:728+`) | `commands.rs:5696-5706`: non-empty intake + `result.start_auto_upload` ⇒ `begin_session()` via the access trait → extracted `begin_upload_session` (doc block `commands.rs:5869`, fn `:5876` — `:5865`/`:5872` at `8299362`, shifted +4 by the final-fix-wave delete-account hook; the former `start_uploads` body verbatim; the command is now a thin delegate, claim/`already-running`/zero-events contract preserved) with `resume_uploads` read from the managed atomic at call time. Already-running `Err` ⇒ traced and dropped, **no retry queue** (the running session re-snapshots each loop iteration and normally picks the upload up) | Tests: `phase6d_watch_auto_start_invoked_once` (`start_uploading_after_add` template ⇒ one begin), `phase6d_watch_auto_start_already_running_traced_and_dropped` (intake+emission still happen, exactly one begin, outcome Consumed); 6a claim-contract tests green through the extraction. Manual (Task 3 step 6): with `start_uploading_after_add` flipped on, the resync-intake produced live `upload:added` → `upload:session-started` → `upload:session-finished {result:"NoDataSent"}` and all queued uploads `Failed` (fake auth — session attempted, no bytes sent) | **Complete-with-documented-deviation** — trace-and-drop on already-running (no queue) per design §4.2; the session *attempt* is live-proven, a data-sent session remains the real-Google gate (Phase 7β) |
 | **`upload:added` event** | *(none)* — C# `AddFiles` mutates the UI-bound `UploadList` on the dispatcher, so the list refreshes implicitly | `commands.rs:4232` `UPLOAD_ADDED_EVENT = "upload:added"`; emitted by the consumer only (never by manual dialog/drop adds, which already refresh locally) when `added` is non-empty, payload `UploadAddedView { guids }` (`dto.rs:287`, GUIDs only). Frontend: `api.ts` `onUploadAdded` + `App.tsx:678` handler → existing `refresh()` (same pattern as `session-finished`; no new copy, elements, or live regions) | Tests: emission asserted in the retry/dedupe/auto-start consumer tests (exactly one view with the new GUID); DTO shape in the consumer tests. Manual (Task 3): recorder subscribed via the app’s own `api.ts` module over CDP observed all five `upload:added` payloads with GUIDs matching `get_initial_state`, each followed by the upload appearing in both IPC state and the DOM list (titles present, `.txt`/old-root absent) | **Complete** — addition over C# (explicitly scoped in design §3.2: without it watcher intakes would be invisible until manual refresh); watcher-path-only emission mirrors the existing local-refresh split |
 | **Teardown** | `MainWindowViewModel.cs:1108-1135` `Close()`: flush pending serializations, **then** stop watchers (`EnableRaisingEvents=false` + `Dispose`), `CompleteAdding()`, cancel consumer, wait ≤10 s. (Note C# flushes *before* stopping watchers — design §4.3 ruled the Tauri order timer → watcher → flush instead, beside the 6a/6c wiring.) | `lib.rs:325-341` `CloseRequested`: `auto_set_cancel.cancel()` → watcher `manager.stop()` (drops backend, clears table; idempotent) + `watcher_cancel.cancel()` → existing `flush_pending_saves`; deliberately no `prevent_default()`. Consumer exits on cancel or intake-channel close (backend dropped by `stop`) | Unit: `stop_is_idempotent_and_resync_afterwards_is_noop`; consumer loop-exit on cancel/closed channel is asserted in the loop tests’ teardown. Manual (Task 3 step 7): OS window close (`CloseMainWindow`) → process exited, launcher exit code 0, no leftover `tauri-app`/vite processes, no listeners on 1430/9223, temp dirs deleted, real `Documents\VidUp\settings.json` byte-identical (mtime + SHA-256 spot-check) | **Complete-with-documented-deviation** — watcher-stop inserted between the 6a timer cancel and the flush (design §4.3 order); C# awaits the consumer ≤10 s, Tauri cancels without awaiting (channel close + process exit reclaim it; same accepted shape as the 6c detached-task exit) |
 
@@ -234,7 +241,10 @@ grep-verified against the current source for this report.
   so a file downloaded/renamed into a watched folder (the primary
   real-world path) is missed there. Tauri also intakes
   `Modify(Name(To|Any))` destinations (`watcher.rs:213`). Live-proven
-  in Task 3 step 4.
+  in Task 3 step 4. Consequence of this approved deviation (noted at
+  final review): a rename *within* the watched folder also re-intakes
+  under the new path, leaving the earlier old-path upload in the graph
+  as a stale entry — there is no move/dedupe reconciliation.
 - **`Create(Any)` acceptance (fix wave `f6abeb5`, controller ruling).**
   The design’s literal “Create(File)” cannot fire on Windows: notify
   8.2.2’s Windows backend maps `FILE_ACTION_ADDED` to
@@ -430,19 +440,22 @@ unexercised branches are disclosed rather than smoothed over.
 
 Source: `progress.md` deferred-minor lines (Task 1 ×1 line, Task 2 ×1
 line), cross-checked line-by-line against the ledger for this report
-and consolidated here. **2 ledger lines, 6 facets**; all open at
-`f43149f` except facet 4, **closed by the Task 3 live pass** (with the
-qualification stated) — **5 facets remain open**. Task 3 itself changed
-no code; its only ledger-relevant effect is closing facet 4. The two
-fix rounds’ findings (Task 1 Critical, Task 2 Important) were closed by
-`f6abeb5`/`f43149f` and were never deferred minors — not listed here.
+and consolidated here. **2 ledger lines, 6 facets**; at `f43149f` all
+were open except facet 4's exclusive-holder half (**closed by the Task
+3 live pass**); the final fix wave closes facet 3 (manager-lock poison
+hardening) — **5 facets remain open/carried** (1, 2, 4 (partial), 5, 6),
+with facet 4 reclassified **carried-open** (see row 4). Task 3 itself
+changed no code; its only ledger-relevant effect is partially closing
+facet 4. The two fix rounds’ findings (Task 1 Critical, Task 2
+Important) were closed by `f6abeb5`/`f43149f` and were never deferred
+minors — not listed here.
 
 | # | Ledger item | Status at HEAD |
 |---|---|---|
 | 1 | T1: recursive-change failure branch untested (failed-unwatch drop + retry-as-addition is by inspection; real-backend `unwatch` is fire-and-forget, channel-closed-only — contained) | Open (fake-backend tests only; Task 3 did not flip deviating↔root on one folder live) |
 | 2 | T1: empty filter segments dropped (`,,`/` , `) vs C# keeping an empty-segment watcher (matches-everything on that watcher) — documented saner reading | Open (documented deviation in code; `file_filter_cases` pins the Tauri reading) |
-| 3 | T1: watcher-manager mutex poison propagates via `unwrap()` (a panicking resync thread would poison subsequent calls; harden with `into_inner` recovery opportunistically) | Open (opportunistic hardening; no panic path known) |
-| 4 | T2: production read-open write-ready probe live semantics deferred to Task 3 (whether read-open fails while a writer holds the file depends on the writer’s share mode; C# probes with `OpenWrite`) | **Closed by Task 3 live pass for the exclusive-holder case** — `FileShare.None` denied the read probe; intake at exactly +30.19 s after release-at-+8.1 s (step 5). Qualification: a writer sharing reads while writing remains unproven and would pass the Tauri probe earlier than C#’s (documented deviation, above) |
+| 3 | T1: watcher-manager mutex poison propagates via `unwrap()` (a panicking resync thread would poison subsequent calls; harden with `into_inner` recovery opportunistically) | **Closed by the final fix wave** — `lock_unpoisoned` (`watcher.rs`, mirroring `commands.rs`) at all three production sites (resync/matching/stop); pinned by `manager_lock_poison_recovers` |
+| 4 | T2: production read-open write-ready probe live semantics deferred to Task 3 (whether read-open fails while a writer holds the file depends on the writer’s share mode; C# probes with `OpenWrite`) | **Carried-open (partially closed)** — exclusive-holder half **closed/live-proven by Task 3**: `FileShare.None` denied the read probe; intake at exactly +30.19 s after release-at-+8.1 s (step 5). Read-sharing-writer half **carried-open/unproven**: a writer sharing reads while still writing would pass the Tauri read probe earlier than C#’s `OpenWrite` (documented deviation, above) — divergent from C# `OpenWrite`, not closed |
 | 5 | T2: pre-retry matching adjudicated acceptable (graph matching is assignment, not gate; residual: a subscriber removed during a locked retry still intakes, assigned by the then-current graph — bounded by the retry window, documented; optional post-Ready recheck) | Open (accepted by design/ruling; §Documented deviations) |
 | 6 | T2: resync-hook test pins update/delete only (create/copy are identical one-line calls, by inspection) | Open (test-coverage nit; live Task 3 exercised the update hook path end-to-end, create-hook is startup-equivalent) |
 
@@ -535,10 +548,10 @@ consumer (is_file → subscriber match → bounded 10×30 s write-ready
 retry with a read-open probe → first-account `add_files` with
 `consider_automation_dir=true` → `upload:added` emission → trace-and-drop
 auto-start through the extracted session entry), stopped before the
-save flush at window close. Pinned by 691 green Rust tests (664 lib;
-+37 over the 6c-report baseline, each named above — including the two
+save flush at window close. Pinned by 693 green Rust tests (666 lib;
++39 over the 6c-report baseline, each named above — including the two
 fix-wave corrections: Windows `Create(Any)` intake and ready-first
-duplicate collapse), 166 green draft assertions (untouched layer), a
+duplicate collapse, plus the 2 final-fix-wave pins), 166 green draft assertions (untouched layer), a
 green frontend build (2245 modules), and a bounded live Task 3 launch
 that exercised every manual step end-to-end over the real filesystem
 and CDP — direct/subfolder/rename/locked/resynced intakes each exactly
@@ -552,6 +565,7 @@ live-proven for exclusive holders but not for read-sharing writers;
 and the MSVC, screen-reader, .NET-harness, real-Google, and
 elevated-`powercfg` gates are exactly as open as Phase 6c left them.
 What remains is Phase 7β (pre-release, real-data copy verification,
-real-Google E2E), Phase 8 (formal distribution), 5 open Phase 6d
-triage facets (§Residuals A; facet 4 closed by the live pass), and the
+real-Google E2E), Phase 8 (formal distribution), 5 open/carried Phase 6d
+triage facets (§Residuals A; facet 3 closed by the final fix wave,
+facet 4 carried-open — exclusive-holder half live-proven only), and the
 inherited Phase 4/5a/5b/6a/6b/6c CARRY — closing the Phase 6 series.
