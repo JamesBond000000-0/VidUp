@@ -79,12 +79,13 @@ row. Where a report claim was thin, the row says so rather than upgrading.
 These gates are **pending** and are not marked complete anywhere in this
 audit, regardless of per-row categories:
 
-- **MSVC-linked release build** — never linked on this machine
-  (`link.exe` absent, TOOLCHAIN.md); first MSVC compile/link is the
-  Phase 7b CI workflow's first post-push dispatch (Task 2 report).
-- **.NET JSON harness execution** — `VidUp.JsonHarness` code-complete,
-  never compiled/executed locally (no .NET SDK); CI step authored in
-  Task 2, first execution post-push.
+- **MSVC-linked release build** — **closed by first CI run**
+  (2026-12-12, run 48978442946 on tag `tauri-v1.17.1-beta.1`:
+  MSVC `cargo test` + NSIS `tauri build` green; never linked on this
+  machine locally, `link.exe` absent, TOOLCHAIN.md).
+- **.NET JSON harness execution** — **closed by the same first CI run**
+  (harness compiled and executed green over copies of all 11 fixture
+  dirs; never compiled/executed locally, no .NET SDK).
 - **Real-Google E2E** — no test/contact with Google has ever run
   (wiremock/loopback/fake-auth only); owner dedicated-account E2E plus
   same-client refresh-token continuity on a real-data copy are Phase 7β
@@ -92,8 +93,10 @@ audit, regardless of per-row categories:
 - **Screen-reader walk** — not reviewed in any phase (structural DOM/CDP
   checks only).
 - **Lightness re-measurement** — Phase 0 spike numbers are qualified
-  GNU-build measurements (`SPIKE_REPORT.md`); MSVC size/memory
-  re-measurement against the current .NET installer remains outstanding.
+  GNU-build measurements (`SPIKE_REPORT.md`); MSVC installer **size**
+  is now measured (first CI artifact `VidUp_1.17.1_x64-setup.exe`,
+  3,951,356 bytes) but memory/startup re-measurement against the
+  current .NET installer remains outstanding.
 - **Elevated `powercfg /requests`** — procedure written
   (`PHASE6A_REPORT.md` §Residuals D), not performed.
 
@@ -341,21 +344,20 @@ Phase 7a (`80be811` CDP manual: default `private`, ERR0015 inline,
 focus return; success path wiremock-only). Canonical text stays in
 those reports; this report adds no new live claim.
 
-CI evidence — **no live dispatch has happened yet, and none is
-claimed**: the `tauri-release` workflow (`f014637`) is authored and
-review-verified on copies (gate order: `cargo test` MSVC → .NET JSON
-harness over fixture copies → `tauri build` → artifact, and on
-`tauri-v*` tag pushes a GitHub Release, prerelease iff the tag
-contains `-`), but it has **never run**. Per the phase ruling, push
-and first dispatch happen only at Phase 7 completion, after this
-commit; the first run is therefore still an owner/post-push event.
-Consequently the §2.2 gates **MSVC-linked release build** and
-**.NET JSON harness execution** remain pending until that first
-green run is recorded — the workflow's existence does not close
-them. The same applies to every other §2.2 gate (real-Google E2E,
-screen-reader walk, lightness re-measurement, elevated
-`powercfg`): all still pending, now with owner procedures in
-`BETA_CHECKLIST.md` (repo root, Task 4).
+CI evidence — **first live run recorded (2026-12-12)**: the
+`tauri-release` workflow (`f014637`) ran on the `tauri-v1.17.1-beta.1`
+tag push (run 48978442946, conclusion `success`): MSVC `cargo test`,
+.NET JSON harness over fixture copies, and NSIS `tauri build` all
+passed, producing prerelease asset `VidUp_1.17.1_x64-setup.exe`
+(3,951,356 bytes; https://github.com/JamesBond000000-0/VidUp/releases/tag/tauri-v1.17.1-beta.1).
+`workflow_dispatch` from the feature branch returns 404 by design
+(the workflow is not on the default branch yet), so the tag trigger
+was used for the first run. The §2.2 gates **MSVC-linked release
+build** and **.NET JSON harness execution** are closed by this run.
+Every other §2.2 gate (real-Google E2E, screen-reader walk,
+lightness memory/startup re-measurement, elevated `powercfg`)
+remains pending, now with owner procedures in `BETA_CHECKLIST.md`
+(repo root, Task 4).
 
 ### 4.3 Residuals consolidated — final-review triage input
 
@@ -422,9 +424,11 @@ step 4.4), and its 3 CARRY minors are in §3.3.
 
 ### 4.5 Unchanged gates restated and final distribution verdict
 
-Gates unchanged by Tasks 3–4 (restated from §2.2, none marked
-complete): MSVC-linked release build (first CI dispatch pending,
-§4.2); .NET JSON harness first execution (same); real-Google E2E
+Gates unchanged by Tasks 3–4 (restated from §2.2; MSVC/harness since
+closed by the first CI run recorded in §4.2 — this report commit
+postdates that run): MSVC-linked release build (**closed** by run
+48978442946, §4.2); .NET JSON harness first execution (**closed**,
+same run); real-Google E2E
 incl. create-playlist smoke and same-client token continuity
 (owner beta, `BETA_CHECKLIST.md` steps 4.3–4.4); screen-reader walk
 (not done); lightness re-measurement under MSVC (outstanding);
