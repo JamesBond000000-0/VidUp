@@ -673,6 +673,11 @@ export default function App() {
           void refresh();
         }),
         api.onUploadStatsUpdated((payload: UploadStatsDto) => setStats(payload)), // stats-updated
+        // Folder-watch intake: reload the list so watched-folder
+        // additions appear without a manual refresh.
+        api.onUploadAdded(() => {
+          void refresh();
+        }),
         // Per-upload overlays stay subscribed at shell level so a tab switch
         // never loses starting/resumable-session state (Task 7 fix round 1).
         api.onUploadStarting((payload) => enqueueUploadOverlay(payload.upload_guid, { status: "Uploading" })),

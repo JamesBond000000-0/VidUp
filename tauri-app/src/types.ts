@@ -200,6 +200,11 @@ export interface AddFilesOutput {
   result: AddFilesResultView;
 }
 
+/** `upload:added` payload (folder-watch intake only). */
+export interface UploadAddedView {
+  guids: Uuid[];
+}
+
 export interface TemplateFinishedUploadView {
   video_id: string | null;
   title: string;

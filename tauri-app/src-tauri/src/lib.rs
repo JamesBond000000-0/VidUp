@@ -89,6 +89,15 @@ pub struct AppState {
     /// (Task 3 registers it while the session claim is held).
     /// Toggling postpone off cancels the token and clears the slot.
     pub pending_post_upload: Mutex<Option<tokio_util::sync::CancellationToken>>,
+    /// Folder-watcher manager (Phase 6d): `None` when the platform
+    /// watcher could not be created at startup (traced in setup) or
+    /// in tests; template commands resync it after successful
+    /// mutations and the consumer loop matches intake paths
+    /// against it. Owned here so teardown can stop it.
+    pub watcher: Option<Arc<crate::watcher::WatcherManager>>,
+    /// Cancellation token for the folder-watch consumer task;
+    /// cancelled at window close after the watcher stops.
+    pub watcher_cancel: tokio_util::sync::CancellationToken,
     /// Monotonic upload-session generation counter: bumped by the
     /// command layer at each new-session start, captured at
     /// post-upload registration, compared in tail reset / cleanup.
@@ -215,6 +224,24 @@ pub fn run() {
                 upload_sink,
             ));
 
+            // Phase 6d folder watcher: channels -> manager ->
+            // managed state -> consumer task. A manager creation
+            // failure is traced and leaves `watcher: None` (the app
+            // still starts; no consumer is spawned). The backend
+            // owns the senders; the receivers move to the consumer.
+            let (intake_tx, intake_rx) =
+                tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+            let (resync_tx, resync_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+            let watcher_cancel = tokio_util::sync::CancellationToken::new();
+            let watcher_manager: Option<Arc<crate::watcher::WatcherManager>> =
+                match crate::watcher::WatcherManager::new(intake_tx, resync_tx) {
+                    Ok(manager) => Some(Arc::new(manager)),
+                    Err(error) => {
+                        tracer.trace(&format!("folder watcher unavailable: {error}"));
+                        None
+                    }
+                };
+
             let auto_set_running = Arc::new(AtomicBool::new(false));
             let auto_set_notify = Arc::new(tokio::sync::Notify::new());
             let auto_set_cancel = tokio_util::sync::CancellationToken::new();
@@ -238,6 +265,8 @@ pub fn run() {
                 session_generation: AtomicU64::new(0),
                 auto_set_notify: auto_set_notify.clone(),
                 auto_set_cancel: auto_set_cancel.clone(),
+                watcher: watcher_manager.clone(),
+                watcher_cancel: watcher_cancel.clone(),
             });
 
             // Phase 6a auto-playlist scheduler (12h timer, design §4.3):
@@ -267,11 +296,29 @@ pub fn run() {
                 session_generation: AtomicU64::new(0),
                 auto_set_notify,
                 auto_set_cancel,
+                watcher: None,
+                watcher_cancel: tokio_util::sync::CancellationToken::new(),
             });
             tauri::async_runtime::spawn(commands::run_auto_set_playlist_scheduler(
                 app.handle().clone(),
                 scheduler_state,
             ));
+
+            // Folder-watch consumer (Phase 6d): spawned with an
+            // AppHandle clone and reads the managed state on every
+            // operation (never a shadow copy). The initial resync
+            // builds the watch set from the loaded graph templates;
+            // its failure is traced only.
+            if watcher_manager.is_some() {
+                tauri::async_runtime::spawn(commands::run_watch_consumer(
+                    app.handle().clone(),
+                    intake_rx,
+                    resync_rx,
+                    watcher_cancel.clone(),
+                ));
+                let state = app.state::<AppState>();
+                commands::resync_watcher_from_graph(state.inner());
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -284,6 +331,13 @@ pub fn run() {
                     // session-scoped RAII; process exit reclaims its
                     // thread, so it needs no addition here.
                     state.inner().auto_set_cancel.cancel();
+                    // Phase 6d: stop the folder watcher and cancel
+                    // the consumer task before the flush (design
+                    // §4.3 order: timer -> watcher -> flush).
+                    if let Some(manager) = state.inner().watcher.as_ref() {
+                        manager.stop();
+                    }
+                    state.inner().watcher_cancel.cancel();
                     flush_pending_saves(state.inner());
                 }
                 // Deliberately no `prevent_default()`: the close

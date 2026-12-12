@@ -12,8 +12,8 @@ use crate::dto::{
     CultureView, DeleteAccountResultView, FetchYoutubePlaylistsView, InitialState, PlaylistView,
     PostUploadAction, ResumableSessionUriSetDto, ScheduleDayView, ScheduleEntryView,
     ScheduleLegendView, ScheduleOverviewView, ScheduleWeekView, SessionStartedDto, SettingsView,
-    StatusInformationView, TemplateFinishedUploadView, TemplateView, UploadBytesSentDto,
-    UploadFinishedDto, UploadStartingDto, UploadStatsDto, UploadView,
+    StatusInformationView, TemplateFinishedUploadView, TemplateView, UploadAddedView,
+    UploadBytesSentDto, UploadFinishedDto, UploadStartingDto, UploadStatsDto, UploadView,
 };
 use crate::os_windows::SleepInhibitionHandle;
 pub use crate::dto::{StartUploadsAck, UploaderResultDto, UploaderResultKind};
@@ -2094,6 +2094,7 @@ pub fn create_template_impl(
         }
     };
     serialize_template_list(state)?;
+    resync_watcher_from_graph(state);
     Ok(result_view)
 }
 
@@ -2234,6 +2235,7 @@ pub fn update_template_impl(
     })?;
 
     schedule_template_list(state);
+    resync_watcher_from_graph(state);
     Ok(view)
 }
 
@@ -2323,6 +2325,7 @@ pub fn copy_template_impl(
         }
     };
     serialize_template_list(state)?;
+    resync_watcher_from_graph(state);
     Ok(result)
 }
 
@@ -2375,6 +2378,7 @@ pub fn delete_template_impl(state: &AppState, guid: uuid::Uuid) -> Result<(), St
         old_fallback.as_deref(),
         TemplateImageKind::FallbackThumbnail,
     );
+    resync_watcher_from_graph(state);
     Ok(())
 }
 
@@ -4225,6 +4229,7 @@ pub const UPLOAD_STATS_UPDATED_EVENT: &str = "upload:stats-updated";
 pub const UPLOAD_RESUMABLE_SESSION_URI_SET_EVENT: &str = "upload:resumable-session-uri-set";
 pub const UPLOAD_SESSION_STARTED_EVENT: &str = "upload:session-started";
 pub const UPLOAD_SESSION_FINISHED_EVENT: &str = "upload:session-finished";
+pub const UPLOAD_ADDED_EVENT: &str = "upload:added";
 pub const ALREADY_RUNNING_ERROR_PREFIX: &str = "already-running";
 pub const BROWSER_OPEN_ERROR: &str = "Unable to open the authorization page.";
 
@@ -5434,6 +5439,366 @@ pub fn sign_out(state: tauri::State<'_, AppState>, account_guid: Uuid) -> Result
     sign_out_impl(state.inner(), account_guid)
 }
 
+// ---------------------------------------------------------------------------
+// Phase 6d Task 2: folder-watch consumer loop
+// ---------------------------------------------------------------------------
+
+/// Outcome of one write-ready probe (design §4.2, C# BUG-08 parity):
+/// the file can be opened for reading, it is still locked by the
+/// writer, or it has vanished (missing / not found).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteReady {
+    Ready,
+    Locked,
+    Vanished,
+}
+
+/// Production write-ready attempts before a locked file is skipped
+/// (design §4.2: 最大10回).
+pub const WATCH_WRITE_READY_ATTEMPTS: usize = 10;
+
+/// Production interval between write-ready attempts (design §4.2:
+/// 本番30秒). Tests inject a short interval.
+pub const WATCH_WRITE_READY_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(30);
+
+/// Production [`WriteReady`] probe: try opening the file for
+/// reading. `NotFound` maps to [`WriteReady::Vanished`]; every other
+/// open failure maps to [`WriteReady::Locked`].
+pub fn production_write_ready(path: &std::path::Path) -> WriteReady {
+    match std::fs::OpenOptions::new().read(true).open(path) {
+        Ok(_) => WriteReady::Ready,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => WriteReady::Vanished,
+        Err(_) => WriteReady::Locked,
+    }
+}
+
+/// Outcome of processing one intake path in the watch consumer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchIntakeOutcome {
+    /// Intake ran (or the path was cleanly dropped: non-file, no
+    /// subscriber, vanished, retries exhausted, no account).
+    Consumed,
+    /// Consumer cancellation interrupted processing; the loop must
+    /// exit now.
+    Cancelled,
+}
+
+/// State access for the folder-watch consumer (design §4.2 managed
+/// state rule): production looks the managed `AppState` up through
+/// the `AppHandle` on EVERY call ([`ManagedWatchConsumerAccess`]),
+/// because the session claim and resume toggle live only on the
+/// managed instance — a cloned/shadow `AppState` would diverge.
+/// Tests use a recording double over a direct `AppState`.
+pub trait WatchConsumerAccess: Send + Sync {
+    fn matching_subscribers(&self, path: &std::path::Path) -> Vec<Uuid>;
+    fn first_account(&self) -> Option<Uuid>;
+    fn add_watched_file(
+        &self,
+        path: &std::path::Path,
+        fallback_account_id: Uuid,
+    ) -> Result<AddFilesOutput, String>;
+    fn emit_upload_added(&self, view: &UploadAddedView);
+    fn begin_session(&self) -> Result<StartUploadsAck, String>;
+    fn resync_watcher(&self);
+    fn trace_watch(&self, message: &str);
+}
+
+/// Production [`WatchConsumerAccess`]: every method re-looks-up the
+/// managed `AppState` via the `AppHandle` (`try_state`). A missing
+/// managed state cannot happen in production; fallbacks fail safe
+/// (no match, no account, intake error, no-op emit/resync/trace).
+pub struct ManagedWatchConsumerAccess<R: tauri::Runtime>(pub tauri::AppHandle<R>);
+
+impl<R: tauri::Runtime> WatchConsumerAccess for ManagedWatchConsumerAccess<R> {
+    fn matching_subscribers(&self, path: &std::path::Path) -> Vec<Uuid> {
+        match self.0.try_state::<AppState>() {
+            Some(state) => match state.watcher.as_ref() {
+                Some(manager) => manager.matching_subscribers(path),
+                None => Vec::new(),
+            },
+            None => Vec::new(),
+        }
+    }
+
+    fn first_account(&self) -> Option<Uuid> {
+        self.0
+            .try_state::<AppState>()
+            .and_then(|state| state.store.graph_snapshot().accounts.first().map(|a| a.guid))
+    }
+
+    fn add_watched_file(
+        &self,
+        path: &std::path::Path,
+        fallback_account_id: Uuid,
+    ) -> Result<AddFilesOutput, String> {
+        match self.0.try_state::<AppState>() {
+            Some(state) => add_files_impl(
+                state.inner(),
+                vec![absolute_path_string(path)],
+                fallback_account_id,
+                Some(true),
+            ),
+            None => Err("folder-watch intake: managed state unavailable".to_string()),
+        }
+    }
+
+    fn emit_upload_added(&self, view: &UploadAddedView) {
+        safe_emit(&self.0, UPLOAD_ADDED_EVENT, view.clone());
+    }
+
+    fn begin_session(&self) -> Result<StartUploadsAck, String> {
+        match self.0.try_state::<AppState>() {
+            Some(state) => {
+                let resume_uploads = state
+                    .resume_uploads
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                begin_upload_session(self.0.clone(), state.inner(), resume_uploads)
+            }
+            None => Err("folder-watch auto-start: managed state unavailable".to_string()),
+        }
+    }
+
+    fn resync_watcher(&self) {
+        if let Some(state) = self.0.try_state::<AppState>() {
+            resync_watcher_from_graph(state.inner());
+        }
+    }
+
+    fn trace_watch(&self, message: &str) {
+        if let Some(state) = self.0.try_state::<AppState>() {
+            state.tracer.trace(message);
+        }
+    }
+}
+
+/// Rebuilds the folder-watch set from the current graph templates
+/// (design §4.1): no-op when no watcher is installed (tests), and
+/// failures are traced only — a resync failure must never fail the
+/// template command that triggered it.
+pub fn resync_watcher_from_graph(state: &AppState) {
+    let Some(manager) = state.watcher.as_ref() else {
+        return;
+    };
+    let templates = state.store.graph_snapshot().templates;
+    if let Err(error) = manager.resync(&templates) {
+        state
+            .tracer
+            .trace(&format!("folder watcher resync failed: {error}"));
+    }
+}
+
+/// Processes one intake path (design §4.2 pipeline): `is_file`
+/// first (folder creations also enqueue on Windows), then the
+/// subscriber match, then the write-ready retry (up to
+/// [`WATCH_WRITE_READY_ATTEMPTS`] probes spaced by
+/// `retry_interval`; vanished skips at once, exhausted traces and
+/// skips), then the fallback-account intake with
+/// `consider_automation_dir=true`, the `upload:added` emission for
+/// non-empty results, and finally the internal session start when
+/// the intake result requests auto-upload (an already-running
+/// rejection is traced and dropped — no retry queue).
+///
+/// While waiting between retry attempts the consumer stays
+/// responsive: intake paths arriving during the wait are deduped
+/// against `in_flight` and queued in `pending`, resync signals run
+/// a resync immediately, and cancellation aborts the wait.
+pub async fn process_watched_intake<A: WatchConsumerAccess>(
+    access: &A,
+    path: &std::path::Path,
+    opener: &(dyn Fn(&std::path::Path) -> WriteReady + Send + Sync),
+    retry_interval: std::time::Duration,
+    cancel: &tokio_util::sync::CancellationToken,
+    intake_rx: &mut tokio::sync::mpsc::UnboundedReceiver<std::path::PathBuf>,
+    resync_rx: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+    pending: &mut std::collections::VecDeque<std::path::PathBuf>,
+    in_flight: &mut std::collections::HashSet<std::path::PathBuf>,
+) -> WatchIntakeOutcome {
+    // `is_file` FIRST: on Windows the backend maps folder creations
+    // to the same intake path as files, so non-files (folders,
+    // vanished paths) drop here before any matching or retry work.
+    if !path.is_file() {
+        return WatchIntakeOutcome::Consumed;
+    }
+    // No current subscriber (folder/filter changed since enqueue):
+    // drop silently — the watch set no longer covers this file.
+    if access.matching_subscribers(path).is_empty() {
+        return WatchIntakeOutcome::Consumed;
+    }
+
+    // Write-ready retry: up to WATCH_WRITE_READY_ATTEMPTS probes
+    // spaced by `retry_interval`. The wait stays responsive: intake
+    // arriving during it is deduped into `pending`, resync signals
+    // resync immediately, cancellation aborts.
+    let mut attempt = 0usize;
+    loop {
+        attempt += 1;
+        match opener(path) {
+            WriteReady::Ready => break,
+            WriteReady::Vanished => return WatchIntakeOutcome::Consumed,
+            WriteReady::Locked => {
+                if attempt >= WATCH_WRITE_READY_ATTEMPTS {
+                    access.trace_watch(&format!(
+                        "folder-watch intake skipped {path:?}: still locked after {attempt} attempts"
+                    ));
+                    return WatchIntakeOutcome::Consumed;
+                }
+                let deadline = tokio::time::Instant::now() + retry_interval;
+                let mut intake_open = true;
+                let mut resync_open = true;
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => return WatchIntakeOutcome::Cancelled,
+                        _ = tokio::time::sleep_until(deadline) => break,
+                        msg = intake_rx.recv(), if intake_open => match msg {
+                            Some(incoming) => {
+                                if in_flight.insert(incoming.clone()) {
+                                    pending.push_back(incoming);
+                                }
+                            }
+                            None => intake_open = false,
+                        },
+                        msg = resync_rx.recv(), if resync_open => match msg {
+                            Some(()) => access.resync_watcher(),
+                            None => resync_open = false,
+                        },
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback account: the graph's first account (design §4.2).
+    // Without any account the file cannot be intaken anywhere.
+    let Some(fallback_account_id) = access.first_account() else {
+        access.trace_watch(&format!(
+            "folder-watch intake skipped {path:?}: no YouTube account configured"
+        ));
+        return WatchIntakeOutcome::Consumed;
+    };
+
+    let output = match access.add_watched_file(path, fallback_account_id) {
+        Ok(output) => output,
+        Err(error) => {
+            access.trace_watch(&format!(
+                "folder-watch intake failed for {path:?}: {error}"
+            ));
+            return WatchIntakeOutcome::Consumed;
+        }
+    };
+
+    if !output.added.is_empty() {
+        access.emit_upload_added(&UploadAddedView {
+            guids: output.added.iter().map(|upload| upload.guid).collect(),
+        });
+    }
+
+    if output.result.start_auto_upload {
+        // Already-running (claim held by a live session) is traced
+        // and dropped by design: the running session re-snapshots
+        // every loop iteration, so it picks the new upload up.
+        // No retry queue is kept.
+        if let Err(error) = access.begin_session() {
+            access.trace_watch(&format!(
+                "folder-watch auto-start for {path:?} dropped: {error}"
+            ));
+        }
+    }
+
+    WatchIntakeOutcome::Consumed
+}
+
+/// Sequential watch consumer loop (design §4.2): receives intake
+/// paths and resync signals, dedupes paths already queued or in
+/// flight, and processes one path at a time via
+/// [`process_watched_intake`]. Exits on cancellation or when the
+/// intake channel closes (backend dropped at teardown).
+pub async fn run_watch_consumer_loop<A: WatchConsumerAccess>(
+    access: &A,
+    mut intake_rx: tokio::sync::mpsc::UnboundedReceiver<std::path::PathBuf>,
+    mut resync_rx: tokio::sync::mpsc::UnboundedReceiver<()>,
+    cancel: tokio_util::sync::CancellationToken,
+    opener: &(dyn Fn(&std::path::Path) -> WriteReady + Send + Sync),
+    retry_interval: std::time::Duration,
+) {
+    // In-flight set: every path queued in `pending` plus the path
+    // currently being processed. Insertion happens at receive time
+    // (idle select and the retry-wait drain inside
+    // `process_watched_intake` share this set), so a repeated event
+    // for a queued/processing path never enqueues twice. Removal
+    // happens right after processing finishes; a duplicate arriving
+    // in the tiny window after removal re-enters intake, where the
+    // graph-level path dedupe in `add_files` absorbs it (no new
+    // GUIDs, hence no `upload:added` emission).
+    let mut in_flight: std::collections::HashSet<std::path::PathBuf> =
+        std::collections::HashSet::new();
+    let mut pending: std::collections::VecDeque<std::path::PathBuf> =
+        std::collections::VecDeque::new();
+    let mut resync_open = true;
+
+    'consumer: loop {
+        if cancel.is_cancelled() {
+            break;
+        }
+        if let Some(path) = pending.pop_front() {
+            let outcome = process_watched_intake(
+                access,
+                &path,
+                opener,
+                retry_interval,
+                &cancel,
+                &mut intake_rx,
+                &mut resync_rx,
+                &mut pending,
+                &mut in_flight,
+            )
+            .await;
+            in_flight.remove(&path);
+            if outcome == WatchIntakeOutcome::Cancelled {
+                break 'consumer;
+            }
+            continue 'consumer;
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => break 'consumer,
+            msg = intake_rx.recv() => match msg {
+                Some(incoming) => {
+                    if in_flight.insert(incoming.clone()) {
+                        pending.push_back(incoming);
+                    }
+                }
+                // Intake sender dropped == backend stopped
+                // (teardown): no further paths can arrive.
+                None => break 'consumer,
+            },
+            msg = resync_rx.recv(), if resync_open => match msg {
+                Some(()) => access.resync_watcher(),
+                None => resync_open = false,
+            },
+        }
+    }
+}
+
+/// Production consumer entry: managed-state access, production
+/// write-ready probe and production retry interval.
+pub async fn run_watch_consumer<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    intake_rx: tokio::sync::mpsc::UnboundedReceiver<std::path::PathBuf>,
+    resync_rx: tokio::sync::mpsc::UnboundedReceiver<()>,
+    cancel: tokio_util::sync::CancellationToken,
+) {
+    let access = ManagedWatchConsumerAccess(app);
+    run_watch_consumer_loop(
+        &access,
+        intake_rx,
+        resync_rx,
+        cancel,
+        &production_write_ready,
+        WATCH_WRITE_READY_INTERVAL,
+    )
+    .await;
+}
+
 /// Starts one session. The command-layer claim is taken synchronously
 /// BEFORE `tauri::async_runtime::spawn`. Returns immediately with an acknowledgement;
 /// `resume_uploads` is authoritative for THIS run. Final result travels
@@ -5448,6 +5813,24 @@ pub fn start_uploads<R>(
 where
     R: tauri::Runtime,
 {
+    begin_upload_session(app, state.inner(), resume_uploads)
+}
+
+/// Internal session-start entry shared by the `start_uploads`
+/// command and the folder-watch consumer's auto-start (Phase 6d,
+/// design §4.2): the exact command contract above, parameterized
+/// by the caller-supplied `resume_uploads` value (the consumer
+/// passes the managed state's current toggle). A held claim
+/// returns the stable `already-running` `Err` and emits ZERO
+/// session events.
+pub fn begin_upload_session<R>(
+    app: tauri::AppHandle<R>,
+    state: &AppState,
+    resume_uploads: bool,
+) -> Result<StartUploadsAck, String>
+where
+    R: tauri::Runtime,
+{
     let runner = std::sync::Arc::clone(&state.runner);
     let store = std::sync::Arc::clone(&state.store);
     let tracer = std::sync::Arc::clone(&state.tracer);
@@ -5457,7 +5840,7 @@ where
     // Borrowed synchronously by the `start_uploads_with` closure
     // below (executed inline, before any spawn): the new-session
     // bookkeeping runs on the managed state.
-    let state_for_start: &AppState = state.inner();
+    let state_for_start: &AppState = state;
 
     start_uploads_with(&session_claim, move |claim_guard| {
         // Claim acquired: cancel any pending post-upload task and
@@ -5757,6 +6140,8 @@ mod tests {
             session_generation: std::sync::atomic::AtomicU64::new(0),
             automation_executor: noop_automation_executor(),
             automation_session_state: Arc::new(AutomationSessionState::new()),
+            watcher: None,
+            watcher_cancel: tokio_util::sync::CancellationToken::new(),
         }
     }
 
@@ -9803,6 +10188,492 @@ mod tests {
         );
         assert!(!claim.load(std::sync::atomic::Ordering::SeqCst));
     }
+
+    // --- Phase 6d Task 2: folder-watch consumer ---
+
+    #[derive(Clone, Default)]
+    struct RecordingWatchBackend {
+        calls: Arc<std::sync::Mutex<Vec<String>>>,
+        fail: Arc<std::sync::Mutex<bool>>,
+    }
+
+    impl RecordingWatchBackend {
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+        fn set_fail(&self, fail: bool) {
+            *self.fail.lock().unwrap() = fail;
+        }
+    }
+
+    impl crate::watcher::WatchBackend for RecordingWatchBackend {
+        fn watch(
+            &mut self,
+            path: &std::path::Path,
+            recursive: bool,
+        ) -> Result<(), String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("watch:{path:?}:{recursive}"));
+            if *self.fail.lock().unwrap() {
+                Err("watch failed".to_string())
+            } else {
+                Ok(())
+            }
+        }
+
+        fn unwatch(&mut self, path: &std::path::Path) -> Result<(), String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("unwatch:{path:?}"));
+            if *self.fail.lock().unwrap() {
+                Err("unwatch failed".to_string())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    fn watch_template(
+        dir: &std::path::Path,
+        start_uploading_after_add: bool,
+    ) -> crate::domain::template::Template {
+        crate::domain::template::Template {
+            guid: Uuid::from_u128(0x6111),
+            created: stamp(),
+            last_modified: stamp(),
+            name: "Watch".to_string(),
+            title: Some("T #0#".to_string()),
+            description: None,
+            tags: Vec::new(),
+            visibility: Visibility::Private,
+            upload_ids: Vec::new(),
+            image_file_path: None,
+            template_mode: crate::domain::enums::TemplateMode::FolderBased,
+            root_folder_path: None,
+            part_of_file_name: None,
+            thumbnail_folder_path: None,
+            thumbnail_fallback_file_path: None,
+            is_default: false,
+            placeholder_folder_path: None,
+            playlist_id: None,
+            use_publish_at_schedule: false,
+            publish_at_schedule: None,
+            set_playlist_after_publication: false,
+            video_language: None,
+            description_language: None,
+            category_id: None,
+            youtube_account_id: Uuid::parse_str(ACCT).unwrap(),
+            enable_automation: true,
+            automation_settings: Some(crate::domain::automation_settings::AutomationSettings {
+                add_new_files_automatically: true,
+                start_uploading_after_add,
+                deviating_folder_path: Some(dir.to_string_lossy().into_owned()),
+                ..crate::domain::automation_settings::AutomationSettings::default()
+            }),
+        }
+    }
+
+    fn seed_watch_state(
+        dir: &std::path::Path,
+        with_account: bool,
+        start_uploading_after_add: bool,
+    ) -> (Arc<AppState>, RecordingWatchBackend) {
+        let mut state = test_state(dir);
+        let template = watch_template(dir, start_uploading_after_add);
+        let backend = RecordingWatchBackend::default();
+        let manager =
+            crate::watcher::WatcherManager::new_with_backend(Box::new(backend.clone()));
+        manager.resync(&[template.clone()]).unwrap();
+        let mut graph = ContentGraph::default();
+        graph.templates = vec![template];
+        if with_account {
+            graph.accounts = vec![YoutubeAccount {
+                guid: Uuid::parse_str(ACCT).unwrap(),
+                name: "Main".to_string(),
+                refresh_token: None,
+                refresh_token_custom_api_credentials: None,
+            }];
+        }
+        state.store.replace_graph(graph);
+        state.watcher = Some(Arc::new(manager));
+        (Arc::new(state), backend)
+    }
+
+    struct TestWatchAccess {
+        state: Arc<AppState>,
+        added_views: Arc<std::sync::Mutex<Vec<UploadAddedView>>>,
+        begin_calls: Arc<std::sync::Mutex<usize>>,
+        begin_error: Option<String>,
+    }
+
+    impl TestWatchAccess {
+        fn new(state: Arc<AppState>, begin_error: Option<String>) -> Self {
+            Self {
+                state,
+                added_views: Arc::new(std::sync::Mutex::new(Vec::new())),
+                begin_calls: Arc::new(std::sync::Mutex::new(0)),
+                begin_error,
+            }
+        }
+    }
+
+    impl WatchConsumerAccess for TestWatchAccess {
+        fn matching_subscribers(&self, path: &std::path::Path) -> Vec<Uuid> {
+            match self.state.watcher.as_ref() {
+                Some(manager) => manager.matching_subscribers(path),
+                None => Vec::new(),
+            }
+        }
+
+        fn first_account(&self) -> Option<Uuid> {
+            self.state
+                .store
+                .graph_snapshot()
+                .accounts
+                .first()
+                .map(|account| account.guid)
+        }
+
+        fn add_watched_file(
+            &self,
+            path: &std::path::Path,
+            fallback_account_id: Uuid,
+        ) -> Result<AddFilesOutput, String> {
+            add_files_impl(
+                &self.state,
+                vec![absolute_path_string(path)],
+                fallback_account_id,
+                Some(true),
+            )
+        }
+
+        fn emit_upload_added(&self, view: &UploadAddedView) {
+            self.added_views.lock().unwrap().push(view.clone());
+        }
+
+        fn begin_session(&self) -> Result<StartUploadsAck, String> {
+            *self.begin_calls.lock().unwrap() += 1;
+            match &self.begin_error {
+                Some(error) => Err(error.clone()),
+                None => Ok(StartUploadsAck { accepted: true }),
+            }
+        }
+
+        fn resync_watcher(&self) {
+            resync_watcher_from_graph(&self.state);
+        }
+
+        fn trace_watch(&self, message: &str) {
+            self.state.tracer.trace(message);
+        }
+    }
+
+    async fn run_one_watch_intake(
+        access: &TestWatchAccess,
+        path: &std::path::Path,
+        opener: &(dyn Fn(&std::path::Path) -> WriteReady + Send + Sync),
+        interval: std::time::Duration,
+    ) -> WatchIntakeOutcome {
+        let (_intake_tx, mut intake_rx) =
+            tokio::sync::mpsc::unbounded_channel::<std::path::PathBuf>();
+        let (_resync_tx, mut resync_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        process_watched_intake(
+            access,
+            path,
+            opener,
+            interval,
+            &tokio_util::sync::CancellationToken::new(),
+            &mut intake_rx,
+            &mut resync_rx,
+            &mut std::collections::VecDeque::new(),
+            &mut std::collections::HashSet::new(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn phase6d_watch_retry_locked_then_ready_intakes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("clip.mkv");
+        std::fs::write(&file, b"data").unwrap();
+        let (state, _backend) = seed_watch_state(tmp.path(), true, false);
+        let access = TestWatchAccess::new(state.clone(), None);
+        let calls = Arc::new(std::sync::Mutex::new(0usize));
+        let opener = {
+            let calls = calls.clone();
+            move |_path: &std::path::Path| {
+                let mut n = calls.lock().unwrap();
+                *n += 1;
+                if *n < 3 {
+                    WriteReady::Locked
+                } else {
+                    WriteReady::Ready
+                }
+            }
+        };
+        let outcome = run_one_watch_intake(
+            &access,
+            &file,
+            &opener,
+            std::time::Duration::from_millis(1),
+        )
+        .await;
+        assert_eq!(outcome, WatchIntakeOutcome::Consumed);
+        assert_eq!(*calls.lock().unwrap(), 3);
+        let graph = state.store.graph_snapshot();
+        assert_eq!(graph.upload_list_order.len(), 1);
+        let views = access.added_views.lock().unwrap();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].guids, graph.upload_list_order);
+        // No auto-upload requested: no session start.
+        assert_eq!(*access.begin_calls.lock().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn phase6d_watch_retry_exhausted_skips() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("clip.mkv");
+        std::fs::write(&file, b"data").unwrap();
+        let (state, _backend) = seed_watch_state(tmp.path(), true, false);
+        let access = TestWatchAccess::new(state.clone(), None);
+        let calls = Arc::new(std::sync::Mutex::new(0usize));
+        let opener = {
+            let calls = calls.clone();
+            move |_path: &std::path::Path| {
+                *calls.lock().unwrap() += 1;
+                WriteReady::Locked
+            }
+        };
+        let outcome = run_one_watch_intake(
+            &access,
+            &file,
+            &opener,
+            std::time::Duration::from_millis(1),
+        )
+        .await;
+        assert_eq!(outcome, WatchIntakeOutcome::Consumed);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            WATCH_WRITE_READY_ATTEMPTS,
+            "locked file is probed exactly the attempt budget times"
+        );
+        assert!(state.store.graph_snapshot().upload_list_order.is_empty());
+        assert!(access.added_views.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn phase6d_watch_vanished_skips() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("clip.mkv");
+        std::fs::write(&file, b"data").unwrap();
+        let (state, _backend) = seed_watch_state(tmp.path(), true, false);
+        let access = TestWatchAccess::new(state.clone(), None);
+        let calls = Arc::new(std::sync::Mutex::new(0usize));
+        let opener = {
+            let calls = calls.clone();
+            move |_path: &std::path::Path| {
+                *calls.lock().unwrap() += 1;
+                WriteReady::Vanished
+            }
+        };
+        let outcome = run_one_watch_intake(
+            &access,
+            &file,
+            &opener,
+            std::time::Duration::from_millis(1),
+        )
+        .await;
+        assert_eq!(outcome, WatchIntakeOutcome::Consumed);
+        assert_eq!(*calls.lock().unwrap(), 1, "vanished skips retrying");
+        assert!(state.store.graph_snapshot().upload_list_order.is_empty());
+        assert!(access.added_views.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn phase6d_watch_consumer_dedupes_repeated_path_events() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("clip.mkv");
+        std::fs::write(&file, b"data").unwrap();
+        let (state, _backend) = seed_watch_state(tmp.path(), true, false);
+        let access = Arc::new(TestWatchAccess::new(state.clone(), None));
+        let (intake_tx, intake_rx) =
+            tokio::sync::mpsc::unbounded_channel::<std::path::PathBuf>();
+        let (_resync_tx, resync_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let calls = Arc::new(std::sync::Mutex::new(0usize));
+        let opener: Arc<dyn Fn(&std::path::Path) -> WriteReady + Send + Sync> = {
+            let calls = calls.clone();
+            Arc::new(move |_path: &std::path::Path| {
+                let mut n = calls.lock().unwrap();
+                *n += 1;
+                if *n == 1 {
+                    WriteReady::Locked
+                } else {
+                    WriteReady::Ready
+                }
+            })
+        };
+        let loop_access = access.clone();
+        let loop_cancel = cancel.clone();
+        let handle = tokio::spawn(async move {
+            run_watch_consumer_loop(
+                &*loop_access,
+                intake_rx,
+                resync_rx,
+                loop_cancel,
+                &*opener,
+                std::time::Duration::from_millis(50),
+            )
+            .await;
+        });
+        // Same path three times: the duplicates land while the
+        // first intake is in its retry wait and must be deduped.
+        intake_tx.send(file.clone()).unwrap();
+        intake_tx.send(file.clone()).unwrap();
+        intake_tx.send(file.clone()).unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if access.added_views.lock().unwrap().len() == 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for the deduped intake"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("consumer loop exits on cancel")
+            .unwrap();
+        assert_eq!(*calls.lock().unwrap(), 2, "one locked probe + one ready probe");
+        assert_eq!(access.added_views.lock().unwrap().len(), 1);
+        assert_eq!(state.store.graph_snapshot().upload_list_order.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn phase6d_watch_no_account_skips() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("clip.mkv");
+        std::fs::write(&file, b"data").unwrap();
+        let (state, _backend) = seed_watch_state(tmp.path(), false, false);
+        let access = TestWatchAccess::new(state.clone(), None);
+        let calls = Arc::new(std::sync::Mutex::new(0usize));
+        let opener = {
+            let calls = calls.clone();
+            move |_path: &std::path::Path| {
+                *calls.lock().unwrap() += 1;
+                WriteReady::Ready
+            }
+        };
+        let outcome = run_one_watch_intake(
+            &access,
+            &file,
+            &opener,
+            std::time::Duration::from_millis(1),
+        )
+        .await;
+        assert_eq!(outcome, WatchIntakeOutcome::Consumed);
+        assert_eq!(*calls.lock().unwrap(), 1);
+        assert!(state.store.graph_snapshot().upload_list_order.is_empty());
+        assert!(access.added_views.lock().unwrap().is_empty());
+        assert_eq!(*access.begin_calls.lock().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn phase6d_watch_auto_start_invoked_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("clip.mkv");
+        std::fs::write(&file, b"data").unwrap();
+        let (state, _backend) = seed_watch_state(tmp.path(), true, true);
+        let access = TestWatchAccess::new(state.clone(), None);
+        let opener = |_path: &std::path::Path| WriteReady::Ready;
+        let outcome = run_one_watch_intake(
+            &access,
+            &file,
+            &opener,
+            std::time::Duration::from_millis(1),
+        )
+        .await;
+        assert_eq!(outcome, WatchIntakeOutcome::Consumed);
+        assert_eq!(*access.begin_calls.lock().unwrap(), 1);
+        assert_eq!(state.store.graph_snapshot().upload_list_order.len(), 1);
+        assert_eq!(access.added_views.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn phase6d_watch_auto_start_already_running_traced_and_dropped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("clip.mkv");
+        std::fs::write(&file, b"data").unwrap();
+        let (state, _backend) = seed_watch_state(tmp.path(), true, true);
+        let access = TestWatchAccess::new(state.clone(), Some(already_running_error()));
+        let opener = |_path: &std::path::Path| WriteReady::Ready;
+        let outcome = run_one_watch_intake(
+            &access,
+            &file,
+            &opener,
+            std::time::Duration::from_millis(1),
+        )
+        .await;
+        // Already-running is traced and dropped: intake still
+        // consumed, no error escapes, no retry.
+        assert_eq!(outcome, WatchIntakeOutcome::Consumed);
+        assert_eq!(*access.begin_calls.lock().unwrap(), 1);
+        assert_eq!(state.store.graph_snapshot().upload_list_order.len(), 1);
+        assert_eq!(access.added_views.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn phase6d_template_mutations_resync_watcher_failure_trace_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = test_state(tmp.path());
+        let template = watch_template(tmp.path(), false);
+        let backend = RecordingWatchBackend::default();
+        let manager =
+            crate::watcher::WatcherManager::new_with_backend(Box::new(backend.clone()));
+        let mut graph = ContentGraph::default();
+        graph.accounts = vec![YoutubeAccount {
+            guid: Uuid::parse_str(ACCT).unwrap(),
+            name: "Main".to_string(),
+            refresh_token: None,
+            refresh_token_custom_api_credentials: None,
+        }];
+        graph.templates = vec![template.clone()];
+        state.store.replace_graph(graph);
+        state.watcher = Some(Arc::new(manager));
+
+        // Update succeeds and the post-mutation hook resyncs the
+        // watcher: the deviating folder (non-recursive) is watched.
+        let patch = TemplatePatch {
+            name: Some("Renamed".to_string()),
+            ..TemplatePatch::default()
+        };
+        update_template_impl(&state, template.guid, patch).unwrap();
+        let folder = std::path::absolute(tmp.path()).unwrap();
+        assert!(
+            backend
+                .calls()
+                .contains(&format!("watch:{folder:?}:false")),
+            "calls: {:?}",
+            backend.calls()
+        );
+
+        // A failing backend must not fail the template command:
+        // delete still succeeds (resync error is trace-only) and
+        // the unwatch is attempted.
+        backend.set_fail(true);
+        delete_template_impl(&state, template.guid).unwrap();
+        assert!(
+            backend.calls().contains(&format!("unwatch:{folder:?}")),
+            "calls: {:?}",
+            backend.calls()
+        );
+    }
 }
 
 #[cfg(test)]
@@ -9879,6 +10750,8 @@ mod task3_tests {
             session_generation: std::sync::atomic::AtomicU64::new(0),
             automation_executor: noop_automation_executor(),
             automation_session_state: Arc::new(AutomationSessionState::new()),
+            watcher: None,
+            watcher_cancel: tokio_util::sync::CancellationToken::new(),
         }
     }
 

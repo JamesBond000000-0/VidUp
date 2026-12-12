@@ -41,6 +41,7 @@ import type {
   UploadStartingDto,
   UploadStatsDto,
   UploadTemplateAttribute,
+  UploadAddedView,
   UploadView,
   UploaderResultDto,
   Uuid,
@@ -61,6 +62,7 @@ export const UPLOAD_STATS_UPDATED_EVENT = "upload:stats-updated";
 export const UPLOAD_RESUMABLE_SESSION_URI_SET_EVENT = "upload:resumable-session-uri-set";
 export const UPLOAD_SESSION_STARTED_EVENT = "upload:session-started";
 export const UPLOAD_SESSION_FINISHED_EVENT = "upload:session-finished";
+export const UPLOAD_ADDED_EVENT = "upload:added";
 /** `auto-setting-playlists-changed` (commands.rs const; Phase 6a emitter). */
 export const AUTO_SETTING_PLAYLISTS_CHANGED_EVENT = "auto-setting-playlists-changed";
 
@@ -347,6 +349,10 @@ export function onResumableSessionUriSet(
 
 export function onUploadSessionStarted(handler: (payload: SessionStartedDto) => void): Promise<UnlistenFn> {
   return on<SessionStartedDto>(UPLOAD_SESSION_STARTED_EVENT, handler);
+}
+
+export function onUploadAdded(handler: (payload: UploadAddedView) => void): Promise<UnlistenFn> {
+  return on<UploadAddedView>(UPLOAD_ADDED_EVENT, handler);
 }
 
 export function onUploadSessionFinished(

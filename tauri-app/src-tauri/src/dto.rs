@@ -279,6 +279,15 @@ impl From<AddFilesResult> for AddFilesResultView {
     }
 }
 
+/// `upload:added` payload (Phase 6d): GUIDs of the uploads a
+/// folder-watch intake just added to the graph. Emitted only by
+/// the watcher consumer path (manual/dialog/drop intake already
+/// refreshes locally). Field name is snake_case on the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UploadAddedView {
+    pub guids: Vec<Uuid>,
+}
+
 /// One Finished upload attached to a template, for the finished-uploads view.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TemplateFinishedUploadView {
