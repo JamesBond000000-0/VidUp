@@ -63,6 +63,44 @@ cargo test
 > documents the GNU/MinGW verification-only procedure used during
 > development; release builds are produced by CI.
 
+## Fork, build, and sign in with your own credentials
+
+If you want to build the Tauri app yourself (for example on a fork),
+you have two ways to provide YouTube API credentials:
+
+- **Embedded at build time (recommended for your own builds):** set the
+  `VIDUP_YOUTUBE_CLIENT_ID` and `VIDUP_YOUTUBE_CLIENT_SECRET` environment
+  variables before building. The values are compiled into the binary
+  (the same mechanism CI uses, fed from GitHub Secrets). Never commit
+  these values to a repository.
+- **At runtime:** build without them and enter your client ID/secret in
+  the app's Settings ("Use custom YouTube API credentials"), as described
+  in the next section. No rebuild is needed to change credentials this way.
+
+Local build with embedded credentials (PowerShell):
+
+```powershell
+$env:VIDUP_YOUTUBE_CLIENT_ID = "<your client id>"
+$env:VIDUP_YOUTUBE_CLIENT_SECRET = "<your client secret>"
+cd tauri-app
+npm ci
+npm run tauri build   # produces the NSIS installer under src-tauri/target/release/bundle/nsis/
+```
+
+Building from a fork with GitHub Actions instead:
+
+1. In your fork, go to **Settings → Secrets and variables → Actions →
+   Repository secrets** and create `VIDUP_YOUTUBE_CLIENT_ID` and
+   `VIDUP_YOUTUBE_CLIENT_SECRET` with your values from the next section.
+2. Go to the **Actions** tab → **Tauri Release** workflow → **Run workflow**
+   (artifact only), or push a `tauri-v*` tag to also publish a Release.
+   The workflow warns (but does not fail) when the secrets are unset, in
+   which case the build falls back to custom-credentials-only.
+
+In both cases the embedded secret ends up inside the built executable —
+that is inherent to desktop OAuth clients (the current WPF build does the
+same), so only build for yourself and keep the secret private.
+
 ## Signing in when building from source
 
 The source code ships with an empty YouTube API client ID and client secret
