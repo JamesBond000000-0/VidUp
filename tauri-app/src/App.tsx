@@ -211,6 +211,7 @@ export default function App() {
   // next creation replaces it.
   const [focusedAccountGuid, setFocusedAccountGuid] = useState<Uuid | null>(null);
   const [playlistImportOpen, setPlaylistImportOpen] = useState(false);
+  const [playlistCreateOpen, setPlaylistCreateOpen] = useState(false);
   const [setPlaylistsBusy, setSetPlaylistsBusy] = useState(false);
   const [autoSetResult, setAutoSetResult] = useState<AutoSetPlaylistsResultView | null>(null);
 
@@ -875,6 +876,7 @@ export default function App() {
         selectedPlaylistId={selectedPlaylistId}
         onSelectedPlaylistChange={setSelectedPlaylistId}
         onImportPlaylists={() => setPlaylistImportOpen(true)}
+        onCreatePlaylist={() => setPlaylistCreateOpen(true)}
         onSetPlaylists={() => void runSetPlaylists()}
         setPlaylistsBusy={setPlaylistsBusy}
         autoSetPlaylists={settings?.auto_set_playlists ?? false}
@@ -959,6 +961,8 @@ export default function App() {
                 onRefresh={() => void refresh()}
                 importOpen={playlistImportOpen}
                 onImportOpenChange={setPlaylistImportOpen}
+                createOpen={playlistCreateOpen}
+                onCreateOpenChange={setPlaylistCreateOpen}
                 onError={pushError}
                 onInfo={(message) => pushToast("info", message)}
               />

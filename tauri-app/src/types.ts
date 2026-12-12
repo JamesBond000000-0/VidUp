@@ -184,6 +184,9 @@ export interface PlaylistView {
   account_id: Uuid;
 }
 
+/** YouTube playlist privacy (`privacyStatus` wire values; Phase 7a create). */
+export type PlaylistPrivacy = "public" | "private" | "unlisted";
+
 export interface AccountView {
   guid: Uuid;
   name: string;
@@ -253,6 +256,16 @@ export interface ScheduleLegendView {
 
 export interface FetchYoutubePlaylistsView {
   playlists: PlaylistView[];
+  status_information: StatusInformationView | null;
+}
+
+/**
+ * `create_youtube_playlist` result (Phase 7a §4.1): the created
+ * playlist on success (`status_information` null), or null plus the
+ * ERR0015/ERR0016 status on an auth/quota failure.
+ */
+export interface CreateYoutubePlaylistView {
+  playlist: PlaylistView | null;
   status_information: StatusInformationView | null;
 }
 

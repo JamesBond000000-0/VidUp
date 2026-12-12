@@ -3,6 +3,7 @@ import { Download } from "lucide-react";
 
 import * as api from "../api";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { CreatePlaylistDialog } from "../components/CreatePlaylistDialog";
 import { KebabMenu } from "../components/KebabMenu";
 import { AccountSelect, PlaylistSelect } from "../components/Selectors";
 import { useDebouncedField } from "../components/useDebouncedField";
@@ -10,22 +11,10 @@ import {
   errorMessage,
   filterPlaylistsByAccount,
   resolveFallbackAccountId,
+  youtubeStatusMessage,
   type AccountFilter,
 } from "../logic";
-import type { AccountView, PlaylistView, StatusInformationView, Uuid } from "../types";
-
-const QUOTA_MESSAGE =
-  "VidUp's YouTube access is limited to a few requests per minute. Try again in one minute. Total daily requests are limited too; if the problem persists, API access may be closed for today (API quota exceeded). Try again after midnight Pacific time (UTC-8).";
-const AUTH_API_MESSAGE =
-  "Authentication denied. If the error is permanent, maybe try re-signing in under Settings → YouTube Account.";
-
-function receiveErrorText(info: StatusInformationView): string {
-  const type = info.status_information_type;
-  if (type.includes("QuotaError")) return QUOTA_MESSAGE;
-  if (type.includes("AuthenticationApiResponseError")) return AUTH_API_MESSAGE;
-  if (type.includes("AuthenticationError")) return `Authentication failed: ${info.message}. (${info.code})`;
-  return info.message;
-}
+import type { AccountView, PlaylistView, Uuid } from "../types";
 
 // ---------------------------------------------------------------------------
 // Screen
@@ -36,8 +25,8 @@ function receiveErrorText(info: StatusInformationView): string {
  * `PlaylistViewModel`) — title commits debounced 500ms via
  * `update_playlist_title` (immediate server save, never per
  * keystroke), id/account read-only, delete behind a confirmation
- * (controller ruling; C# deletes directly). The import dialog lives
- * here and is opened from the ribbon or this screen's button.
+ * (controller ruling; C# deletes directly). The import and create
+ * dialogs live here and are opened from the ribbon.
  */
 export function PlaylistScreen(props: {
   playlists: PlaylistView[];
@@ -51,6 +40,8 @@ export function PlaylistScreen(props: {
   onRefresh: () => void;
   importOpen: boolean;
   onImportOpenChange: (open: boolean) => void;
+  createOpen: boolean;
+  onCreateOpenChange: (open: boolean) => void;
   onError: (message: string) => void;
   onInfo: (message: string) => void;
 }) {
@@ -66,6 +57,8 @@ export function PlaylistScreen(props: {
     onRefresh,
     importOpen,
     onImportOpenChange,
+    createOpen,
+    onCreateOpenChange,
     onError,
     onInfo,
   } = props;
@@ -246,6 +239,20 @@ export function PlaylistScreen(props: {
           onInfo(views.length === 1 ? "Imported 1 playlist." : `Imported ${views.length} playlists.`);
         }}
       />
+
+      <CreatePlaylistDialog
+        open={createOpen}
+        accounts={accounts}
+        accountFilter={accountFilter}
+        onClose={() => onCreateOpenChange(false)}
+        onCreated={(view) => {
+          onAddPlaylists([view]);
+          // Follow the created playlist, like the import flow's
+          // selection-follow keeps the selection on a visible playlist.
+          onSelectId(view.id);
+          onInfo(`Created playlist “${view.title}”.`);
+        }}
+      />
     </div>
   );
 }
@@ -291,7 +298,7 @@ function ImportPlaylistsDialog({
     try {
       const view = await api.fetchYoutubePlaylists(id);
       setFetched(view.playlists);
-      if (view.status_information !== null) setReceiveError(receiveErrorText(view.status_information));
+      if (view.status_information !== null) setReceiveError(youtubeStatusMessage(view.status_information));
     } catch (error) {
       setReceiveError(`Playlists could not be received. ${errorMessage(error)}`);
       setFetched([]);

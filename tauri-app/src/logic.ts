@@ -672,6 +672,28 @@ export function errorMessage(error: unknown): string {
 }
 
 // ---------------------------------------------------------------------------
+// YouTube status information (import + create playlist dialogs)
+// ---------------------------------------------------------------------------
+
+const QUOTA_STATUS_MESSAGE =
+  "VidUp's YouTube access is limited to a few requests per minute. Try again in one minute. Total daily requests are limited too; if the problem persists, API access may be closed for today (API quota exceeded). Try again after midnight Pacific time (UTC-8).";
+const AUTH_API_STATUS_MESSAGE =
+  "Authentication denied. If the error is permanent, maybe try re-signing in under Settings → YouTube Account.";
+
+/**
+ * Dialog text for a YouTube `StatusInformationView`: quota and auth
+ * failures get actionable guidance, everything else keeps the
+ * server's own message.
+ */
+export function youtubeStatusMessage(info: StatusInformationView): string {
+  const type = info.status_information_type;
+  if (type.includes("QuotaError")) return QUOTA_STATUS_MESSAGE;
+  if (type.includes("AuthenticationApiResponseError")) return AUTH_API_STATUS_MESSAGE;
+  if (type.includes("AuthenticationError")) return `Authentication failed: ${info.message}. (${info.code})`;
+  return info.message;
+}
+
+// ---------------------------------------------------------------------------
 // Upload list reorder (Task 7; C# `UploadList.Reorder` under a filter)
 // ---------------------------------------------------------------------------
 

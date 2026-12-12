@@ -63,6 +63,7 @@ export interface RibbonProps {
   selectedPlaylistId: string | null;
   onSelectedPlaylistChange: (id: string | null) => void;
   onImportPlaylists: () => void;
+  onCreatePlaylist: () => void;
   onSetPlaylists: () => void;
   setPlaylistsBusy: boolean;
   autoSetPlaylists: boolean;
@@ -330,6 +331,13 @@ function renderPlaylists(props: RibbonProps) {
   return (
     <div className="ribbon-groups">
       <div className="ribbon-group">
+        <RibbonButton
+          icon={Plus}
+          label="New Playlist"
+          onClick={props.onCreatePlaylist}
+          disabled={noAccounts}
+          title={noAccounts ? "New Playlist — add a YouTube account first" : "Create a playlist on YouTube"}
+        />
         <RibbonButton
           icon={ListMusic}
           label="Import Playlist"

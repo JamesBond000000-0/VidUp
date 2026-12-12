@@ -17,12 +17,14 @@ import type {
   BulkResetStatusSpec,
   CategoryView,
   CreateTemplateInput,
+  CreateYoutubePlaylistView,
   CultureView,
   DeleteAccountResultView,
   FetchYoutubePlaylistsView,
   ImageTarget,
   InitialState,
   NaiveDateTime,
+  PlaylistPrivacy,
   PlaylistView,
   PostUploadAction,
   ResumableSessionUriSetDto,
@@ -239,6 +241,27 @@ export function fetchYoutubePlaylists(accountId: Uuid): Promise<FetchYoutubePlay
 
 export function addPlaylists(accountId: Uuid, ids: string[]): Promise<PlaylistView[]> {
   return invoke<PlaylistView[]>("add_playlists", { accountId, ids });
+}
+
+/**
+ * Create a playlist on `accountId`'s YouTube channel and register it
+ * locally. `description: null` omits it on the wire (backend `Option`);
+ * `privacy` defaults to `private` on the backend, but callers pick it
+ * explicitly here. Auth/quota failures resolve with a status instead of
+ * rejecting; transport/validation failures reject with a string.
+ */
+export function createYoutubePlaylist(
+  accountId: Uuid,
+  title: string,
+  description: string | null,
+  privacy: PlaylistPrivacy,
+): Promise<CreateYoutubePlaylistView> {
+  return invoke<CreateYoutubePlaylistView>("create_youtube_playlist", {
+    accountId,
+    title,
+    description,
+    privacy,
+  });
 }
 
 /** Manual auto-set pass (C# `autoSetPlaylistsAsync`); timer is Phase 6. */
