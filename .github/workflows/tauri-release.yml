@@ -1,0 +1,143 @@
+name: Tauri Release
+
+# Builds the VidUp Tauri installer (NSIS) on a Windows runner (MSVC) and,
+# on Tauri tag pushes only, publishes it as a GitHub Release asset.
+#
+# Release ownership is partitioned by tag prefix (distribution design
+# section 4.3): this workflow releases only for "tauri-v*" tags,
+# while the existing .NET workflow (release-installer.yml) keeps "v*".
+# workflow_dispatch builds the installer as an artifact only and never
+# creates a release.
+#
+# Gates before packaging, in order: cargo test (MSVC), the .NET JSON
+# harness over copies of every VidUp.Test/TestConfigs fixture, then
+# `tauri build` (whose beforeBuildCommand runs the frontend build).
+# The OAuth client id/secret are injected at build time from GitHub
+# Secrets into VIDUP_YOUTUBE_CLIENT_ID / VIDUP_YOUTUBE_CLIENT_SECRET
+# (the exact option_env! names read by youtube/credentials.rs). When
+# the secrets are unset they are empty and the build falls back to
+# custom-credentials-only behaviour, with a workflow warning.
+
+on:
+  push:
+    tags:
+      - "tauri-v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-tauri:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: tauri-app/package-lock.json
+
+      - name: Install frontend dependencies (npm ci)
+        working-directory: tauri-app
+        run: npm ci
+
+      - name: Test Rust code (cargo test, MSVC)
+        working-directory: tauri-app/src-tauri
+        run: cargo test
+
+      - name: Run .NET JSON harness on fixture copies
+        shell: pwsh
+        run: |
+          dotnet build VidUp.JsonHarness/VidUp.JsonHarness.csproj --nologo
+          if ($LASTEXITCODE -ne 0) { throw "VidUp.JsonHarness build failed with exit code $LASTEXITCODE" }
+          # One harness process per directory (static loader state), always
+          # on temp copies: even --load-only is not read-only (it consumes
+          # uploadprogress.json) and --write rewrites files by design.
+          # Recipe per tauri-app/PHASE1_REPORT.md (harness section) and
+          # VidUp.JsonHarness/Program.cs: every VidUp.Test/TestConfigs
+          # dir --load-only on a copy; then a fresh copy --write followed
+          # by a --load-only reload. Any non-zero exit fails the job.
+          $failures = @()
+          foreach ($d in Get-ChildItem -Directory "VidUp.Test/TestConfigs") {
+            Write-Host "== $($d.Name): --load-only =="
+            $loadCopy = Join-Path $env:RUNNER_TEMP ("vidup-harness-load-" + $d.Name + "-" + [guid]::NewGuid().ToString("N"))
+            Copy-Item -Recurse $d.FullName $loadCopy
+            dotnet run --project VidUp.JsonHarness/VidUp.JsonHarness.csproj --no-build -- $loadCopy --load-only
+            if ($LASTEXITCODE -ne 0) { $failures += "$($d.Name) --load-only exit $LASTEXITCODE" }
+
+            Write-Host "== $($d.Name): --write then --load-only reload =="
+            $writeCopy = Join-Path $env:RUNNER_TEMP ("vidup-harness-write-" + $d.Name + "-" + [guid]::NewGuid().ToString("N"))
+            Copy-Item -Recurse $d.FullName $writeCopy
+            dotnet run --project VidUp.JsonHarness/VidUp.JsonHarness.csproj --no-build -- $writeCopy --write
+            if ($LASTEXITCODE -ne 0) {
+              $failures += "$($d.Name) --write exit $LASTEXITCODE"
+            } else {
+              dotnet run --project VidUp.JsonHarness/VidUp.JsonHarness.csproj --no-build -- $writeCopy --load-only
+              if ($LASTEXITCODE -ne 0) { $failures += "$($d.Name) --write reload --load-only exit $LASTEXITCODE" }
+            }
+          }
+          if ($failures.Count -gt 0) { throw "VidUp.JsonHarness failed: $($failures -join '; ')" }
+
+      - name: Warn when OAuth secrets are absent
+        shell: pwsh
+        env:
+          VIDUP_YOUTUBE_CLIENT_ID: ${{ secrets.VIDUP_YOUTUBE_CLIENT_ID }}
+          VIDUP_YOUTUBE_CLIENT_SECRET: ${{ secrets.VIDUP_YOUTUBE_CLIENT_SECRET }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:VIDUP_YOUTUBE_CLIENT_ID) -or [string]::IsNullOrWhiteSpace($env:VIDUP_YOUTUBE_CLIENT_SECRET)) {
+            Write-Host "::warning::GitHub Secrets VIDUP_YOUTUBE_CLIENT_ID / VIDUP_YOUTUBE_CLIENT_SECRET are not set; built without embedded OAuth credentials; custom credentials only."
+          } else {
+            Write-Host "Embedded OAuth credentials found in GitHub Secrets."
+          }
+
+      - name: Build Tauri installer (NSIS, tauri build)
+        working-directory: tauri-app
+        env:
+          VIDUP_YOUTUBE_CLIENT_ID: ${{ secrets.VIDUP_YOUTUBE_CLIENT_ID }}
+          VIDUP_YOUTUBE_CLIENT_SECRET: ${{ secrets.VIDUP_YOUTUBE_CLIENT_SECRET }}
+        run: npm run tauri build
+
+      - name: Resolve Tauri version
+        shell: pwsh
+        run: |
+          $ver = (Get-Content "tauri-app/src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json).version
+          Write-Host "VidUp Tauri version: $ver"
+          "VIDUP_TAURI_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Upload installer as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VidUp-Tauri-${{ env.VIDUP_TAURI_VERSION }}
+          path: tauri-app/src-tauri/target/release/bundle/nsis/*.exe
+          if-no-files-found: error
+
+      - name: Create GitHub Release
+        if: ${{ github.event_name == 'push' }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $tag = $env:TAG_NAME
+          $file = Get-ChildItem "tauri-app/src-tauri/target/release/bundle/nsis/*.exe" | Select-Object -First 1
+          if ($null -eq $file) { throw "No NSIS installer found under tauri-app/src-tauri/target/release/bundle/nsis/" }
+          $ghArgs = @("release", "create", $tag, $file.FullName,
+                      "--title", "VidUp $tag",
+                      "--notes", "VidUp (Tauri) installer built by GitHub Actions (Windows, MSVC; NSIS, per-user install).",
+                      "--target", $env:GITHUB_SHA)
+          if ($tag.Contains("-")) { $ghArgs += "--prerelease" }
+          gh @ghArgs
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed with exit code $LASTEXITCODE" }
+          Write-Host "Release created: $tag with $($file.Name)"
