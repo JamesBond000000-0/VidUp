@@ -1,13 +1,18 @@
-# Tauri Phase 7/8 Report — Distribution and Beta Verification (DRAFT)
+# Tauri Phase 7/8 Report — Distribution and Beta Verification
 
-Status: **draft**. The parity-audit section (§2) and the NOTICE generation
-record (§1) are complete as of Task 3 (2026-12-12, base `f014637`). Task 4
-completes this report: §3 is the consolidation input for its residuals
-rollup, and §4 lists exactly what Task 4 still owes. Nothing in §1–§2 is
-re-derived by Task 4; §4's placeholders are the extension points.
+Status: **complete as of Phase 7b Task 4 (2026-12-12, base `961fdf8`)**.
+§1 (NOTICE generation record) and §2 (parity audit) were completed by
+Task 3; Task 4 added the fresh verification run and filled §4 (manual/CI
+evidence status, consolidated residuals, Phase 7a outcome pointer,
+unchanged gates, final verdict) and applied the Task 3 review's wording
+fixes (§2.3 rows 3 and 5, §2.5 sub-gap adjudication, §3 numbering).
+§§1–2 evidence is not re-derived by Task 4; corrections there are
+wording-only and cite their sources.
 
-Scope of this draft section: documentation only. No Rust, frontend, or C#
-code was changed for Task 3.
+Scope: documentation only. No Rust, frontend, or C# code was changed for
+Tasks 3–4 of Phase 7b (verified: the `e08b9f5..961fdf8` diff touches no
+`.rs` file — bundle config, icons, license text, CI workflow, NOTICE,
+and reports/docs only).
 
 ## 1. NOTICE generation record (Task 3)
 
@@ -98,9 +103,9 @@ audit, regardless of per-row categories:
 |---|---|---|---|
 | 1 | テンプレート (CRUD, image explore/copy/orphan-delete, display+YouTube-default and advanced settings, `#0#` placeholder + `.txt` completion, thumbnail auto-explore, publish-slot conflict avoidance) | **Implemented-unverified** | Implemented: Template domain/commands CRUD+copy (PHASE1 Task 5/6; PHASE4 command tests), display/advanced settings screens (PHASE4, CDP manual checks), image set/clear refcount copy+delete (`set_template_image_impl`; Banner collision/refcount ported TI-2/4/5, fallback refcount TH-08/09), upload-delete fallback cleanup added by `d90afa8` with 4 named tests (PHASE5A §D — closes the PHASE4 TH-17/19 code gap), `#0#`+`.txt` completion (domain/template.rs tests, spot-checked :761ff), thumbnail candidate scan (`find_thumbnail*` domain tests), publish-slot search (`find_free_publish_slot`/`compute_publish_at`, domain/template.rs:132–416, `compute_publish_at_daily_skips_colliding_slots` spot-checked). Unverified: 22 pin-pending image/`FirstStart` command-level test gaps remain open at PHASE6D (TI-1/3/6/7/8, TH-01/02/10/14 fallback add-copy family, TH-16/20 template-delete entry points, etc.; PHASE4 §B list, inherited unchanged through PHASE6D §C) — implementations landed, discriminating command tests owed (hardening). Gate: those pinning tests + §2.2 gates. |
 | 2 | アップロード (file add incl. Explorer D&D + folder-watch intake, template estimation, in-app reorder, title/description/tag + file-size validation, language/category/visibility/publish/playlist, queue run/stop, speed-limit setting, remaining-bytes/time stats, crash resume via uploadprogress, quota-error stop) | **Implemented-unverified** | Implemented: add-files + template estimation (folder distance/name match) and list ops (PHASE1 Task 6 tests), D&D/reorder/file-select UI live over CDP (PHASE4 Tasks 6–7), folder-watch intake live-proven end-to-end (PHASE6D Task 3: direct/subfolder/rename-into/locked-retry/resync intakes exactly once; retry-exhaustion/rescan/no-account branches unit-only, stated there), validation limits (domain/upload.rs:21–28 TITLE_LIMIT 100 / DESCRIPTION_LIMIT 5000 / FILE_SIZE_LIMIT 125 GiB, spot-checked, with tests), queue orchestration + stats + chunked resumable sender with 308 resume-query and quota-immediate-stop (PHASE23 Tasks 8–10 wiremock suite; quota tests in youtube/upload.rs spot-checked), crash-resume evaluator 8 cases ported Phase 0→Task 8/9 (PHASE23). Documented deviation: chunked sender supersedes C# single-PUT/`ThrottledBufferedStream` (6 C# cases superseded by design, PHASE23 deviation record; throttle logic ported as 16 pure tests). Unverified: real-Google upload E2E never run (owner beta gate, §2.2); `ConstantsTests` discriminating MB edge still unpinned (stats.rs:13 defines the factor; no test asserts the 1,073,740,808-byte edge — spot-checked); timing-flake residual in queue/throttle tests (PHASE23 §I; PHASE6B first-run flake recorded). Gates: real-Google E2E + §2.2. |
-| 3 | 公開スケジュール (daily/weekly/monthly date-based+relative/specific-datetime next-time computation; editor mutual conversion, validation, draft representation) | **Implemented+verified** | Implemented+verified: `Schedule::get_next_date_time` branch port with golden tests (PHASE1 Task 3; ScheduleNextDate/Edge/Copy/MonthRelative/QuarterHour cases inside the 47-case Phase 1 port), PublishAtSchedule editor complete or complete-with-documented-deviation for every frequency with live Task 4 checks (per-frequency edits, server rejection direct+via dialog, shadow rollback, Reset preservation, focus return; PHASE5B), 166 schedule-draft golden assertions green in every fresh run PHASE5B–6D, Schedule Overview month projection (PHASE5A). Documented deviations (PHASE5B, deliberate): validate-before-mutate with ACCEPT disabled (vs C# accept-anyway), mode-conditional monthly missing-entry rule, SpecificDate exemption, Reset SpecificDate re-initialization (C# bug not reproduced). Verified at component level on the GNU suite; §2.2 release gates still apply to the shipped binary/JSON shapes. |
+| 3 | 公開スケジュール (daily/weekly/monthly date-based+relative/specific-datetime next-time computation; editor mutual conversion, validation, draft representation) | **Implemented+verified** | Implemented+verified: `Schedule::get_next_date_time` branch port with golden tests (PHASE1 Task 3; ScheduleNextDate/Edge/Copy/MonthRelative/QuarterHour cases inside the 47-case Phase 1 port), PublishAtSchedule editor complete or complete-with-documented-deviation for every frequency with live Task 4 checks (per-frequency edits, server rejection direct+via dialog, shadow rollback, Reset preservation, focus return; PHASE5B — with the recorded limit that the monthly **date-based** slot path was not separately driven live in PHASE5B Task 4a: the mode switch + relative activation were, while date-based slot editing rests on the 166 assertions + Task 3 inspection), 166 schedule-draft golden assertions green in every fresh run PHASE5B–6D and again in the Phase 7b Task 4 fresh run (§4.1), Schedule Overview month projection (PHASE5A). Documented deviations (PHASE5B, deliberate): validate-before-mutate with ACCEPT disabled (vs C# accept-anyway), mode-conditional monthly missing-entry rule, SpecificDate exemption, Reset SpecificDate re-initialization (C# bug not reproduced). Verified at component level on the GNU suite; §2.2 release gates still apply to the shipped binary/JSON shapes. |
 | 4 | YouTube連携 (OAuth sign-in/account add, token cache+refresh, playlist list fetch, post-publish playlist add, thumbnail setting, video public-state query + not-found judgement) | **Implemented-unverified** | Implemented: loopback+PKCE sign-in mechanics vs fake browser/wiremock token endpoint (PHASE23 Task 4; PKCE vector, validation order, timeout/cancel pins), production host-validated opener (`accounts.google.com` only, PHASE4 Task 5), token parser 7/7 ported and token cache incl. concurrent clear/remove (PHASE23 Tasks 3/5), playlist/playlist-item/video query services incl. `items`-null DTO strengthening and already-not-found playlist parity fix `0c60fdf` (PHASE23 Task 6), post-processing `add_to_playlist` + `add_thumbnail` (PHASE23 Task 7), 12-hour auto-set timer (PHASE6A). Unverified: **no real Google contact ever** — PHASE23 states explicit non-claims, PHASE4 records the owner E2E checklist unblocked wiring-wise but never executed; live consent, real token refresh, and same-client continuity for existing users' refreshTokens are owner Phase 7β gates. YouTube playlist *creation* is not this row (see §2.4). Gate: owner real-Google E2E (§2.2). |
-| 5 | 自動化 (on completion — per-file/template/overall — launch registered external exe with result JSON; pre/post execution delay; startup cleanup of stale result files) | **Implemented+verified** | Implemented+verified: executor core (single-flight, spacing vs `AutomationExecutionDelayInSeconds`, C# filename/payload rules, recorded-fake tests, automation.rs) and each/template-normal/template-abort/all hook firing from captured `FinishedRecord`s (PHASE6B Tasks 1–2, 11 wiring tests + final-fix-wave absolutize/dedupe pins); startup cleanup of `automationinfo_uploadfinished_*.json` (unit + live restart observation: planted payloads deleted, legit/temp files untouched); live marker-script runs over CDP observed payload contents, `Failed` status casing, `templateName` presence rules, and ≈2.00 s spacing at a 2 s setting (PHASE6B Task 3). Honest limits recorded there and not upgraded: run-1 template-hook marker line absent (payload written; that spawn unproven, runs 2–3 complete), template-abort hook and multi-upload ordering and cross-template dedupe unit-evidenced only (single template seeded live). Documented deviations: captured-vs-live record semantics (snapshot-miss skip), single-argument spawn vs C# unquoted concatenation, `BTreeMap` payload key order. |
+| 5 | 自動化 (on completion — per-file/template/overall — launch registered external exe with result JSON; pre/post execution delay; startup cleanup of stale result files) | **Implemented+verified** | Implemented+verified: executor core (single-flight, spacing vs `AutomationExecutionDelayInSeconds`, C# filename/payload rules, recorded-fake tests, automation.rs) and each/template-normal/template-abort/all hook firing from captured `FinishedRecord`s (PHASE6B Tasks 1–2, 11 wiring tests + final-fix-wave absolutize/dedupe pins); startup cleanup of `automationinfo_uploadfinished_*.json` (unit + live restart observation: the planted fake **and all 9 legit payloads from prior sessions deleted** — legit-payload deletion at startup is C# parity per PHASE6B; only the marker script (outside the data dir) and the store JSONs were untouched); live marker-script runs over CDP observed payload contents, `Failed` status casing, `templateName` presence rules, and ≈2.00 s spacing at a 2 s setting (PHASE6B Task 3). Honest limits recorded there and not upgraded: run-1 template-hook marker line absent (payload written; that spawn unproven, runs 2–3 complete), template-abort hook and multi-upload ordering and cross-template dedupe unit-evidenced only (single template seeded live). Documented deviations: captured-vs-live record semantics (snapshot-miss skip), single-argument spawn vs C# unquoted concatenation, `BTreeMap` payload key order. |
 | 6 | アップロード後アクション (postpone until target process exits — polling, sleep inhibition, sleep/hibernate, shutdown, taskbar progress + end-of-session flash) | **Implemented-unverified** | Implemented: postpone loop with process-existence polling and snapshot-failure-keeps-waiting ruling, per-action dispatch (None/FlashTaskbar/Close/Sleep/Hibernate/Shutdown) behind recording fakes, gate suppression when no data was sent, spawn-after-teardown ordering (PHASE6C Tasks 1–4 + final fix wave; live: real StatusBar select + postpone checkbox + persisted process name + clean exit over CDP), sleep inhibition held by dedicated-thread `SetThreadExecutionState` owner per session (PHASE6A), Rust-driven taskbar progress on every session exit path (PHASE6A; live Wry calls exercised). Documented deviation: FlashTaskbar is the faithful C# `Paused@100` mapping, not a Win32 flash/attention API. Unverified: the flash itself and every Sleep/Hibernate/Shutdown/Close dispatch were **never fired live** (by design; unit-evidenced with fakes, PHASE6C Task 4 honesty limits), taskbar bar never visually observed at a non-zero percentage (PHASE6A), OS-level sleep effect unproven pending elevated `powercfg /requests` (PHASE6A §Residuals D procedure, §2.2). Gates: elevated powercfg + human desktop visual/dispatch check (beta checklist). |
 | 7 | 設定・基盤 (window position/size persistence, trace log with max-5 rotation, language-filter list incl. Japanese (Culture list), custom API credentials, corrupt-JSON `.bak` recovery + notification, 250 ms debounce save) | **Implemented-unverified** | Implemented: bounds hand-save via settings patch (500 ms debounced; PHASE4 deviation record — no window-state plugin; real-close flush unprobed), tracer with prune-to-5 (TracerTests 3/3 ported PHASE4), embedded 605-entry culture list + `get_cultures` (PHASE4 Task 2; provenance caveat: generated offline 2026-12-11 from this machine's PowerShell `[CultureInfo]::GetCultures`, may differ on other Windows/.NET versions), custom-credentials resolution + custom token slot (PHASE23 Task 4/5 tests; secrets never leave Rust), `.bak` salvage/repair-flag loading with all 11 fixture dirs load-verified (PHASE1 Task 8; BrokenJson dirs load/salvage-verified only), 250 ms trailing debouncer (persistence/debounce.rs:19 `DEBOUNCE_DELAY`, spot-checked, with timing tests), first-write timestamped backup gate (PHASE23 Task 1). Unverified: bidirectional .NET↔Rust JSON compatibility — harness never executed, incl. the deferred Rust sample-generator for populated dict shapes (PHASE1 Residuals A; §2.2 CI gate); `FirstStart` fresh-storage case among the 22 pin-pending gaps (row 1); screen-reader walk (§2.2); About-dialog bundled `license.rtf`/`privacy.rtf` links still omitted (PHASE4 §G, still open at PHASE6D — Task 1's installer combined text does not close the in-app links). Gates: CI harness first run + SR walk. |
 
@@ -139,20 +144,45 @@ lightness re-measurement, elevated `powercfg` — because rows 1, 2, 4, 6,
 owner beta checklist (Task 4) is the mechanism designed to close those
 gates; this audit does not claim them closed.
 
-Known sub-gaps carried inside verified/unverified rows (evidence, not
-upgraded): reset-to-template has no `Account` attribute variant
-(`UploadTemplateAttribute`, commands.rs:456–467, spot-checked at HEAD;
-PHASE4 §C backend gap, inherited unchanged through PHASE6D) and there is
-no `thumbnail_exists` DTO field for the C#-style thumbnail-missing
-warning (PHASE4 §C). Both are recorded here so Task 4's final rollup
-triages them explicitly; neither maps to a §5 bullet verbatim, and the
-audit does not silently count them as covered.
+Known sub-gaps carried inside rows (evidence, not upgraded), with their
+§5 mapping adjudicated here (Task 4, superseding the draft's
+"no §5 bullet verbatim" shorthand):
 
-## 3. Residuals / audit-input consolidation (Task 4 input)
+- **Reset-to-template `Account` variant missing** — maps to **row 1**
+  (テンプレート: copy/edit family). Resetting an upload's fields to
+  its template's values is template-copy/edit behaviour at upload
+  level; C#'s account reset (`CopyYoutubeAccountFromTemplate`)
+  is unexpressible because `UploadTemplateAttribute` has no
+  `Account` variant (`UploadTemplateAttribute`, commands.rs:456–467
+  at Task 3 spot-check; PHASE4 §C backend gap, inherited unchanged
+  through PHASE6D; the other reset attributes exist and are wired).
+  Adjudication: this sub-gap sits **inside** row 1's scope, so row
+  1's Implemented-unverified category already carries it — it is
+  part of why row 1 is not verified, not a separate unimplemented
+  row and not counted as covered.
+- **No `thumbnail_exists` DTO field** — maps to the **row 1
+  thumbnail / row 2 upload-presentation** area (closest §5 homes:
+  row 1's thumbnail handling and row 2's per-upload display/validation).
+  `UploadView` exposes video `file_exists`/`file_length` only, so
+  the C#-style thumbnail-missing warning cannot be reproduced
+  (PHASE4 §C). Adjudication: a display-warning sub-feature inside
+  rows 1–2, both already Implemented-unverified for other named
+  gates; it changes no row category, is not a separate §5 row, and
+  is not counted as covered.
 
-Phase 7b ledger deferred minors so far, consolidated verbatim from
+Neither sub-gap is an unimplemented §5 row, so the distribution
+verdict above is unchanged; both remain explicit hardening items
+in the §3 rollup.
+
+## 3. Residuals consolidation (final-review triage input)
+
+Task 4 recount: every Phase 7b ledger deferred-minor line below was
+cross-checked line-by-line against
 `.superpowers/sdd/2026-12-11-vidup-tauri-phase7b-distribution/progress.md`
-(Task 1 line 30, Task 2 line 33) for final-review triage in Task 4:
+(Task 1 line 30, Task 2 line 33, Task 3 line 36) and consolidated here
+verbatim in substance; §4.3 restates their dispositions.
+
+### 3.1 Phase 7b ledger deferred minors (Tasks 1–3)
 
 - **Task 1** (`22cbb09`, bundle config): Cargo.toml version left `0.1.0`
   (provably harmless fallback-only; optional bump); App.tsx stale doc
@@ -166,14 +196,25 @@ Phase 7b ledger deferred minors so far, consolidated verbatim from
   ^20.19/>=22.12 (pin SHA + explicit node line opportunistically) —
   final review to triage. Task 2 also recorded: no live dispatch yet
   (post-push first run; §2.2).
+- **Task 3** (`961fdf8`, NOTICE + parity audit): five wording nits
+  deferred to Task 4 absorption (ledger line 36) — (a) row 5
+  payload-deletion misstatement, (b) row 3 monthly-date-based live
+  gap parenthetical, (c) §2.5 sub-gap mapping adjudication,
+  (d) §3 heading numbering, (e) NOTICE footer full-resolution scope
+  sentence. Disposition in Task 4: (a)–(d) fixed in this completion
+  (rows 3/5, §2.5, this §3 numbering); (e) left as-is by ruling —
+  the scope sentence lives in `NOTICE` itself (its Generation
+  method footer), NOTICE totals are unchanged (508+66=574), and no
+  totals line changed, so `NOTICE` was not touched.
 - **Task 1 schema note** (Task 1 report §3/§9, review-clean): brief
   wording placed `licenseFile` under `bundle.windows.nsis`; the
   installed CLI 2.13.0 schema places it at `bundle.licenseFile`, where
   it was set. First bundler validation is CI `tauri build`.
 
-Earlier-phase CARRY inputs relevant to this audit (canonical text stays
-in the phase reports; Task 4 rolls these up, this draft does not
-re-derive): the 22 pin-pending image/`FirstStart` gaps and 2
+### 3.2 Earlier-phase CARRY inputs (by pointer)
+
+Canonical text stays in the phase reports (inherited unchanged; this
+report does not re-derive them): the 22 pin-pending image/`FirstStart` gaps and 2
 `ConstantsTests` pins (§2.3 rows 1–2); Phase 4 §C backend gaps
 (reset-to-template `Account` variant, `thumbnail_exists` DTO,
 `StatusInformationView` quota/auth classification, playlist id-only
@@ -193,17 +234,186 @@ name reads the live prop rather than the snapshotted submit guid (next
 dialog touch; backend rejects inline, no wrong-channel risk). The
 Escape busy-guard FIX-BEFORE-PUSH item was closed by `e08b9f5`.
 
-## 4. What Task 4 still owes (extension points — do not rewrite §1–§3)
+## 4. Task 4 completion — fresh verification, evidence status, verdict
 
-- Fresh verification totals for the final HEAD (cargo test GNU suite,
-  harness/draft assertions, `npm run build`) replacing the per-phase
-  historical counts quoted above.
-- Manual-check rollup across phases (CDP live records PHASE4–6D + 7a)
-  and the final residual triage of §3 items.
-- Beta checklist companion (`BETA_CHECKLIST.md`, Task 4): owner steps
-  for Secrets registration, first CI dispatch, prerelease tag,
-  real-data-copy verification (token continuity, first-write backup,
-  WPF rollback, elevated `powercfg`), closing the §2.2 gates row by row.
-- Final distribution verdict restated against the then-current gate
-  states (this draft's §2.5 verdict stands unless Task 4 evidence
-  changes it; any change must cite the new evidence).
+### 4.1 Fresh verification run (2026-12-12, HEAD `961fdf8` before this report commit)
+
+Procedure per `tauri-app/TOOLCHAIN.md` (GNU+MinGW, shell-only;
+nothing committed). This machine's canonical winlibs tree is stripped
+(no `ld.exe`), so the restored full tree used since Phase 6d was
+prepended to PATH, exactly as recorded in `PHASE6D_REPORT.md`:
+
+```powershell
+# from tauri-app/src-tauri/
+$env:PATH = "C:\Users\match\AppData\Local\Temp\opencode\winlibs-full\mingw64\bin;" + $env:PATH
+$env:RUSTFLAGS = "-C link-args=-Wl,--exclude-all-symbols"
+rustup run stable-x86_64-pc-windows-gnu cargo test
+```
+
+Result (exit code 0):
+
+```text
+running 679 tests
+test result: ok. 679 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+running 18 tests
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+running 9 tests
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+```
+
+Total: 679 + 0 + 18 + 9 + 0 = **706 passed**, by suite: lib 679,
+bin 0, `tests/domain_scenarios.rs` 18, `tests/task5_events.rs` 9,
+doc-tests 0.
+
+Frontend (from `tauri-app/`):
+
+```powershell
+node --experimental-strip-types scripts/schedule-draft-assertions.mjs
+npm run build
+```
+
+- Schedule-draft golden assertions: **166 checks passed**, exit 0
+  (unchanged since Phase 5b; neither 7a nor 7b touched draft logic).
+- `npm run build` (`tsc && vite build`): **exit 0**, 2246 modules
+  transformed. Only warning: the pre-existing
+  `INEFFECTIVE_DYNAMIC_IMPORT` notice for `@tauri-apps/plugin-dialog`.
+
+Reconciliation by name: **706 = 7a-end floor, delta 0 in Phase 7b.**
+Phase 7b Tasks 1–3 added no Rust tests (their diff `e08b9f5..961fdf8`
+contains no `.rs` file: `tauri.conf.json`, icons, license-combined
+text, `package.json`/`package-lock.json` version fields,
+`.github/workflows/tauri-release.yml`, `NOTICE`, and this report).
+Against the Phase 6d fresh run (693 = 666 lib + 18 + 9), the +13 is
+entirely Phase 7a create-playlist (§4.4): 6 command tests
+(`create_youtube_playlist_success_posts_registers_and_persists`,
+`_quota_maps_err0016_without_registering`,
+`_auth_maps_err0015_without_registering`,
+`_blank_title_errs_before_any_http`,
+`_missing_account_errs_before_http`,
+`_duplicate_response_id_registers_once`; commands.rs), 4 service
+tests (`create_playlist_success_posts_snippet_status_and_returns_server_id_and_title`,
+`create_playlist_quota_403_carries_err0016`,
+`create_playlist_auth_failure_carries_err0015`,
+`create_playlist_non_quota_500_is_err`; youtube/playlists.rs), and
+3 DTO tests (`playlist_privacy_wire_values_are_the_lowercase_api_values`,
+`playlist_create_request_serializes_snippet_and_status`,
+`playlist_create_response_parses_id_and_snippet_title`;
+youtube/dto.rs) — all in `28feab0`; the 7a dialog tasks (`80be811`,
+`e08b9f5`) changed no Rust. 666 + 13 = 679 ✓. The +1 frontend module
+vs Phase 6d (2245 → 2246) is the 7a create-playlist dialog.
+
+Commit inventory for Phase 7b, verified against `git log`:
+`22cbb09` "feat(tauri): productize bundle configuration for
+distribution" (Task 1), `f014637` "ci(tauri): add Windows release
+workflow" (Task 2), `961fdf8` "docs: add NOTICE and parity audit
+inventory" (Task 3), and this commit (Task 4). Phase 7a commits:
+`28feab0`, `80be811`, `e08b9f5` (§4.4).
+
+### 4.2 Manual and CI evidence status
+
+Manual (live) evidence rollup, unchanged by Task 4 and not upgraded:
+CDP live records in PHASE4 (frontend/command wiring), PHASE5A/5B
+(dialogs incl. schedule editor — with the row-3 monthly-date-based
+limit now stated in §2.3), PHASE6A (session OS, real
+`SetThreadExecutionState` lifecycle vs real OS; elevated
+`powercfg` not performed), PHASE6B (automation hooks: 3 marker
+sessions + spacing + restart cleanup), PHASE6C (post-upload actions
+live wiring; flash/Sleep/Hibernate/Shutdown dispatches never fired
+live), PHASE6D (folder watching: 7-step/5-intake live pass), and
+Phase 7a (`80be811` CDP manual: default `private`, ERR0015 inline,
+focus return; success path wiremock-only). Canonical text stays in
+those reports; this report adds no new live claim.
+
+CI evidence — **no live dispatch has happened yet, and none is
+claimed**: the `tauri-release` workflow (`f014637`) is authored and
+review-verified on copies (gate order: `cargo test` MSVC → .NET JSON
+harness over fixture copies → `tauri build` → artifact, and on
+`tauri-v*` tag pushes a GitHub Release, prerelease iff the tag
+contains `-`), but it has **never run**. Per the phase ruling, push
+and first dispatch happen only at Phase 7 completion, after this
+commit; the first run is therefore still an owner/post-push event.
+Consequently the §2.2 gates **MSVC-linked release build** and
+**.NET JSON harness execution** remain pending until that first
+green run is recorded — the workflow's existence does not close
+them. The same applies to every other §2.2 gate (real-Google E2E,
+screen-reader walk, lightness re-measurement, elevated
+`powercfg`): all still pending, now with owner procedures in
+`BETA_CHECKLIST.md` (repo root, Task 4).
+
+### 4.3 Residuals consolidated — final-review triage input
+
+All Phase 7b ledger deferred minors, by task (recount vs
+`progress.md` lines 30/33/36 done for this section; dispositions are
+triage input for the final review, not closures unless stated):
+
+- **Task 1** (`22cbb09`): Cargo.toml version left `0.1.0` (handled
+  as provably harmless fallback-only; optional bump); App.tsx stale
+  doc example "VidUp 0.1.0"; icon.png 512px upscale softness
+  (immaterial); license txt angle-bracket URL retained. Plus the
+  schema note (§3.1): `licenseFile` sits at `bundle.licenseFile`
+  per the installed CLI 2.13.0 schema, not under
+  `bundle.windows.nsis` as the brief worded it — first bundler
+  validation is the CI `tauri build` (§4.2).
+- **Task 2** (`f014637`): harness JSON output is log-visible, not
+  machine-asserted (counts/reserialize flags; exit 0 covers repaired
+  loads, so a shape regression could pass); vacuous-pass if fixture
+  enumeration ever returns zero dirs (add a count guard);
+  `rust-toolchain@stable` mutable ref + node `"20"` float vs
+  lockfile engines ^20.19/>=22.12 (pin SHA + explicit node line
+  opportunistically). Plus the recorded fact: no live dispatch yet
+  (§4.2).
+- **Task 3** (`961fdf8`): wording nits (a)–(e) — (a)–(d) fixed by
+  this Task 4 completion (§2.3 rows 3/5, §2.5, §3 numbering);
+  (e) verified no-op: the scope sentence is in `NOTICE`'s own
+  footer and its totals (508 Rust + 66 JS = 574) are unchanged, so
+  `NOTICE` is untouched.
+
+Carried by pointer (§3.2–§3.3), unchanged: the 22 pin-pending
+image/`FirstStart` gaps and 2 `ConstantsTests` pins; Phase 4 §C
+backend gaps incl. the two adjudicated in §2.5; About-dialog
+bundled-resource links; culture-list provenance variance; PHASE6A
+§A (9 facets), PHASE6B §A, PHASE6C §A (5 open), PHASE6D §A
+(5 open/carried of 6); Phase 7a CARRY ×3 (§3.3); and all §2.2
+cross-cutting gates (§4.5). Nothing in §§1–3 marks any of these
+complete.
+
+### 4.4 Phase 7a outcomes (pointer — create-playlist delivered)
+
+Phase 7a (Plan A) is complete: service+command `28feab0` (13 tests,
+§4.1; suite 706 green at its Task 1), create dialog `80be811`
+(CDP manual recorded in §2.4), Escape busy-guard fix wave `e08b9f5`
+(closes the 7a final review's FIX-BEFORE-PUSH; code-inspection
+evidence, no live race claim). Evidence of record is the Phase 7a
+ledger (`.superpowers/sdd/2026-12-11-vidup-tauri-phase7a-create-playlist/progress.md`)
+and its task reports, summarised in §2.4 above. Classification
+stands: **Implemented-unverified**, not parity debt; real-Google
+create E2E is a beta-checklist step (`BETA_CHECKLIST.md` §4.4 /
+step 4.4), and its 3 CARRY minors are in §3.3.
+
+### 4.5 Unchanged gates restated and final distribution verdict
+
+Gates unchanged by Tasks 3–4 (restated from §2.2, none marked
+complete): MSVC-linked release build (first CI dispatch pending,
+§4.2); .NET JSON harness first execution (same); real-Google E2E
+incl. create-playlist smoke and same-client token continuity
+(owner beta, `BETA_CHECKLIST.md` steps 4.3–4.4); screen-reader walk
+(not done); lightness re-measurement under MSVC (outstanding);
+elevated `powercfg /requests` (procedure in `PHASE6A_REPORT.md`
+§Residuals D, reproduced in `BETA_CHECKLIST.md` step 5; not
+performed).
+
+Final verdict (unchanged from §2.5; Task 4 evidence — fresh totals
+706/166/build-green, §4.2–§4.4 — changes no gate state): the §5
+audit has **0 rows not implemented**, so the audit distribution-stop
+condition is not triggered by an unimplemented row; **formal
+(Phase 8) release remains blocked** until the §2.2/§4.5 gates pass
+or are explicitly accepted. The Phase 7β mechanism is now fully
+prepared: productized bundle config (`22cbb09`), CI workflow
+(`f014637`, first dispatch post-push), `NOTICE` + this audit
+(`961fdf8`), and the owner beta checklist (`BETA_CHECKLIST.md`,
+this commit). This report claims no gate closed that the beta has
+not yet run.
