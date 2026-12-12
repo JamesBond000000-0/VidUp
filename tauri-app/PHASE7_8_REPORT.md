@@ -179,10 +179,11 @@ in the §3 rollup.
 Task 4 recount: every Phase 7b ledger deferred-minor line below was
 cross-checked line-by-line against
 `.superpowers/sdd/2026-12-11-vidup-tauri-phase7b-distribution/progress.md`
-(Task 1 line 30, Task 2 line 33, Task 3 line 36) and consolidated here
-verbatim in substance; §4.3 restates their dispositions.
+(Task 1 line 30, Task 2 line 33, Task 3 line 36, Task 4 line 39) and
+consolidated here verbatim in substance; §4.3 restates their
+dispositions.
 
-### 3.1 Phase 7b ledger deferred minors (Tasks 1–3)
+### 3.1 Phase 7b ledger deferred minors (Tasks 1–4)
 
 - **Task 1** (`22cbb09`, bundle config): Cargo.toml version left `0.1.0`
   (provably harmless fallback-only; optional bump); App.tsx stale doc
@@ -214,6 +215,14 @@ verbatim in substance; §4.3 restates their dispositions.
   wording placed `licenseFile` under `bundle.windows.nsis`; the
   installed CLI 2.13.0 schema places it at `bundle.licenseFile`, where
   it was set. First bundler validation is CI `tauri build`.
+- **Task 4** (`f68c947`, fix round `6f5e2d2`): ledger-line-39 minors
+  — manual-check chronology ambiguity ((a) return-to-None then
+  (b) "With FlashTaskbar selected" without the re-selection step
+  stated); real-settings baseline SHA256 truncated + temp driver
+  evidence deleted (inherent provenance limit, disclosed); citation
+  nits (launch call site :4756-era → current :5457; facet 4 should
+  cite both production `AppState` constructions `lib.rs:234-235` +
+  `:263-264`) — final review to triage (see §4.3).
 
 ### 3.2 Earlier-phase CARRY inputs (by pointer)
 
@@ -351,7 +360,7 @@ screen-reader walk, lightness re-measurement, elevated
 ### 4.3 Residuals consolidated — final-review triage input
 
 All Phase 7b ledger deferred minors, by task (recount vs
-`progress.md` lines 30/33/36 done for this section; dispositions are
+`progress.md` lines 30/33/36/39 done for this section; dispositions are
 triage input for the final review, not closures unless stated):
 
 - **Task 1** (`22cbb09`): Cargo.toml version left `0.1.0` (handled
@@ -378,6 +387,16 @@ triage input for the final review, not closures unless stated):
   (VidUp license section, not the Generation method footer) and its
   totals (508 Rust + 66 JS = 574) are unchanged, so
   `NOTICE` is untouched.
+- **Task 4** (`f68c947`, fix round `6f5e2d2`): ledger-line-39 minors
+  — manual-check chronology ambiguity in an earlier phase report
+  ((a) return-to-None then (b) "With FlashTaskbar selected" without
+  the re-selection step stated); real-settings baseline SHA256
+  truncated + temp driver evidence deleted (inherent provenance
+  limit, disclosed); citation nits (launch call site :4756-era →
+  current :5457; facet 4 should cite both production `AppState`
+  constructions `lib.rs:234-235` + `:263-264`). Disposition: final
+  review to triage (provenance/citation facets carried to the
+  Phase 7β evidence procedure); none marked complete here.
 
 Carried by pointer (§3.2–§3.3), unchanged: the 22 pin-pending
 image/`FirstStart` gaps and 2 `ConstantsTests` pins; Phase 4 §C

@@ -69,23 +69,80 @@ jobs:
           # VidUp.JsonHarness/Program.cs: every VidUp.Test/TestConfigs
           # dir --load-only on a copy; then a fresh copy --write followed
           # by a --load-only reload. Any non-zero exit fails the job.
+          # Gate (no per-fixture goldens, no absolute counts): the fixture
+          # enumeration must yield exactly 11 dirs (verified stable count;
+          # a zero/changed enumeration must not pass vacuously), each run's
+          # stdout must parse as JSON carrying the frozen outer keys
+          # (Program.cs summary contract), and the five counts must be
+          # equal across load/write/reload for the same fixture, so a
+          # shape regression (dropped entities, non-converged reload)
+          # cannot hide behind exit 0. backupRecovered emptiness and
+          # absolute counts are deliberately NOT asserted: BrokenJson
+          # fixtures legitimately differ.
+          function Invoke-HarnessSummary {
+            param(
+              [Parameter(Mandatory = $true)][string]$FixtureName,
+              [Parameter(Mandatory = $true)][string]$Mode,
+              [Parameter(Mandatory = $true)][string]$Dir
+            )
+            $output = @(dotnet run --project VidUp.JsonHarness/VidUp.JsonHarness.csproj --no-build -- $Dir $Mode)
+            if ($LASTEXITCODE -ne 0) { throw "$FixtureName $Mode exit $LASTEXITCODE" }
+            $lines = @($output | ForEach-Object { "$_".Trim() } | Where-Object { $_ -ne "" })
+            if ($lines.Count -eq 0) { throw "$FixtureName $Mode produced no stdout summary" }
+            try {
+              $summary = $lines[-1] | ConvertFrom-Json
+            } catch {
+              throw "$FixtureName $Mode stdout is not parseable JSON: $($_.Exception.Message)"
+            }
+            foreach ($key in @("accounts", "playlists", "templates", "uploads", "uploadList", "reserialize", "backupRecovered")) {
+              if ($summary.PSObject.Properties.Name -notcontains $key) {
+                throw "$FixtureName $Mode summary is missing frozen key '$key'"
+              }
+            }
+            return $summary
+          }
+          $fixtures = @(Get-ChildItem -Directory "VidUp.Test/TestConfigs")
+          if ($fixtures.Count -ne 11) { throw "VidUp.Test/TestConfigs fixture count is $($fixtures.Count), expected exactly 11" }
           $failures = @()
-          foreach ($d in Get-ChildItem -Directory "VidUp.Test/TestConfigs") {
+          foreach ($d in $fixtures) {
+            $loadSummary = $null
+            $writeSummary = $null
+            $reloadSummary = $null
+
             Write-Host "== $($d.Name): --load-only =="
             $loadCopy = Join-Path $env:RUNNER_TEMP ("vidup-harness-load-" + $d.Name + "-" + [guid]::NewGuid().ToString("N"))
             Copy-Item -Recurse $d.FullName $loadCopy
-            dotnet run --project VidUp.JsonHarness/VidUp.JsonHarness.csproj --no-build -- $loadCopy --load-only
-            if ($LASTEXITCODE -ne 0) { $failures += "$($d.Name) --load-only exit $LASTEXITCODE" }
+            try {
+              $loadSummary = Invoke-HarnessSummary -FixtureName $d.Name -Mode "--load-only" -Dir $loadCopy
+            } catch {
+              $failures += "$($d.Name) --load-only: $($_.Exception.Message)"
+            }
 
             Write-Host "== $($d.Name): --write then --load-only reload =="
             $writeCopy = Join-Path $env:RUNNER_TEMP ("vidup-harness-write-" + $d.Name + "-" + [guid]::NewGuid().ToString("N"))
             Copy-Item -Recurse $d.FullName $writeCopy
-            dotnet run --project VidUp.JsonHarness/VidUp.JsonHarness.csproj --no-build -- $writeCopy --write
-            if ($LASTEXITCODE -ne 0) {
-              $failures += "$($d.Name) --write exit $LASTEXITCODE"
-            } else {
-              dotnet run --project VidUp.JsonHarness/VidUp.JsonHarness.csproj --no-build -- $writeCopy --load-only
-              if ($LASTEXITCODE -ne 0) { $failures += "$($d.Name) --write reload --load-only exit $LASTEXITCODE" }
+            try {
+              $writeSummary = Invoke-HarnessSummary -FixtureName $d.Name -Mode "--write" -Dir $writeCopy
+            } catch {
+              $failures += "$($d.Name) --write: $($_.Exception.Message)"
+            }
+            if ($null -ne $writeSummary) {
+              try {
+                $reloadSummary = Invoke-HarnessSummary -FixtureName $d.Name -Mode "--load-only" -Dir $writeCopy
+              } catch {
+                $failures += "$($d.Name) --write reload --load-only: $($_.Exception.Message)"
+              }
+            }
+
+            if ($null -ne $loadSummary -and $null -ne $writeSummary -and $null -ne $reloadSummary) {
+              foreach ($key in @("accounts", "playlists", "templates", "uploads", "uploadList")) {
+                $loadCount = $loadSummary.PSObject.Properties[$key].Value
+                $writeCount = $writeSummary.PSObject.Properties[$key].Value
+                $reloadCount = $reloadSummary.PSObject.Properties[$key].Value
+                if ($loadCount -ne $writeCount -or $loadCount -ne $reloadCount) {
+                  $failures += "$($d.Name) count mismatch for '$key': load=$loadCount write=$writeCount reload=$reloadCount"
+                }
+              }
             }
           }
           if ($failures.Count -gt 0) { throw "VidUp.JsonHarness failed: $($failures -join '; ')" }

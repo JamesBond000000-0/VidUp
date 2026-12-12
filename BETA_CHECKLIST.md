@@ -13,7 +13,7 @@ token, or OAuth client secret** — not in this file, not in a ticket,
 not in a chat. Where a step asks which case happened, record only
 the case letter (A or B in §4.3), never the values.
 
-Two safety rules for the whole beta:
+Safety rules for the whole beta:
 
 - **Never run the WPF build and the Tauri beta at the same time
   against the same data folder.** Close one fully before launching
@@ -24,6 +24,13 @@ Two safety rules for the whole beta:
   untouched until the folder-name swap in the rollback proof
   (step 7), and even then the original contents are only renamed,
   never deleted.
+- **Never run two VidUp processes at once.** There is no process
+  single-instance guard, so a second instance — including a second
+  beta instance launched from the elevated shell in step 5, where
+  the Step 4 `VIDUP_FOLDER_SUFFIX` variable does not carry over —
+  could open the wrong data folder or race whole-file saves with
+  the first. Close VidUp fully before launching another instance,
+  and never launch a second copy while one is already running.
 
 The installer is unsigned (same as the current .NET installer), so
 Windows SmartScreen will warn. That warning is expected; step 3
@@ -54,8 +61,9 @@ time, read from two GitHub Actions secrets:
 
 - [ ] On GitHub, open the repo: **Settings → Secrets and variables →
       Actions → New repository secret**, and create both secrets —
-      or deliberately skip creating them for a case B run (next
-      bullet); tick whichever path you took.
+      or deliberately skip creating them for a case B run (see the
+      "If you deliberately leave them empty/unset" bullet below);
+      tick whichever path you took.
 - [ ] **Which values?** If you want to prove that existing users stay
       signed in (§4.3, case A), use the **same OAuth client as
       the production WPF build**. Take the values from wherever you
@@ -170,7 +178,7 @@ time, read from two GitHub Actions secrets:
   `-beta` launch every time in steps 4–6; launching from the Start
   menu without the suffix would point the beta at your original
   folder.
-- [ ] The window title should read **VidUp**.
+- [ ] The window title should read **VidUp 1.17.1**.
 - [ ] The upload list loads, and the accounts/templates/uploads
       shown match your original data (same counts you see in the
       WPF build). Record the counts you saw.
@@ -281,8 +289,17 @@ installed. You need an **elevated** (Administrator) PowerShell.
 
   Note the `SYSTEM:` section (often `[PROCESS] …` lines or "None").
 - [ ] Hold sleep inhibition via the product path (preferred):
-      launch VidUp (the beta, with the `-beta` suffix launch from
-      step 4) and start an upload session that stays running — a
+      **Use the already-running beta instance — do not launch
+      another copy.** If you closed it, launch exactly one instance
+      with `$env:VIDUP_FOLDER_SUFFIX = "-beta"` set in the elevated
+      shell first, by exe path, never from the Start menu. (The
+      Step 4 variable was set in a different, non-elevated shell
+      and is not present here; without re-setting it in this
+      elevated shell a fresh launch would open your original
+      `Documents\VidUp` instead of the copy, and with the beta
+      already running a second process would race it — there is no
+      single-instance guard; see the safety rules at the top.)
+      Then start an upload session that stays running — a
       real signed-in account with a file actually uploading (the
       guard lives for the whole session). Use a test file you
       don't mind uploading, on a test account, with visibility
