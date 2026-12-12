@@ -8,8 +8,8 @@ use crate::AppState;
 use crate::domain::enums::{ScheduleFrequency, TraceLevel};
 use crate::dto::{
     AccountView, AddFilesOutput, AddFilesResultView, AutoSetPlaylistsResultView, AutoSetTimerView,
-    AutoSettingPlaylistsChangedView, CategoryView,
-    CultureView, DeleteAccountResultView, FetchYoutubePlaylistsView, InitialState, PlaylistView,
+    AutoSettingPlaylistsChangedView, CategoryView, CreateYoutubePlaylistView, CultureView,
+    DeleteAccountResultView, FetchYoutubePlaylistsView, InitialState, PlaylistView,
     PostUploadAction, ResumableSessionUriSetDto, ScheduleDayView, ScheduleEntryView,
     ScheduleLegendView, ScheduleOverviewView, ScheduleWeekView, SessionStartedDto, SettingsView,
     StatusInformationView, TemplateFinishedUploadView, TemplateView, UploadAddedView,
@@ -2882,6 +2882,129 @@ pub async fn add_playlists(
     ids: Vec<String>,
 ) -> Result<Vec<PlaylistView>, String> {
     add_playlists_impl(state.inner(), account_id, ids).await
+}
+
+/// `create_youtube_playlist` core on the production endpoint
+/// (Phase 7a §4.1, new feature — no C# precedent).
+pub async fn create_youtube_playlist_impl(
+    state: &AppState,
+    account_id: uuid::Uuid,
+    title: String,
+    description: Option<String>,
+    privacy: crate::youtube::dto::PlaylistPrivacy,
+) -> Result<CreateYoutubePlaylistView, String> {
+    create_youtube_playlist_with_endpoint(
+        state,
+        account_id,
+        title,
+        description,
+        privacy,
+        crate::youtube::PLAYLISTS_ENDPOINT,
+    )
+    .await
+}
+
+/// `create_youtube_playlist` core with an injectable playlists
+/// endpoint (the wiremock seam; the production command delegates
+/// with [`crate::youtube::PLAYLISTS_ENDPOINT`]).
+///
+/// Semantics (§4.1): a trim-blank title is `Err` BEFORE any graph
+/// change or HTTP (mirroring `create_template`), as is a missing
+/// account. Credentials resolve exactly like
+/// `fetch_youtube_playlists_impl` (`CredentialSnapshot` +
+/// `resolve_credentials` + `active_refresh_token`). On success the
+/// created playlist is registered through the
+/// `add_playlists_from_fetched_impl` path (dedupe by id+account,
+/// immediate `serialize_playlist_list`) under the REQUEST title —
+/// the response snippet never overwrites it — and returned as
+/// `playlist: Some(..)` with no status. Auth/quota failures return
+/// `playlist: None` with the ERR0015/ERR0016 status and register
+/// nothing; transport/parse/non-quota failures are `Err(String)`
+/// (the typed error's `Display` carries no response body, so no
+/// secret material crosses the boundary).
+#[allow(clippy::too_many_arguments)]
+pub async fn create_youtube_playlist_with_endpoint(
+    state: &AppState,
+    account_id: uuid::Uuid,
+    title: String,
+    description: Option<String>,
+    privacy: crate::youtube::dto::PlaylistPrivacy,
+    endpoint: &str,
+) -> Result<CreateYoutubePlaylistView, String> {
+    if title.trim().is_empty() {
+        return Err("Playlist title must not be null or empty.".to_string());
+    }
+
+    let (refresh_token, credentials) = {
+        let graph = state.store.graph_snapshot();
+        let account = graph
+            .account_by_id(&account_id)
+            .ok_or_else(|| format!("YouTube account {account_id} not found"))?
+            .clone();
+        let settings = state.store.settings_snapshot();
+        let snapshot = crate::youtube::credentials::CredentialSnapshot::from_settings(&settings);
+        let credentials = crate::youtube::credentials::resolve_credentials(&snapshot);
+        let refresh_token = account
+            .active_refresh_token(settings.use_custom_youtube_api_credentials)
+            .map(str::to_string);
+        (refresh_token, credentials)
+    };
+
+    let outcome = crate::youtube::playlists::create_playlist_with_endpoint(
+        state.token_service.as_ref(),
+        account_id,
+        refresh_token.as_deref(),
+        (credentials.0.as_str(), credentials.1.as_str()),
+        &title,
+        description.as_deref(),
+        privacy,
+        endpoint,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+
+    if let Some(status) = outcome.status_information {
+        return Ok(CreateYoutubePlaylistView {
+            playlist: None,
+            status_information: Some(StatusInformationView::from_status_information(&status)),
+        });
+    }
+
+    // The service's success title (response snippet) is intentionally
+    // unused: §4.1 registers the request title.
+    let created = outcome
+        .playlist
+        .ok_or_else(|| "YouTube create playlist returned no playlist.".to_string())?;
+    let view = PlaylistView {
+        id: created.id.clone(),
+        title: title.clone(),
+        account_id,
+    };
+    add_playlists_from_fetched_impl(
+        state,
+        account_id,
+        vec![created.id],
+        vec![view.clone()],
+        now_wall_clock(),
+    )?;
+    Ok(CreateYoutubePlaylistView {
+        playlist: Some(view),
+        status_information: None,
+    })
+}
+
+/// `create_youtube_playlist` command: creates a playlist on the
+/// account's YouTube channel and registers it locally (Phase 7a §4.1).
+#[tauri::command]
+pub async fn create_youtube_playlist(
+    state: tauri::State<'_, AppState>,
+    account_id: uuid::Uuid,
+    title: String,
+    description: Option<String>,
+    privacy: crate::youtube::dto::PlaylistPrivacy,
+) -> Result<CreateYoutubePlaylistView, String> {
+    create_youtube_playlist_impl(state.inner(), account_id, title, description, privacy).await
 }
 
 // ---------------------------------------------------------------------------
@@ -7791,6 +7914,288 @@ mod tests {
             state.store.settings_snapshot().last_auto_add_to_playlist,
             before_stamp
         );
+    }
+
+    // --- Phase 7a Task 1: create_youtube_playlist ---
+
+    fn create_playlist_state(dir: &std::path::Path, server: &wiremock::MockServer) -> AppState {
+        let mut state = test_state(dir);
+        state.token_service = Arc::new(crate::youtube::TokenService::with_token_endpoint(
+            format!("{}/token", server.uri()),
+        ));
+        state.store.replace_graph(ContentGraph {
+            accounts: vec![task8_account(ACCT, "Main")],
+            playlists: Vec::new(),
+            templates: Vec::new(),
+            uploads_all: Vec::new(),
+            upload_list_order: Vec::new(),
+        });
+        state
+    }
+
+    async fn create_playlist_token_server(token_status: u16) -> wiremock::MockServer {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let mock = Mock::given(method("POST")).and(path("/token"));
+        let mock = if token_status == 200 {
+            mock.respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "ya29.create-playlist-token",
+                "expires_in": 3600,
+                "token_type": "Bearer"
+            })))
+        } else {
+            mock.respond_with(
+                ResponseTemplate::new(token_status).set_body_string("bad credentials"),
+            )
+        };
+        mock.mount(&server).await;
+        server
+    }
+
+    #[tokio::test]
+    async fn create_youtube_playlist_success_posts_registers_and_persists() {
+        use crate::youtube::dto::PlaylistPrivacy;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let server = create_playlist_token_server(200).await;
+        Mock::given(method("POST"))
+            .and(path("/youtube/v3/playlists"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "PL-created",
+                "snippet": {"title": "Server-side title"}
+            })))
+            .mount(&server)
+            .await;
+        let state = create_playlist_state(tmp.path(), &server);
+        let account = Uuid::parse_str(ACCT).unwrap();
+
+        let view = create_youtube_playlist_with_endpoint(
+            &state,
+            account,
+            "My New Playlist".to_string(),
+            Some("A description".to_string()),
+            PlaylistPrivacy::Private,
+            &format!("{}/youtube/v3/playlists", server.uri()),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(view.status_information, None);
+        let playlist = view.playlist.as_ref().expect("created playlist view");
+        // Registered title is the REQUEST title, not the response snippet.
+        assert_eq!(playlist.id, "PL-created");
+        assert_eq!(playlist.title, "My New Playlist");
+        assert_eq!(playlist.account_id, account);
+        let view_json = serde_json::to_string(&view).unwrap();
+        assert!(!view_json.contains("test-refresh-token"), "{view_json}");
+
+        let graph = state.store.graph_snapshot();
+        assert_eq!(graph.playlists.len(), 1);
+        assert_eq!(graph.playlists[0].playlist_id, "PL-created");
+        assert_eq!(graph.playlists[0].title, "My New Playlist");
+        assert_eq!(graph.playlists[0].youtube_account_id, account);
+
+        let disk =
+            std::fs::read_to_string(&state.store.paths().playlist_list).unwrap();
+        assert!(disk.contains("PL-created"), "{disk}");
+        assert!(disk.contains("My New Playlist"), "{disk}");
+
+        let requests = server.received_requests().await.unwrap();
+        let posts: Vec<_> = requests
+            .iter()
+            .filter(|r| r.url.path() == "/youtube/v3/playlists")
+            .collect();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].method, wiremock::http::Method::POST);
+        let part = posts[0]
+            .url
+            .query_pairs()
+            .find(|(k, _)| k == "part")
+            .map(|(_, v)| v.into_owned());
+        assert_eq!(part.as_deref(), Some("snippet,status"));
+        let body: serde_json::Value =
+            serde_json::from_str(&String::from_utf8(posts[0].body.clone()).unwrap()).unwrap();
+        assert_eq!(body["snippet"]["title"], "My New Playlist");
+        assert_eq!(body["snippet"]["description"], "A description");
+        assert_eq!(body["status"]["privacyStatus"], "private");
+    }
+
+    #[tokio::test]
+    async fn create_youtube_playlist_quota_maps_err0016_without_registering() {
+        use crate::youtube::dto::PlaylistPrivacy;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let server = create_playlist_token_server(200).await;
+        Mock::given(method("POST"))
+            .and(path("/youtube/v3/playlists"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .set_body_string("{\"error\":{\"message\":\"quotaExceeded\"}}"),
+            )
+            .mount(&server)
+            .await;
+        let state = create_playlist_state(tmp.path(), &server);
+        let account = Uuid::parse_str(ACCT).unwrap();
+
+        let view = create_youtube_playlist_with_endpoint(
+            &state,
+            account,
+            "My New Playlist".to_string(),
+            None,
+            PlaylistPrivacy::Private,
+            &format!("{}/youtube/v3/playlists", server.uri()),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(view.playlist, None);
+        let status = view.status_information.expect("quota status");
+        assert_eq!(status.code, "ERR0016");
+        assert!(status.message.contains("quotaExceeded"), "{}", status.message);
+        assert!(state.store.graph_snapshot().playlists.is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_youtube_playlist_auth_maps_err0015_without_registering() {
+        use crate::youtube::dto::PlaylistPrivacy;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let server = create_playlist_token_server(401).await;
+        let state = create_playlist_state(tmp.path(), &server);
+        let account = Uuid::parse_str(ACCT).unwrap();
+
+        let view = create_youtube_playlist_with_endpoint(
+            &state,
+            account,
+            "My New Playlist".to_string(),
+            None,
+            PlaylistPrivacy::Private,
+            &format!("{}/youtube/v3/playlists", server.uri()),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(view.playlist, None);
+        let status = view.status_information.expect("auth status");
+        assert_eq!(status.code, "ERR0015");
+        assert!(
+            status.message.contains("Could not create playlist."),
+            "{}",
+            status.message
+        );
+        assert!(state.store.graph_snapshot().playlists.is_empty());
+        // The token fetch failed, so the playlists endpoint was never hit.
+        assert_eq!(
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| r.url.path() == "/youtube/v3/playlists")
+                .count(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn create_youtube_playlist_blank_title_errs_before_any_http() {
+        use crate::youtube::dto::PlaylistPrivacy;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let server = create_playlist_token_server(200).await;
+        let state = create_playlist_state(tmp.path(), &server);
+        let account = Uuid::parse_str(ACCT).unwrap();
+
+        let error = create_youtube_playlist_with_endpoint(
+            &state,
+            account,
+            "   ".to_string(),
+            None,
+            PlaylistPrivacy::Private,
+            &format!("{}/youtube/v3/playlists", server.uri()),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error, "Playlist title must not be null or empty.");
+        assert_eq!(server.received_requests().await.unwrap().len(), 0);
+        assert!(state.store.graph_snapshot().playlists.is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_youtube_playlist_missing_account_errs_before_http() {
+        use crate::youtube::dto::PlaylistPrivacy;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let server = create_playlist_token_server(200).await;
+        let state = create_playlist_state(tmp.path(), &server);
+        let missing = Uuid::from_u128(999);
+
+        let error = create_youtube_playlist_with_endpoint(
+            &state,
+            missing,
+            "My New Playlist".to_string(),
+            None,
+            PlaylistPrivacy::Private,
+            &format!("{}/youtube/v3/playlists", server.uri()),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.contains("not found"), "{error}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn create_youtube_playlist_duplicate_response_id_registers_once() {
+        use crate::youtube::dto::PlaylistPrivacy;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let server = create_playlist_token_server(200).await;
+        Mock::given(method("POST"))
+            .and(path("/youtube/v3/playlists"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "PL-existing",
+                "snippet": {"title": "Server-side title"}
+            })))
+            .mount(&server)
+            .await;
+        let state = create_playlist_state(tmp.path(), &server);
+        let account = Uuid::parse_str(ACCT).unwrap();
+        let mut graph = state.store.graph_snapshot();
+        graph.playlists.push(Playlist {
+            playlist_id: "PL-existing".to_string(),
+            title: "Existing".to_string(),
+            created: stamp(),
+            last_modified: stamp(),
+            not_exists_on_youtube: false,
+            youtube_account_id: account,
+        });
+        state.store.replace_graph(graph);
+
+        let view = create_youtube_playlist_with_endpoint(
+            &state,
+            account,
+            "Request Title".to_string(),
+            None,
+            PlaylistPrivacy::Public,
+            &format!("{}/youtube/v3/playlists", server.uri()),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(view.status_information, None);
+        assert_eq!(view.playlist.expect("playlist view").id, "PL-existing");
+        let graph = state.store.graph_snapshot();
+        assert_eq!(graph.playlists.len(), 1);
+        assert_eq!(graph.playlists[0].title, "Existing");
     }
 
     // --- Phase 6a Task 3: auto-playlist timer pure functions / seed / DTO ---

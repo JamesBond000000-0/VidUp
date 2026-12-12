@@ -346,6 +346,15 @@ pub struct FetchYoutubePlaylistsView {
     pub status_information: Option<StatusInformationView>,
 }
 
+/// `create_youtube_playlist` result (Phase 7a §4.1): the created
+/// playlist on success (`status_information` is `None`), or `None`
+/// plus the ERR0015/ERR0016 status on an auth/quota failure.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CreateYoutubePlaylistView {
+    pub playlist: Option<PlaylistView>,
+    pub status_information: Option<StatusInformationView>,
+}
+
 /// Outcome of `run_auto_set_playlists` (manual trigger; C#
 /// `PlaylistRibbonViewModel.autoSetPlaylistsAsync`): whether the run
 /// completed without removals/failures, per-outcome counts, the

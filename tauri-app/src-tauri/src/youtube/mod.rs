@@ -20,12 +20,15 @@ pub use auth::{
 pub use client::{standard_client, upload_client};
 pub use credentials::{CredentialSnapshot, resolve_credentials};
 pub use dto::{
-    YoutubePlaylistItemPostRequest, YoutubePlaylistItemPostRequestResourceId,
-    YoutubePlaylistItemPostRequestSnippet, YoutubePlaylistItemsGetResponse,
-    YoutubePlaylistItemsGetResponsePlaylistItem, YoutubePlaylistItemsGetResponseResourceId,
-    YoutubePlaylistItemsGetResponseSnippet, YoutubePlaylistsGetResponse,
-    YoutubePlaylistsGetResponsePlaylist, YoutubePlaylistsGetResponseSnippet,
-    YoutubeVideosGetResponse, YoutubeVideosGetResponseStatus, YoutubeVideosGetResponseVideo,
+    PlaylistPrivacy, YoutubePlaylistCreateRequest, YoutubePlaylistCreateRequestSnippet,
+    YoutubePlaylistCreateRequestStatus, YoutubePlaylistCreateResponse,
+    YoutubePlaylistCreateResponseSnippet, YoutubePlaylistItemPostRequest,
+    YoutubePlaylistItemPostRequestResourceId, YoutubePlaylistItemPostRequestSnippet,
+    YoutubePlaylistItemsGetResponse, YoutubePlaylistItemsGetResponsePlaylistItem,
+    YoutubePlaylistItemsGetResponseResourceId, YoutubePlaylistItemsGetResponseSnippet,
+    YoutubePlaylistsGetResponse, YoutubePlaylistsGetResponsePlaylist,
+    YoutubePlaylistsGetResponseSnippet, YoutubeVideosGetResponse, YoutubeVideosGetResponseStatus,
+    YoutubeVideosGetResponseVideo,
 };
 pub use error::{
     HttpStatusError, YoutubeError, create_generic_status_information,
@@ -36,9 +39,9 @@ pub use queue::{
     UploadRunnerError, UploadSessionParams, UploaderResult,
 };
 pub use playlists::{
-    AddToPlaylistOutcome, GetPlaylistItemsOutcome, GetPlaylistsOutcome, PLAYLIST_ITEMS_ENDPOINT,
-    PLAYLISTS_ENDPOINT, PlaylistApi, PlaylistItemsInput, add_to_playlist, get_playlist_items,
-    get_playlists,
+    AddToPlaylistOutcome, CreatePlaylistOutcome, GetPlaylistItemsOutcome, GetPlaylistsOutcome,
+    PLAYLIST_ITEMS_ENDPOINT, PLAYLISTS_ENDPOINT, PlaylistApi, PlaylistItemsInput,
+    add_to_playlist, create_playlist, get_playlist_items, get_playlists,
 };
 pub use thumbnail::{AddThumbnailOutcome, THUMBNAILS_SET_ENDPOINT, ThumbnailData, add_thumbnail};
 pub use token::{AccessToken, parse_access_token_response, refresh_token_to_store};

@@ -163,6 +163,86 @@ impl YoutubePlaylistItemPostRequestResourceId {
     }
 }
 
+/// Playlist visibility for the create-playlist request (Phase 7a §4.1;
+/// new feature, no C# precedent). The serde wire values are exactly
+/// the YouTube API `privacyStatus` strings, so the same enum is the
+/// command argument (frontend → backend) and the request-body value
+/// (backend → API). `Private` is the safe default (design §4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PlaylistPrivacy {
+    Public,
+    Private,
+    Unlisted,
+}
+
+impl Default for PlaylistPrivacy {
+    fn default() -> Self {
+        Self::Private
+    }
+}
+
+/// Create-playlist POST body (`POST youtube/v3/playlists`):
+/// `{"snippet":{"title":…,"description":…},"status":{"privacyStatus":…}}`.
+/// An absent description is omitted from the JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct YoutubePlaylistCreateRequest {
+    #[serde(rename = "snippet")]
+    pub snippet: YoutubePlaylistCreateRequestSnippet,
+    #[serde(rename = "status")]
+    pub status: YoutubePlaylistCreateRequestStatus,
+}
+
+impl YoutubePlaylistCreateRequest {
+    pub fn new(
+        title: impl Into<String>,
+        description: Option<String>,
+        privacy: PlaylistPrivacy,
+    ) -> Self {
+        Self {
+            snippet: YoutubePlaylistCreateRequestSnippet {
+                title: title.into(),
+                description,
+            },
+            status: YoutubePlaylistCreateRequestStatus {
+                privacy_status: privacy,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct YoutubePlaylistCreateRequestSnippet {
+    #[serde(rename = "title")]
+    pub title: String,
+    #[serde(rename = "description", skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct YoutubePlaylistCreateRequestStatus {
+    #[serde(rename = "privacyStatus")]
+    pub privacy_status: PlaylistPrivacy,
+}
+
+/// Create-playlist response: the created playlist's `id` (the local
+/// registration key) plus its server snippet, when present.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct YoutubePlaylistCreateResponse {
+    #[serde(rename = "id")]
+    pub id: Option<String>,
+    #[serde(rename = "snippet")]
+    pub snippet: Option<YoutubePlaylistCreateResponseSnippet>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct YoutubePlaylistCreateResponseSnippet {
+    #[serde(rename = "title")]
+    pub title: Option<String>,
+    #[serde(rename = "description")]
+    pub description: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,5 +360,59 @@ mod tests {
             serde_json::to_string(&request).unwrap(),
             "{\"snippet\":{\"playlistId\":\"PL123\",\"resourceId\":{\"kind\":\"youtube#video\",\"videoId\":\"vid456\"}}}"
         );
+    }
+
+    #[test]
+    fn playlist_privacy_wire_values_are_the_lowercase_api_values() {
+        // Phase 7a §4.1: the serde wire strings are exactly the YouTube
+        // API `privacyStatus` values, in both directions (the frontend
+        // sends them to the command, the service sends them to the API).
+        for (privacy, wire) in [
+            (PlaylistPrivacy::Public, "\"public\""),
+            (PlaylistPrivacy::Private, "\"private\""),
+            (PlaylistPrivacy::Unlisted, "\"unlisted\""),
+        ] {
+            assert_eq!(serde_json::to_string(&privacy).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<PlaylistPrivacy>(wire).unwrap(), privacy);
+        }
+        assert_eq!(PlaylistPrivacy::default(), PlaylistPrivacy::Private);
+    }
+
+    #[test]
+    fn playlist_create_request_serializes_snippet_and_status() {
+        let request = YoutubePlaylistCreateRequest::new(
+            "My Playlist",
+            Some("A description".to_string()),
+            PlaylistPrivacy::Private,
+        );
+        assert_eq!(
+            serde_json::to_string(&request).unwrap(),
+            "{\"snippet\":{\"title\":\"My Playlist\",\"description\":\"A description\"},\"status\":{\"privacyStatus\":\"private\"}}"
+        );
+
+        // No description: the field is omitted, not sent as null/empty.
+        let request =
+            YoutubePlaylistCreateRequest::new("My Playlist", None, PlaylistPrivacy::Public);
+        assert_eq!(
+            serde_json::to_string(&request).unwrap(),
+            "{\"snippet\":{\"title\":\"My Playlist\"},\"status\":{\"privacyStatus\":\"public\"}}"
+        );
+    }
+
+    #[test]
+    fn playlist_create_response_parses_id_and_snippet_title() {
+        let parsed: YoutubePlaylistCreateResponse = serde_json::from_str(
+            "{\"id\":\"PLnew\",\"snippet\":{\"title\":\"Server Title\",\"description\":\"d\"}}",
+        )
+        .unwrap();
+        assert_eq!(parsed.id.as_deref(), Some("PLnew"));
+        assert_eq!(
+            parsed.snippet.as_ref().unwrap().title.as_deref(),
+            Some("Server Title")
+        );
+
+        let bare: YoutubePlaylistCreateResponse = serde_json::from_str("{}").unwrap();
+        assert_eq!(bare.id, None);
+        assert_eq!(bare.snippet, None);
     }
 }

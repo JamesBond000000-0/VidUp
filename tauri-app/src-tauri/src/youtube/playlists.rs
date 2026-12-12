@@ -71,6 +71,7 @@ use uuid::Uuid;
 
 use crate::domain::StatusInformation;
 use crate::youtube::dto::{
+    PlaylistPrivacy, YoutubePlaylistCreateRequest, YoutubePlaylistCreateResponse,
     YoutubePlaylistItemPostRequest, YoutubePlaylistItemsGetResponse, YoutubePlaylistsGetResponse,
 };
 use crate::youtube::error::{HttpStatusError, YoutubeError};
@@ -144,6 +145,7 @@ const MAX_RESULTS: &str = "50";
 const PLAYLISTS_MESSAGE: &str = "Could not receive playlists.";
 const PLAYLIST_ITEMS_MESSAGE: &str = "Could not receive playlist videos.";
 const ADD_TO_PLAYLIST_MESSAGE: &str = "Could not add video to playlist.";
+const CREATE_PLAYLIST_MESSAGE: &str = "Could not create playlist.";
 
 /// Outcome of an authenticated request: the response body on success, or the
 /// typed HTTP error (status/reason/body) for the caller to classify.
@@ -370,6 +372,145 @@ pub(crate) async fn get_playlists_with_endpoint(
         }
     }
     Ok(outcome)
+}
+
+/// Outcome of [`create_playlist`]: the created playlist on success
+/// (server id + snippet title when present; the command layer
+/// registers the REQUEST title instead — design §4.1), or, on an
+/// auth/quota failure, the `StatusInformation` to surface
+/// (ERR0015 auth / ERR0016 quota, the same codes as
+/// [`get_playlists`]). Exactly one of the two fields is `Some`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatePlaylistOutcome {
+    pub playlist: Option<PlaylistApi>,
+    pub status_information: Option<StatusInformation>,
+}
+
+/// Creates a playlist on YouTube
+/// (`POST youtube/v3/playlists?part=snippet,status`, JSON body built
+/// by [`YoutubePlaylistCreateRequest::new`], `Content-Type:
+/// application/json`, standard client via [`TokenService`]).
+///
+/// Phase 7a §4.1 (new feature, no C# precedent). Error mapping mirrors
+/// [`get_playlists`] item-by-item, with the create-specific message:
+/// a token-fetch auth failure (`Auth`/`ApiResponse`) becomes ERR0015
+/// and a quota HTTP response (body contains `quotaExceeded`) becomes
+/// ERR0016, both as outcome `status_information`; every other failure
+/// propagates as `Err` — non-quota HTTP (the typed `Http` error),
+/// transport, cancellation, and parse failures (including a success
+/// response without a usable `id`).
+#[allow(clippy::too_many_arguments)]
+pub async fn create_playlist(
+    token_service: &TokenService,
+    account_id: Uuid,
+    refresh_token: Option<&str>,
+    credentials: (&str, &str),
+    title: &str,
+    description: Option<&str>,
+    privacy: PlaylistPrivacy,
+    cancel: CancellationToken,
+) -> Result<CreatePlaylistOutcome, YoutubeError> {
+    create_playlist_with_endpoint(
+        token_service,
+        account_id,
+        refresh_token,
+        credentials,
+        title,
+        description,
+        privacy,
+        PLAYLISTS_ENDPOINT,
+        cancel,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn create_playlist_with_endpoint(
+    token_service: &TokenService,
+    account_id: Uuid,
+    refresh_token: Option<&str>,
+    credentials: (&str, &str),
+    title: &str,
+    description: Option<&str>,
+    privacy: PlaylistPrivacy,
+    endpoint: &str,
+    cancel: CancellationToken,
+) -> Result<CreatePlaylistOutcome, YoutubeError> {
+    let request = YoutubePlaylistCreateRequest::new(
+        title,
+        description.map(str::to_string),
+        privacy,
+    );
+    let body = serde_json::to_string(&request)
+        .map_err(|e| YoutubeError::Parse(e.to_string()))?;
+    let url = build_get_url(endpoint, &[("part", "snippet,status")])?;
+
+    let builder = match token_service
+        .build_authenticated_request(
+            reqwest::Method::POST,
+            url,
+            account_id,
+            refresh_token,
+            credentials,
+            cancel.clone(),
+        )
+        .await
+    {
+        Ok(builder) => builder.header(CONTENT_TYPE, "application/json").body(body),
+        Err(error) => {
+            if let Some(status) =
+                authentication_status_information(&error, "ERR0015", CREATE_PLAYLIST_MESSAGE)
+            {
+                return Ok(CreatePlaylistOutcome {
+                    playlist: None,
+                    status_information: Some(status),
+                });
+            }
+            return Err(error);
+        }
+    };
+
+    match execute_authenticated_request(builder, &cancel).await {
+        Ok(AuthenticatedResponse::Success(body)) => {
+            let parsed: YoutubePlaylistCreateResponse = parse_json_body(&body)?;
+            let Some(id) = parsed.id.filter(|id| !id.trim().is_empty()) else {
+                return Err(YoutubeError::Parse(
+                    "Create-playlist response had no playlist id.".to_string(),
+                ));
+            };
+            let title = parsed
+                .snippet
+                .and_then(|snippet| snippet.title)
+                .unwrap_or_default();
+            Ok(CreatePlaylistOutcome {
+                playlist: Some(PlaylistApi { id, title }),
+                status_information: None,
+            })
+        }
+        Ok(AuthenticatedResponse::HttpError(http)) => {
+            let error = YoutubeError::Http(http);
+            if error.is_quota() {
+                let status =
+                    error.to_status_information("ERR0016", CREATE_PLAYLIST_MESSAGE);
+                return Ok(CreatePlaylistOutcome {
+                    playlist: None,
+                    status_information: Some(status),
+                });
+            }
+            Err(error)
+        }
+        Err(error) => {
+            if let Some(status) =
+                authentication_status_information(&error, "ERR0015", CREATE_PLAYLIST_MESSAGE)
+            {
+                return Ok(CreatePlaylistOutcome {
+                    playlist: None,
+                    status_information: Some(status),
+                });
+            }
+            Err(error)
+        }
+    }
 }
 
 /// Fetches every input playlist's video ids (`part=snippet&playlistId=…&
@@ -1737,5 +1878,154 @@ mod tests {
         assert_eq!(outcome.status_information, None);
         assert!(outcome.upload_records.is_empty());
         assert_eq!(server.received_requests().await.unwrap().len(), 0);
+    }
+
+    // --- Phase 7a: create_playlist (POST youtube/v3/playlists) ---
+
+    async fn mount_create_playlist(server: &MockServer, status: u16, body: &str) {
+        Mock::given(method("POST"))
+            .and(path("/youtube/v3/playlists"))
+            .respond_with(ResponseTemplate::new(status).set_body_string(body.to_string()))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn create_playlist_success_posts_snippet_status_and_returns_server_id_and_title() {
+        let server = token_server().await;
+        mount_create_playlist(
+            &server,
+            200,
+            "{\"id\":\"PL-new\",\"snippet\":{\"title\":\"Server Title\",\"description\":\"d\"}}",
+        )
+        .await;
+        let service = token_service(&server);
+
+        let outcome = create_playlist_with_endpoint(
+            &service,
+            account_id(),
+            Some("test-refresh-token"),
+            CREDS,
+            "Request Title",
+            Some("A description"),
+            PlaylistPrivacy::Unlisted,
+            &playlists_endpoint(&server),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome.status_information, None);
+        assert_eq!(
+            outcome.playlist,
+            Some(PlaylistApi {
+                id: "PL-new".to_string(),
+                title: "Server Title".to_string()
+            })
+        );
+
+        let requests = requests_to(&server, "/youtube/v3/playlists").await;
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, wiremock::http::Method::POST);
+        assert_eq!(
+            query_param_value(&requests[0], "part").as_deref(),
+            Some("snippet,status")
+        );
+        assert_eq!(
+            header_value(&requests[0], "content-type").as_deref(),
+            Some("application/json")
+        );
+        let body: serde_json::Value =
+            serde_json::from_str(&String::from_utf8(requests[0].body.clone()).unwrap()).unwrap();
+        assert_eq!(body["snippet"]["title"], "Request Title");
+        assert_eq!(body["snippet"]["description"], "A description");
+        assert_eq!(body["status"]["privacyStatus"], "unlisted");
+    }
+
+    #[tokio::test]
+    async fn create_playlist_quota_403_carries_err0016() {
+        let server = token_server().await;
+        mount_create_playlist(&server, 403, QUOTA_BODY).await;
+        let service = token_service(&server);
+
+        let outcome = create_playlist_with_endpoint(
+            &service,
+            account_id(),
+            Some("test-refresh-token"),
+            CREDS,
+            "Request Title",
+            None,
+            PlaylistPrivacy::Private,
+            &playlists_endpoint(&server),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome.playlist, None);
+        let status = outcome.status_information.expect("quota status");
+        assert_eq!(status.code, "ERR0016");
+        assert!(status.is_quota_error(), "{}", status.message);
+        assert!(
+            status.message.contains("Could not create playlist."),
+            "{}",
+            status.message
+        );
+    }
+
+    #[tokio::test]
+    async fn create_playlist_auth_failure_carries_err0015() {
+        let server = failing_token_server().await;
+        let service = token_service(&server);
+
+        let outcome = create_playlist_with_endpoint(
+            &service,
+            account_id(),
+            Some("test-refresh-token"),
+            CREDS,
+            "Request Title",
+            None,
+            PlaylistPrivacy::Private,
+            &playlists_endpoint(&server),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome.playlist, None);
+        let status = outcome.status_information.expect("auth status");
+        assert_eq!(status.code, "ERR0015");
+        assert!(status.is_authentication_error(), "{}", status.message);
+        assert!(
+            status.message.contains("Could not create playlist."),
+            "{}",
+            status.message
+        );
+    }
+
+    #[tokio::test]
+    async fn create_playlist_non_quota_500_is_err() {
+        let server = token_server().await;
+        mount_create_playlist(&server, 500, "boom").await;
+        let service = token_service(&server);
+
+        let error = create_playlist_with_endpoint(
+            &service,
+            account_id(),
+            Some("test-refresh-token"),
+            CREDS,
+            "Request Title",
+            None,
+            PlaylistPrivacy::Private,
+            &playlists_endpoint(&server),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            matches!(&error, YoutubeError::Http(http) if http.status == 500),
+            "{error:?}"
+        );
     }
 }

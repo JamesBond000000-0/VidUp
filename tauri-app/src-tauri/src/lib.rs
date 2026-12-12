@@ -374,6 +374,7 @@ pub fn run() {
             commands::delete_playlist,
             commands::fetch_youtube_playlists,
             commands::add_playlists,
+            commands::create_youtube_playlist,
             commands::get_render_image,
             commands::sign_in,
             commands::cancel_sign_in,
