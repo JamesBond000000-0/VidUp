@@ -112,6 +112,12 @@ export function CreatePlaylistDialog({
       aria-labelledby={`${baseId}-title`}
       onCancel={(event) => {
         event.preventDefault();
+        // Escape must not close the dialog while the create request is
+        // in flight (the Cancel button is disabled for the same reason):
+        // a reopen would reset `busy` and allow an interleaved second
+        // create. The handler is re-created per render, so this reads
+        // the current state.
+        if (busy) return;
         onClose();
       }}
     >

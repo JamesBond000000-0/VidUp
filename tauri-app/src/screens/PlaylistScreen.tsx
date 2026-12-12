@@ -384,6 +384,9 @@ function ImportPlaylistsDialog({
       aria-describedby={receiveError ? `${baseId}-receive-error` : undefined}
       onCancel={(event) => {
         event.preventDefault();
+        // Same guard as the create dialog: Escape must not close while
+        // a request is in flight (Cancel is disabled then too).
+        if (busy) return;
         onClose();
       }}
     >
