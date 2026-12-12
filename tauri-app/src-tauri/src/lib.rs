@@ -7,6 +7,7 @@ pub mod image_render;
 pub mod os_windows;
 pub mod persistence;
 pub mod tracer;
+pub mod watcher;
 pub mod youtube;
 
 use crate::persistence::load::{ReserializeFlags, load_content, load_settings};

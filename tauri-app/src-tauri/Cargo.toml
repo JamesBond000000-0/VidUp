@@ -33,6 +33,7 @@ base64 = "0.22"
 rand = "0.10"
 tokio-util = "0.7"
 mime_guess = "2"
+notify = "8"
 # Task 4 image rendering: decode PNG/JPEG banners, encode PNG output.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
