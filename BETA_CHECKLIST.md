@@ -11,7 +11,7 @@ Tick each box as you go and fill in the record table in step 9 at the
 end. **Never write down, paste, or commit any secret value, password,
 token, or OAuth client secret** — not in this file, not in a ticket,
 not in a chat. Where a step asks which case happened, record only
-the case letter (A or B in step 5.3), never the values.
+the case letter (A or B in §4.3), never the values.
 
 Two safety rules for the whole beta:
 
@@ -19,7 +19,7 @@ Two safety rules for the whole beta:
   against the same data folder.** Close one fully before launching
   the other.
 - **Never let the beta write to your only copy of the data.** The
-  beta's first test run (steps 4–8) uses a copy folder
+  beta's first test run (steps 4–6) uses a copy folder
   (`Documents\VidUp-beta`). Your original `Documents\VidUp` stays
   untouched until the folder-name swap in the rollback proof
   (step 7), and even then the original contents are only renamed,
@@ -53,9 +53,11 @@ time, read from two GitHub Actions secrets:
 - `VIDUP_YOUTUBE_CLIENT_SECRET`
 
 - [ ] On GitHub, open the repo: **Settings → Secrets and variables →
-      Actions → New repository secret**, and create both secrets.
+      Actions → New repository secret**, and create both secrets —
+      or deliberately skip creating them for a case B run (next
+      bullet); tick whichever path you took.
 - [ ] **Which values?** If you want to prove that existing users stay
-      signed in (step 5.3, case A), use the **same OAuth client as
+      signed in (§4.3, case A), use the **same OAuth client as
       the production WPF build**. Take the values from wherever you
       privately keep that client's credentials (your password
       manager / secure note). They must never be typed into this
@@ -63,7 +65,7 @@ time, read from two GitHub Actions secrets:
 - [ ] If you deliberately leave them empty/unset, the build still
       succeeds but is built without embedded OAuth credentials
       (custom-credentials-only behaviour) and the workflow prints a
-      warning saying so. That is step 5.3 case B.
+      warning saying so. That is §4.3 case B.
 - [ ] Record which case you chose — **A** (same client as the WPF
       production build) or **B** (empty/different) — in the record
       table (step 9). Record the letter only, never the values.
@@ -283,7 +285,9 @@ installed. You need an **elevated** (Administrator) PowerShell.
       step 4) and start an upload session that stays running — a
       real signed-in account with a file actually uploading (the
       guard lives for the whole session). Use a test file you
-      don't mind uploading. (Alternative spike path, from
+      don't mind uploading, on a test account, with visibility
+      **private** — do not publish a real file publicly just to
+      hold the guard. (Alternative spike path, from
       `tauri-app/src-tauri/` with the TOOLCHAIN.md GNU environment:
       `rustup run stable-x86_64-pc-windows-gnu cargo run --example power_check`
       — holds the guard on its main thread for 120 s; stdout prints
@@ -326,13 +330,27 @@ expected to be silently closed by this beta alone (see step 8).
       saw. In earlier phases the flash dispatch and any non-zero
       taskbar progress were never visually observed live; note
       whether you observed them now.
-- [ ] **Watched-folder delete/recreate recovery:** in the beta
-      copy, use a template with a watched folder enabled. While
-      the beta is running, delete that watched folder, recreate
-      it, drop a matching video file into it, and record whether
-      the file is picked up without restarting the beta. (Phase 6d
-      proved intake and template-edit resync live, but not this
-      delete/recreate recovery.)
+- [ ] **Watched-folder delete/recreate recovery:** do this only
+      with a **newly created disposable test folder** — never with
+      a folder from your copied real templates, whose watched
+      paths point at your real intake folders. **Never delete a
+      folder that holds real videos**: deleting your real watched
+      folder would destroy queued source videos.
+  - [ ] Create a new **empty** folder just for this check (e.g.
+        `Documents\VidUp-beta-watch-test`), created now and holding
+        nothing.
+  - [ ] In the beta copy only (the `-beta` data), make a test
+        template (duplicate an existing one if convenient) and set
+        its watched/intake folder to that new empty test folder,
+        with automatic intake enabled; save. Your original folder
+        and original data are untouched.
+  - [ ] While the beta is running, delete that disposable test
+        folder (it is empty), recreate it empty at the same path,
+        copy (don't move) a small matching test video file into
+        it, and record whether the file is picked up without
+        restarting the beta. (Phase 6d proved intake and
+        template-edit resync live, but not this delete/recreate
+        recovery.)
 - [ ] **Screen-reader walk:** no phase has done a screen-reader
       pass yet (only structural checks). If you use a screen
       reader, a short walk of the main screens (upload list,
@@ -358,6 +376,17 @@ written.
       `C:\Program Files\VidUp`.
 - [ ] Confirm the WPF build is still installed (its Start-menu
       entry / `C:\Program Files\VidUp\VidUp.exe` still exists).
+- [ ] Precondition check before swapping: open
+      `C:\Program Files\VidUp\appsettings.json` in a text editor
+      and confirm `"FolderSuffix"` is `""` (empty), as in the
+      production install. The WPF build reads its data folder as
+      `Documents\VidUp<suffix>` using that value, so the swap
+      below only points it at the beta-written data when the
+      suffix is empty. If it is not empty (a customized install),
+      stop — do not swap; record the value's presence (not any
+      secret — this file has none) and seek advice before
+      proceeding, or the WPF build will silently open a different
+      folder than intended.
 - [ ] Now point the WPF build at the **same data the beta wrote**,
       by swapping folder names in Explorer (both apps closed):
   - [ ] Rename `Documents\VidUp` → `Documents\VidUp-before-beta`

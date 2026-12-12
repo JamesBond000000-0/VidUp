@@ -200,11 +200,15 @@ verbatim in substance; §4.3 restates their dispositions.
   deferred to Task 4 absorption (ledger line 36) — (a) row 5
   payload-deletion misstatement, (b) row 3 monthly-date-based live
   gap parenthetical, (c) §2.5 sub-gap mapping adjudication,
-  (d) §3 heading numbering, (e) NOTICE footer full-resolution scope
-  sentence. Disposition in Task 4: (a)–(d) fixed in this completion
-  (rows 3/5, §2.5, this §3 numbering); (e) left as-is by ruling —
-  the scope sentence lives in `NOTICE` itself (its Generation
-  method footer), NOTICE totals are unchanged (508+66=574), and no
+  (d) NOTICE footer full-resolution scope
+  sentence, (e) §3 heading numbering (letters follow ledger line 36
+  order). Disposition in Task 4: (a), (b), (c), (e) fixed in this
+  completion
+  (rows 3/5, §2.5, this §3 numbering); (d) left as-is by ruling —
+  the scope sentence lives in `NOTICE` itself (the VidUp license
+  section, NOTICE lines 31–33: "summary and third-party inventory
+  only; it is not a copy of either license"), NOTICE totals are
+  unchanged (508+66=574), and no
   totals line changed, so `NOTICE` was not touched.
 - **Task 1 schema note** (Task 1 report §3/§9, review-clean): brief
   wording placed `licenseFile` under `bundle.windows.nsis`; the
@@ -366,10 +370,13 @@ triage input for the final review, not closures unless stated):
   lockfile engines ^20.19/>=22.12 (pin SHA + explicit node line
   opportunistically). Plus the recorded fact: no live dispatch yet
   (§4.2).
-- **Task 3** (`961fdf8`): wording nits (a)–(e) — (a)–(d) fixed by
+- **Task 3** (`961fdf8`): wording nits (a)–(e) in ledger-line-36
+  order ((d) = NOTICE scope sentence, (e) = §3 heading numbering) —
+  (a), (b), (c), (e) fixed by
   this Task 4 completion (§2.3 rows 3/5, §2.5, §3 numbering);
-  (e) verified no-op: the scope sentence is in `NOTICE`'s own
-  footer and its totals (508 Rust + 66 JS = 574) are unchanged, so
+  (d) verified no-op: the scope sentence is in `NOTICE` lines 31–33
+  (VidUp license section, not the Generation method footer) and its
+  totals (508 Rust + 66 JS = 574) are unchanged, so
   `NOTICE` is untouched.
 
 Carried by pointer (§3.2–§3.3), unchanged: the 22 pin-pending
